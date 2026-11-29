@@ -10,6 +10,8 @@ using Body = Wol.Games.Vagrant.Battle.EnemyBodyCommand;
 using Mind = Wol.Games.Vagrant.Battle.EnemyMind;
 using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
 
+using Phase = Wol.Games.Vagrant.Battle.BattlePhase;
+
 namespace Wol.Games.Vagrant.Scenes.Field;
 
 /// <summary>

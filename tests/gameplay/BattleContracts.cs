@@ -316,5 +316,58 @@ internal static class BattleContracts
             Array.Empty<(string, int, int, float)>(), _ => null, Array.Empty<Vector3>(), _ => -100f);
         if (!floorEntry.Void)
             throw new InvalidOperationException("BattleTargeting.LineOfFire did not void missile hitting floor.");
+
+        // BattleSession: draw -> free -> open sphere -> dying -> over, and AshleyWeaponVisible thresholds.
+        var session = new BattleSession();
+        var sh = new StubBattleHost { Ashley = ashley, TargetableHostileCount = 1 };
+        session.Step(a => a == "ps_circle", sh);
+        if (sh.LastBegin != BattlePhase.Drawing)
+            throw new InvalidOperationException("BattleSession Circle while sheathed did not begin Drawing.");
+        session.Phase = BattlePhase.Drawing;
+        session.Frames = 45;
+        if (session.AshleyWeaponVisible) throw new InvalidOperationException("Weapon should be hidden at 45 frames of Drawing.");
+        session.Frames = 1;
+        if (!session.AshleyWeaponVisible) throw new InvalidOperationException("Weapon should be visible below 40 frames of Drawing.");
+        session.Step(_ => false, sh);
+        if (!session.Drawn || session.Phase != BattlePhase.Free || sh.LastSet != ashley.BattleSet || sh.Replans != 1)
+            throw new InvalidOperationException("BattleSession did not finish Drawing and switch to BattleSet.");
+        session.Step(a => a == "ps_circle", sh);
+        if (!sh.OpenedSphere) throw new InvalidOperationException("BattleSession Circle while drawn did not open sphere.");
+        session.Phase = BattlePhase.Dying;
+        session.Frames = 1;
+        session.Step(_ => false, sh);
+        if (!session.GameOver) throw new InvalidOperationException("BattleSession Dying did not transition to Over.");
+    }
+
+    private sealed class StubBattleHost : IBattleHost
+    {
+        public BattlePhase? LastBegin;
+        public string? LastSet;
+        public bool OpenedSphere;
+        public int Replans;
+        public BattleFighter? Ashley { get; set; }
+        public bool AshleyAnimWaiting => false;
+        public bool EnemyCastOrReleaseActive => false;
+        public int TargetableHostileCount { get; set; }
+        public void StepNumbers() { }
+        public void StepClocks(bool openingSphere) { }
+        public void ShowRange(bool shown) { }
+        public void BeginDrawOrSheathe(BattlePhase phase) => LastBegin = phase;
+        public void OpenSphere() => OpenedSphere = true;
+        public void SetAshleyAnimationSet(string set) => LastSet = set;
+        public void StepSphere() { }
+        public void PulseHighlight() { }
+        public void StepStrike() { }
+        public void StepCast() { }
+        public void EmbodyEnemies() { }
+        public void OnActionEnded() { }
+        public void Replan() => Replans++;
+        public void StepBalloons(bool sphereOpen) { }
+        public void StepEnemiesAndCast() { }
+        public void StepEnemyRelease() { }
+        public void StepRange() { }
+        public void ShowWeapons() { }
+        public void ShowStatus() { }
+        public void StepActing() { }
     }
 }

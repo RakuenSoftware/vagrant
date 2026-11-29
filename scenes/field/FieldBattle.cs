@@ -9,6 +9,8 @@ using Wol.Games.Vagrant.Installation;
 using Wol.Games.Vagrant.Runtime;
 using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
 
+using Phase = Wol.Games.Vagrant.Battle.BattlePhase;
+
 namespace Wol.Games.Vagrant.Scenes.Field;
 
 /// <summary>
@@ -28,7 +30,7 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// Hostile characters with their weapons drawn fight by BATTLE.PRG's enemy AI (FieldEnemies.cs): they perceive,
 /// plan, take turns to telegraph and act, and move as it has them.
 /// </summary>
-public sealed partial class FieldBattle
+public sealed partial class FieldBattle : IBattleHost
 {
     /// <summary>Animations by slot: draw, sheathe, attacks low, level and high, flinch front/back, Ashley's flinches, death.</summary>
     public const int Draw = 9, Sheathe = 10, AttackLow = 72, Attack = 73, AttackHigh = 74, FlinchFront = 64, FlinchBack = 66, AshleyFlinchFront = 68, AshleyFlinchBack = 69, Death = 70;
@@ -112,17 +114,16 @@ public sealed partial class FieldBattle
         public Node3D? ShieldModel;
     }
 
-    private enum Phase { Free, Drawing, Sheathing, Sphere, Striking, Dying, Over, Casting }
-
+    private readonly BattleSession _session = new();
     private readonly FieldView _view;
     private readonly RandomNumberGenerator _random = new();
     private readonly BattleResolver _resolver;
     private readonly BattlePlanner _planner;
     public readonly Dictionary<string, Combatant> Combatants = new();
     public Combatant? Ashley { get; private set; }
-    public bool Drawn { get; private set; }
-    private Phase _phase = Phase.Free;
-    private int _frames;
+    public bool Drawn { get => _session.Drawn; private set => _session.Drawn = value; }
+    private Phase _phase { get => _session.Phase; set => _session.Phase = value; }
+    private int _frames { get => _session.Frames; set => _session.Frames = value; }
     private readonly List<(Combatant Who, List<int> Parts)> _targets = new();
     private int _target, _part;
     private Combatant? _attacker, _victim;
@@ -148,16 +149,16 @@ public sealed partial class FieldBattle
     /// <summary>An enemy Ashley fells, with the action that felled it (1 an attack, a chain ability's id, 184 and on an art).</summary>
     public event Action<Combatant, int>? Felled;
     /// <summary>Whether Ashley has fallen.</summary>
-    public bool GameOver => _phase == Phase.Over;
+    public bool GameOver => _session.GameOver;
     /// <summary>Whether time is stopped for the attack sphere.</summary>
-    public bool Paused => _phase is Phase.Sphere;
+    public bool Paused => _session.Paused;
     /// <summary>The character or object currently selected in the attack or spell sphere.</summary>
     public Combatant? SphereTarget => Paused && _target < _targets.Count ? _targets[_target].Who : null;
     /// <summary>Whether an action holds Ashley in place, or she is still reeling from a hit.</summary>
-    public bool Busy => _phase != Phase.Free || _stagger > 0;
+    public bool Busy => _session.Busy;
     /// <summary>Raised as Ashley's strike ends, when a reclaim due may open.</summary>
     public event Action? AshleyActed;
-    private int _stagger;
+    private int _stagger { get => _session.Stagger; set => _session.Stagger = value; }
 
     private BattleHud? _hud;
     /// <summary>The HUD (HP, MP, RISK, the figure and the puzzle timer), once built.</summary>
@@ -418,79 +419,49 @@ public sealed partial class FieldBattle
     public void Step(FieldPlayer player, Func<string, bool> pressed)
     {
         _pressed = pressed;
-        if (Ashley == null) return;
         _player = player;
-        StepNumbers();
-        if (_stagger > 0) _stagger--;
-        // Opening the sphere (Circle with the weapon drawn, not paralysed) launches Ashley's action this frame.
-        Clocks(_phase == Phase.Free && Drawn && !Ashley.Has(Paralysis) && _pressed("ps_circle"));
-        switch (_phase)
-        {
-            case Phase.Free:
-                if (_emptySphere > 0 && --_emptySphere == 0) ShowRange(false);
-                if (Ashley.Has(Paralysis)) break;
-                if (_pressed("ps_circle"))
-                {
-                    if (!Drawn) Begin(Phase.Drawing, player, Draw);
-                    else OpenSphere(player);
-                }
-                else if (Drawn && _pressed("ps_cross")) Begin(Phase.Sheathing, player, Sheathe);
-                break;
-            case Phase.Drawing: case Phase.Sheathing:
-                if (--_frames > 0 && Ashley.Actor.Waiting != 0) break;
-                Drawn = _phase == Phase.Drawing;
-                Ashley.Drawn = Drawn;
-                Ashley.Set = Drawn ? Ashley.BattleSet : "base";
-                player.Set = Ashley.Set;
-                _phase = Phase.Free;
-                break;
-            case Phase.Sphere:
-                StepSphere(player);
-                PulseHighlight();
-                break;
-            case Phase.Striking:
-                StepStrike();
-                break;
-            case Phase.Dying:
-                if (--_frames <= 0) _phase = Phase.Over;
-                break;
-            case Phase.Casting:
-                StepCast();
-                break;
-        }
-        // The enemies' bodies carry out what their AI posted at the end of the last frame, as the frame's actor update
-        // does before anything else (BATTLE.PRG 0x80075554, at 0x80079e08).
-        if (_phase is Phase.Free or Phase.Drawing or Phase.Sheathing && Ashley is { Dead: false })
-            foreach (var c in Fighters()) if (c != Ashley && c.Mind != null && !c.Dead) Embody(c);
-        // The fight is planned anew as a move ends and as the hostile come and go (BATTLE.PRG 0x800dec88).
-        bool acting = _phase is Phase.Striking or Phase.Casting || _enemyCast != null || _enemyRelease != null;
-        int hostile = 0;
-        foreach (var c in Combatants.Values) if (c != Ashley && c.Targetable) hostile++;
-        // An action's end puts the frame step back to 2 (0x8006fc90).
-        if (!acting && _wasActing) { _view.FrameStep = 2; Ended(); }
-        else if (!acting && hostile != _hostileCount) Replan(null);
-        _wasActing = acting;
-        if (!acting) _hostileCount = hostile;
-        // The balloons are drawn before the AI's tick (0x8008ac78 at 0x8007a5fc), and put away while the sphere is open
-        // (BATTLE.PRG 0x8009627C draws none while its flag is set).
-        if (_phase != Phase.Sphere) StepBalloons();
-        else _hud?.Balloons(new(), _ => null);
-        if (_phase is Phase.Free or Phase.Drawing or Phase.Sheathing) { StepEnemies(); StepEnemyCast(); }
-        StepEnemyRelease();
-        StepRange();
-        ShowWeapons();
-        ShowStatus();
-        StepActing();
+        _session.Step(pressed, this);
     }
+
+    BattleFighter? IBattleHost.Ashley => Ashley;
+    bool IBattleHost.AshleyAnimWaiting => Ashley?.Actor.Waiting != 0;
+    bool IBattleHost.EnemyCastOrReleaseActive => _enemyCast != null || _enemyRelease != null;
+    int IBattleHost.TargetableHostileCount
+    {
+        get
+        {
+            int hostile = 0;
+            foreach (var c in Combatants.Values) if (c != Ashley && c.Targetable) hostile++;
+            return hostile;
+        }
+    }
+    void IBattleHost.StepNumbers() => StepNumbers();
+    void IBattleHost.StepClocks(bool openingSphere) => Clocks(openingSphere);
+    void IBattleHost.ShowRange(bool shown) => ShowRange(shown);
+    void IBattleHost.BeginDrawOrSheathe(BattlePhase phase) => Begin(phase, _player!, phase == BattlePhase.Drawing ? Draw : Sheathe);
+    void IBattleHost.OpenSphere() => OpenSphere(_player!);
+    void IBattleHost.SetAshleyAnimationSet(string set) { if (_player != null) _player.Set = set; }
+    void IBattleHost.StepSphere() => StepSphere(_player!);
+    void IBattleHost.PulseHighlight() => PulseHighlight();
+    void IBattleHost.StepStrike() => StepStrike();
+    void IBattleHost.StepCast() => StepCast();
+    void IBattleHost.EmbodyEnemies() { foreach (var c in Fighters()) if (c != Ashley && c.Mind != null && !c.Dead) Embody(c); }
+    void IBattleHost.OnActionEnded() { _view.FrameStep = 2; Ended(); }
+    void IBattleHost.Replan() => Replan(null);
+    void IBattleHost.StepBalloons(bool sphereOpen) { if (!sphereOpen) StepBalloons(); else _hud?.Balloons(new(), _ => null); }
+    void IBattleHost.StepEnemiesAndCast() { StepEnemies(); StepEnemyCast(); }
+    void IBattleHost.StepEnemyRelease() => StepEnemyRelease();
+    void IBattleHost.StepRange() => StepRange();
+    void IBattleHost.ShowWeapons() => ShowWeapons();
+    void IBattleHost.ShowStatus() => ShowStatus();
+    void IBattleHost.StepActing() => StepActing();
 
     /// <summary>A sheathed weapon (and shield) is not drawn; Ashley's shows from partway into her draw until partway into her sheathe.</summary>
     public void ShowWeapons()
     {
         foreach (var c in Combatants.Values)
         {
-            // In a scene another fighter's weapon and shield show only once its script shows them (23's weapon byte:
-            // the Dullahan's summoning sets 5, MAP011's Zombie Fighter rises empty-handed); in play its drawn state does.
-            bool shown = c.Actor.WeaponOut ?? (c == Ashley ? _phase switch { Phase.Drawing => _frames < 40, Phase.Sheathing => _frames > 35, _ => Drawn } : c.Drawn && _view.Controlled);
+            bool shown = c.Actor.WeaponOut ?? (c == Ashley ? _session.AshleyWeaponVisible : c.Drawn && _view.Controlled);
             if (c.Weapon != null) c.Weapon.Visible = shown;
             if (c.ShieldModel != null) c.ShieldModel.Visible = shown;
         }
@@ -1138,8 +1109,8 @@ public sealed partial class FieldBattle
     public static int StatusBit(int effect) => BattleStatus.Bit(effect);
 
     /// <summary>Whether something was under way last frame, and how many were hostile: a change has the fight planned anew.</summary>
-    private bool _wasActing;
-    private int _hostileCount = -1;
+    private bool _wasActing { get => _session.WasActing; set => _session.WasActing = value; }
+    private int _hostileCount { get => _session.HostileCount; set => _session.HostileCount = value; }
 
     /// <summary>How the AI currently regards another fighter: 1 neither, 2 ally, 3 foe; 0 without a relation.</summary>
     public static int Relation(Combatant from, Combatant to) => BattlePlanner.Relation(from, to);
@@ -1685,7 +1656,7 @@ public sealed partial class FieldBattle
     /// scene.
     /// </summary>
     /// <summary>Frames left of the sphere shown with nothing in range.</summary>
-    private int _emptySphere;
+    private int _emptySphere { get => _session.EmptySphere; set => _session.EmptySphere = value; }
 
     private void ShowRange(bool shown, Vector3? radii = null)
     {
