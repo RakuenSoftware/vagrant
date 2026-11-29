@@ -210,6 +210,35 @@ internal static class WeaponNamingStateContracts
         if (arts.ViewingCategories || arts.Category != 2 || arts.Cursor != 1)
             throw new InvalidOperationException("BreakArtsMenuState did not select category 2 and place cursor on View Arts.");
 
-        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU0 magic, MENU1 arts, MENU2 reclaim, MENU4 status, MENU8 keyboard and BattleFighter status icons/limbs without Godot");
+        // ContainerMenuState (MENU/MENUD).
+        var box = new ContainerMenuState();
+        box.Open();
+        if (box.Stage != -1) throw new InvalidOperationException("ContainerMenuState.Open did not start at stage -1.");
+        var bAccess = box.Step(a => a == "ps_circle", 0, 2, _ => new List<int>(), _ => ("", false));
+        if (bAccess.Action != ContainerAction.EnterAccess || box.Stage != -2)
+            throw new InvalidOperationException("ContainerMenuState YES did not enter card access stage -2.");
+        box.Step(_ => false, 0, 2, _ => new List<int>(), _ => ("", false));
+        box.Step(_ => false, 0, 2, _ => new List<int>(), _ => ("", false));
+        if (box.Stage != 0) throw new InvalidOperationException("ContainerMenuState did not reach stage 0 after access wait.");
+        var bStore = box.Step(a => a == "ps_circle", 1, 2, _ => new List<int>(), _ => ("", false));
+        if (bStore.Action != ContainerAction.LoadEntries || !box.Storing || box.Stage != 1 || box.Category != ContainerMenuState.PickedCategory)
+            throw new InvalidOperationException("ContainerMenuState STORE did not load entries in stage 1.");
+        // Move right to category 0 (weapons), pick entry 2, discard entry 0 -> pending index shifts 2 -> 1.
+        box.Step(a => a == "ps_right", 0, 2, _ => new List<int> { 0, 2 }, _ => ("", false));
+        box.Step(a => a == "ps_circle", 1, 2, _ => new List<int> { 0, 2 }, _ => ("", false)); // opens action box on entry 2
+        box.Step(a => a == "ps_circle", 0, 2, _ => new List<int> { 0, 2 }, _ => ("", false)); // queues entry 2
+        if (box.Pending.Count != 1 || box.Pending[0] != 2)
+            throw new InvalidOperationException("ContainerMenuState did not queue entry 2.");
+        box.Step(a => a == "ps_circle", 0, 2, _ => new List<int> { 0 }, _ => ("", false)); // opens action box on entry 0
+        var bDisc = box.Step(a => a == "ps_circle", 1, 2, _ => new List<int> { 0 }, _ => ("", true)); // discards entry 0
+        if (!bDisc.DiscardSound || box.Pending[0] != 1)
+            throw new InvalidOperationException("ContainerMenuState discard did not shift pending index 2 -> 1.");
+        box.Step(a => a == "ps_cross", 0, 2, _ => new List<int>(), _ => ("", false));
+        if (box.Stage != 2) throw new InvalidOperationException("ContainerMenuState Cross with pending did not enter confirmation stage 2.");
+        var bCommit = box.Step(a => a == "ps_circle", 0, 2, _ => new List<int>(), _ => ("", false));
+        if (bCommit.Action != ContainerAction.CommitTransfer || box.Stage != 0)
+            throw new InvalidOperationException("ContainerMenuState YES confirm did not commit transfer.");
+
+        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU0 magic, MENU1 arts, MENU2 reclaim, MENU4 status, MENU8 keyboard, MENUD container and BattleFighter status icons/limbs without Godot");
     }
 }

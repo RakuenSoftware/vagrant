@@ -367,10 +367,8 @@ public sealed partial class FieldMenu : PanelContainer
         Show(true);
         _page = Container;
         // It asks first (MENU7.PRG): "Check the container?" under CAUTION, YES and NO over the field.
-        _boxStage = -1;
-        _boxCategory = 0;
-        _pending.Clear();
-        _cursor = 0;
+        _box.Open();
+        _cursor = _box.Cursor;
         RefreshPage();
     }
 
@@ -387,18 +385,9 @@ public sealed partial class FieldMenu : PanelContainer
     private string CheckString(int index) =>
         SystemBox.Entry(_view.Content.Has("memory_card") ? _view.Content.Data("memory_card").GetValueOrDefault("container_check", new Godot.Collections.Array()).AsGodotArray() : new Godot.Collections.Array(), index);
 
-    // The container (MENU/MENUD.PRG): the question over the field (stage -1: "Check the container?"), the memory
-    // cards read (-2), its first menu (0: REMOVE, STORE, OK), a transfer list (1) of one category, the confirmation
-    // (2), and the question as it is left (3: save, or the transaction is lost). What is picked waits in the pending
-    // list until it is confirmed.
-    private int _boxStage, _boxCategory, _boxConfirm, _boxAccess;
-
-    /// <summary>The chosen thing's action in a transfer list (0 STORE or REMOVE, 1 DISCARD, 2 SORT), or -1 when they are not up; and a refusal it gave.</summary>
-    private int _boxAction = -1;
-    private string _boxRefusal = "";
-
-    /// <summary>The transfer list's page of what has been picked (STORED or REMOVED), which it opens on; the categories follow it.</summary>
-    private const int BoxPicked = 7;
+    // The container (MENU/MENUD.PRG).
+    private readonly ContainerMenuState _box = new();
+    private const int BoxPicked = ContainerMenuState.PickedCategory;
 
     /// <summary>
     /// A thing's actions in a transfer list: STORE (or REMOVE) with its help (MENUD 33 and 34, 31 and 32), then
@@ -408,11 +397,11 @@ public sealed partial class FieldMenu : PanelContainer
     {
         var rows = new List<ItemMenu.Row>
         {
-            new(BoxString(_storing ? 33 : 31), -1, -1, BoxString(_storing ? 34 : 32)),
+            new(BoxString(_box.Storing ? 33 : 31), -1, -1, BoxString(_box.Storing ? 34 : 32)),
             new(ItemHelp(671), -1, -1, ItemHelp(672)),
             new(ItemHelp(675), -1, -1, ItemHelp(676)),
         };
-        if (_boxRefusal.Length > 0 && _boxAction >= 0 && _boxAction < rows.Count) rows[_boxAction] = rows[_boxAction] with { Help = _boxRefusal, Caution = true };
+        if (_box.Refusal.Length > 0 && _box.ActionCursor >= 0 && _box.ActionCursor < rows.Count) rows[_box.ActionCursor] = rows[_box.ActionCursor] with { Help = _box.Refusal, Caution = true };
         return rows;
     }
 
@@ -424,33 +413,30 @@ public sealed partial class FieldMenu : PanelContainer
     {
         if (thing.VariantType == Variant.Type.Int)
         {
-            var store = _storing ? _view.Items : _view.StoredItems;
+            var store = _box.Storing ? _view.Items : _view.StoredItems;
             int id = thing.AsInt32();
             if (--store[id] <= 0) store.Remove(id);
             return "";
         }
         var entry = thing.AsGodotDictionary();
-        if (_storing && _view.IsWorn(entry)) return ItemHelp(664);
-        if (_storing && _view.InSet(entry)) return ItemHelp(665);
-        if (_storing) _view.Equipment.Remove(entry);
+        if (_box.Storing && _view.IsWorn(entry)) return ItemHelp(664);
+        if (_box.Storing && _view.InSet(entry)) return ItemHelp(665);
+        if (_box.Storing) _view.Equipment.Remove(entry);
         else _view.Stored.Remove(entry);
         return "";
     }
 
-
     /// <summary>Whether the container is reading the memory cards, for tests.</summary>
-    public bool ContainerAccessing => Visible && _page == Container && _boxStage == -2;
+    public bool ContainerAccessing => Visible && _page == Container && _box.Stage == -2;
 
     /// <summary>What the container's screen says under CAUTION while it reads the cards or asks as it is left, for tests.</summary>
-    public string ContainerCaution => !Visible || _page != Container ? "" : _boxStage == -2 ? CardString(22) : _boxStage == 3 ? CheckString(4) : "";
+    public string ContainerCaution => !Visible || _page != Container ? "" : _box.Stage == -2 ? CardString(22) : _box.Stage == 3 ? CheckString(4) : "";
 
     private string CardString(int index) =>
         SystemBox.Entry(_view.Content.Has("memory_card") ? _view.Content.Data("memory_card")["strings"].AsGodotArray() : new Godot.Collections.Array(), index);
-    private bool _storing;
     // A transfer snapshots its entries so a selection names one inventory position, not a transient
     // managed Dictionary wrapper (nor every distinct piece whose values happen to match).
     private readonly List<Variant> _boxEntries = new();
-    private readonly List<int> _pending = new();
 
     private GDictionary BoxData => _view.Content.Has("container_menu") ? _view.Content.Data("container_menu") : new GDictionary();
     private string BoxString(int index) => SystemBox.Entry(BoxData.GetValueOrDefault("strings", new Godot.Collections.Array()).AsGodotArray(), index);
@@ -463,7 +449,7 @@ public sealed partial class FieldMenu : PanelContainer
     {
         var list = new List<int>();
         for (int index = 0; index < _boxEntries.Count; index++)
-            if (BoxCategory(_boxEntries[index]) == category && !_pending.Contains(index)) list.Add(index);
+            if (BoxCategory(_boxEntries[index]) == category && !_box.Pending.Contains(index)) list.Add(index);
         return list;
     }
 
@@ -483,7 +469,7 @@ public sealed partial class FieldMenu : PanelContainer
         if (thing.VariantType == Variant.Type.Int)
         {
             int id = thing.AsInt32();
-            int count = (_storing ? _view.Items : _view.StoredItems).GetValueOrDefault(id);
+            int count = (_box.Storing ? _view.Items : _view.StoredItems).GetValueOrDefault(id);
             var item = _view.BagEntry(new GDictionary { ["kind"] = "item", ["id"] = id, ["count"] = count });
             return new ItemMenu.Row(item.Name, count, -1, item.Help);
         }
@@ -491,11 +477,11 @@ public sealed partial class FieldMenu : PanelContainer
         string kind = entry["kind"].AsString();
         if (kind == "weapons")
             foreach (var weapon in _view.Weapons())
-                if (weapon["entry"].AsGodotDictionary().RecursiveEqual(entry)) return WeaponRow(weapon) with { Badge = _storing && _view.Holds(weapon) ? 2 : 0 };
+                if (weapon["entry"].AsGodotDictionary().RecursiveEqual(entry)) return WeaponRow(weapon) with { Badge = _box.Storing && _view.Holds(weapon) ? 2 : 0 };
         var record = entry["record"].AsGodotDictionary();
         var shown = _view.BagEntry(new GDictionary { ["kind"] = kind switch { "blades" => "blade", "grips" => "grip", _ => kind }, ["record"] = record });
         // Ashley's own things carry their SET and EQP badges (footage: the container's BLADES).
-        return new ItemMenu.Row(_view.EquipmentName(entry), -1, shown.Icon, shown.Help, shown.Material, Badge: _storing ? _view.Badge(entry) : 0);
+        return new ItemMenu.Row(_view.EquipmentName(entry), -1, shown.Icon, shown.Help, shown.Material, Badge: _box.Storing ? _view.Badge(entry) : 0);
     }
 
     private ItemMenu.Container BoxView((string, string, string, int)? confirm = null, string empty = "")
@@ -513,191 +499,84 @@ public sealed partial class FieldMenu : PanelContainer
     /// <summary>The container's input: its menu, a transfer list, or the confirmation.</summary>
     private bool StepContainer(Func<string, bool> pressed, int step)
     {
-        if (_boxStage == -1)
+        _box.Cursor = _cursor;
+        var result = _box.Step(pressed, step, MemoryCardMenu.AccessFrames, BoxCandidates, selected =>
         {
-            if (step != 0) { _cursor = 1 - _cursor; _view.MenuSound(FieldView.MenuChange); }
-            bool yes = pressed("ps_circle") && _cursor == 0;
-            if (yes)
-            {
-                // The cards are read first, the CONTAINER header over the backdrop.
-                _view.MenuSound(FieldView.MenuSelect);
-                _boxStage = -2;
-                _boxAccess = 0;
+            var thing = _boxEntries[selected];
+            string refusal = BoxDiscard(thing);
+            if (refusal.Length > 0) return (refusal, false);
+            bool removed = thing.VariantType != Variant.Type.Int || (_box.Storing ? _view.Items : _view.StoredItems).GetValueOrDefault(thing.AsInt32()) == 0;
+            if (removed) _boxEntries.RemoveAt(selected);
+            return ("", removed);
+        });
+        _cursor = _box.Cursor;
+        PlaySound(result.Sound);
+        if (result.DiscardSound) _view.MenuSound(28);
+        if (result.ClearSystemBox) _view.SystemBox.Text = "";
+        switch (result.Action)
+        {
+            case ContainerAction.EnterAccess:
                 _items.Enter();
                 _items.ShowAshley(null, "");
-                _view.SystemBox.Text = "";
-            }
-            else if (pressed("ps_circle") || pressed("ps_triangle") || pressed("ps_cross"))
-            {
-                _view.MenuSound(FieldView.MenuLeave);
-                _view.SystemBox.Text = "";
+                break;
+            case ContainerAction.Close:
                 Show(false);
                 return false;
-            }
-            return true;
-        }
-        if (_boxStage == -2)
-        {
-            if (++_boxAccess < MemoryCardMenu.AccessFrames) return true;
-            _boxStage = 0;
-            _cursor = 0;
-            return true;
-        }
-        if (_boxStage == 3)
-        {
-            // YES saves (the container's contents are kept on the memory card); NO or leaving goes back to the field,
-            // the transfer kept only until the game is next left unsaved (footage: Cross back to the field, then DATA).
-            if (step != 0) { _cursor = 1 - _cursor; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_circle") && _cursor == 0)
-            {
-                _view.MenuSound(FieldView.MenuSelect);
+            case ContainerAction.OpenSave:
                 _cards.OpenSave(_view.ContainerLocation);
-            }
-            else if (pressed("ps_circle") || pressed("ps_triangle") || pressed("ps_cross"))
-            {
-                _view.MenuSound(FieldView.MenuLeave);
-                Show(false);
-                return false;
-            }
-            return true;
-        }
-        if (_boxStage == 0)
-        {
-            if (step != 0) _cursor = (_cursor + step + 3) % 3;
-            if (pressed("ps_circle"))
-            {
-                // OK ends the transfer, asking first whether to save: the container's contents are kept on the card.
-                if (_cursor == 2) { LeaveContainer(); return true; }
-                _storing = _cursor == 1;
-                _boxStage = 1;
-                _boxCategory = BoxPicked;
-                _boxAction = -1;
-                _pending.Clear();
+                break;
+            case ContainerAction.LoadEntries:
                 _boxEntries.Clear();
-                _boxEntries.AddRange(ContainerList(_storing ? 0 : 1));
-                _cursor = 0;
-            }
-            else if (pressed("ps_triangle") || pressed("ps_cross")) LeaveContainer();
-            return true;
-        }
-        if (_boxStage == 2)
-        {
-            if (step != 0) _boxConfirm = 1 - _boxConfirm;
-            if (pressed("ps_circle") && _boxConfirm == 0)
-            {
-                foreach (int index in _pending)
+                _boxEntries.AddRange(ContainerList(_box.Storing ? 0 : 1));
+                break;
+            case ContainerAction.CommitTransfer:
+                foreach (int index in _box.Pending)
                 {
                     var thing = _boxEntries[index];
-                    if (thing.VariantType == Variant.Type.Int) _view.MoveItems(thing.AsInt32(), _storing);
-                    else if (_storing) _view.Store(thing.AsGodotDictionary());
+                    if (thing.VariantType == Variant.Type.Int) _view.MoveItems(thing.AsInt32(), _box.Storing);
+                    else if (_box.Storing) _view.Store(thing.AsGodotDictionary());
                     else _view.Retrieve(thing.AsGodotDictionary());
                 }
-                _pending.Clear();
-                _boxStage = 0;
-                _cursor = _storing ? 1 : 0;
-            }
-            else if (pressed("ps_circle") || pressed("ps_cross") || pressed("ps_triangle")) _boxStage = 1;
-            return true;
-        }
-        var candidates = _boxCategory == BoxPicked ? new List<int>(_pending) : BoxCandidates(_boxCategory);
-        if (_boxAction >= 0)
-        {
-            // A thing's actions: up and down choose, Circle does it, Cross or Triangle puts them away.
-            if (step != 0) { _boxAction = (_boxAction + step + 3) % 3; _boxRefusal = ""; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_triangle") || pressed("ps_cross")) { _boxAction = -1; _boxRefusal = ""; _view.MenuSound(FieldView.MenuLeave); }
-            else if (pressed("ps_circle") && candidates.Count > 0)
-            {
-                int selected = candidates[Math.Min(_cursor, candidates.Count - 1)];
-                var thing = _boxEntries[selected];
-                if (_boxAction == 1)
-                {
-                    _boxRefusal = BoxDiscard(thing);
-                    _view.MenuSound(_boxRefusal.Length > 0 ? FieldView.MenuInvalid : 28);
-                    if (_boxRefusal.Length > 0) return true;
-                    if (thing.VariantType != Variant.Type.Int || (_storing ? _view.Items : _view.StoredItems).GetValueOrDefault(thing.AsInt32()) == 0)
-                    {
-                        _boxEntries.RemoveAt(selected);
-                        for (int picked = 0; picked < _pending.Count; picked++) if (_pending[picked] > selected) _pending[picked]--;
-                    }
-                }
-                else
-                {
-                    _view.MenuSound(FieldView.MenuSelect);
-                    if (_boxAction == 0) _pending.Add(selected);
-                }
-                _boxAction = -1;
-                _cursor = Math.Max(0, Math.Min(_cursor, BoxCandidates(_boxCategory).Count - 1));
-            }
-            return true;
-        }
-        int across = (pressed("ps_right") || pressed("ps_r1") ? 1 : 0) - (pressed("ps_left") || pressed("ps_l1") ? 1 : 0);
-        if (across != 0) { _boxCategory = (_boxCategory + across + 8) % 8; _cursor = 0; }
-        if (candidates.Count > 0 && step != 0) _cursor = (_cursor + step + candidates.Count) % candidates.Count;
-        if (pressed("ps_circle") && candidates.Count > 0)
-        {
-            // On the picked page Circle puts a thing back; elsewhere it opens the thing's actions.
-            if (_boxCategory == BoxPicked)
-            {
-                _pending.RemoveAt(Math.Min(_cursor, candidates.Count - 1));
-                _cursor = Math.Max(0, Math.Min(_cursor, _pending.Count - 1));
-            }
-            else { _boxAction = 0; _boxRefusal = ""; }
-        }
-        // Triangle cancels the transfer; Cross ends it, asking first when something was picked.
-        else if (pressed("ps_triangle")) { _pending.Clear(); _boxStage = 0; _cursor = _storing ? 1 : 0; }
-        else if (pressed("ps_cross"))
-        {
-            if (_pending.Count > 0) { _boxStage = 2; _boxConfirm = 0; }
-            else { _boxStage = 0; _cursor = _storing ? 1 : 0; }
+                _box.Pending.Clear();
+                break;
         }
         return true;
-    }
-
-    /// <summary>
-    /// Asks, as the container is left, "The container transaction will be cancelled if game is not saved. Save?"
-    /// (MENU7.PRG) under CAUTION, YES chosen, YES and NO at (194, 148) over the backdrop under CONTAINER.
-    /// </summary>
-    private void LeaveContainer()
-    {
-        _view.MenuSound(FieldView.MenuSelect);
-        _boxStage = 3;
-        _cursor = 0;
     }
 
     /// <summary>Shows the container's screen for its stage.</summary>
     private void DrawContainer()
     {
-        if (_boxStage is -2 or 3)
+        if (_box.Stage is -2 or 3)
         {
-            if (_boxStage == -2) _items.SetHeader(BoxString(0), CardString(22));
+            if (_box.Stage == -2) _items.SetHeader(BoxString(0), CardString(22));
             else _items.SetHeader(BoxString(0), CheckString(4), new[] { new ItemMenu.Row(CheckString(1), -1, -1, ""), new ItemMenu.Row(CheckString(2), -1, -1, "") }, _cursor);
             return;
         }
-        if (_boxStage == 0)
+        if (_box.Stage == 0)
         {
             var rows = new List<ItemMenu.Row> { new(BoxString(12), -1, -1, BoxString(13)), new(BoxString(14), -1, -1, BoxString(15)), new(BoxView().Ok, -1, -1, BoxString(1)) };
             _items.SetContainerTop(BoxString(0), rows, _cursor, BoxView());
             return;
         }
-        var counts = BoxCounts(_storing);
-        int[] limits = _storing ? GadgetBag.Limits : BoxView().BoxLimits;
-        if (_boxStage == 2)
+        var counts = BoxCounts(_box.Storing);
+        int[] limits = _box.Storing ? GadgetBag.Limits : BoxView().BoxLimits;
+        if (_box.Stage == 2)
         {
-            var picked = _pending.ConvertAll(index => BoxRow(_boxEntries[index]));
-            _items.SetContainerList(BoxString(_storing ? 17 : 16), 7, BoxString(_storing ? 26 : 25), $"{_pending.Count}/{limits[6],3}", picked, 0,
-                BoxView((BoxString(_storing ? 11 : 10), BoxString(8).TrimStart('G'), BoxString(9).TrimStart('G'), _boxConfirm)));
+            var picked = _box.Pending.ConvertAll(index => BoxRow(_boxEntries[index]));
+            _items.SetContainerList(BoxString(_box.Storing ? 17 : 16), 7, BoxString(_box.Storing ? 26 : 25), $"{_box.Pending.Count}/{limits[6],3}", picked, 0,
+                BoxView((BoxString(_box.Storing ? 11 : 10), BoxString(8).TrimStart('G'), BoxString(9).TrimStart('G'), _box.Confirm)));
             return;
         }
-        if (_boxCategory == BoxPicked)
+        if (_box.Category == BoxPicked)
         {
             // What has been picked, with what the list is for when it is empty.
-            _items.SetContainerList(BoxString(_storing ? 17 : 16), BoxPicked, BoxString(_storing ? 26 : 25), $"{_pending.Count}/{limits[6],3}",
-                _pending.ConvertAll(index => BoxRow(_boxEntries[index])), _cursor, BoxView(empty: BoxString(_storing ? 30 : 29)));
+            _items.SetContainerList(BoxString(_box.Storing ? 17 : 16), BoxPicked, BoxString(_box.Storing ? 26 : 25), $"{_box.Pending.Count}/{limits[6],3}",
+                _box.Pending.ConvertAll(index => BoxRow(_boxEntries[index])), _cursor, BoxView(empty: BoxString(_box.Storing ? 30 : 29)));
             return;
         }
-        var candidates = BoxCandidates(_boxCategory);
-        _items.SetContainerList(BoxString(_storing ? 17 : 16), _boxCategory, BoxString(18 + _boxCategory), $"{counts[_boxCategory]}/{limits[_boxCategory],3}",
-            candidates.ConvertAll(index => BoxRow(_boxEntries[index])), _cursor, BoxView(empty: BoxString(_storing ? 28 : 27)), _boxAction >= 0 ? BoxActions() : null, Math.Max(0, _boxAction));
+        var candidates = BoxCandidates(_box.Category);
+        _items.SetContainerList(BoxString(_box.Storing ? 17 : 16), _box.Category, BoxString(18 + _box.Category), $"{counts[_box.Category]}/{limits[_box.Category],3}",
+            candidates.ConvertAll(index => BoxRow(_boxEntries[index])), _cursor, BoxView(empty: BoxString(_box.Storing ? 28 : 27)), _box.ActionCursor >= 0 ? BoxActions() : null, Math.Max(0, _box.ActionCursor));
     }
 
     /// <summary>The container page's list: equipment entries, then item ids, from Ashley (tab 0) or the container.</summary>
@@ -1928,7 +1807,7 @@ public sealed partial class FieldMenu : PanelContainer
         if (_items.Visible && !itemMenu && _page != Items && _page != Container && _page != Status) _items.ShowAshley(null, "");
         // The field darkens behind the gadget bag (retail footage: to about 45%).
         if (_page == Chest || _bagDimmed) { _bagDimmed = Visible && _page == Chest; _view.DimField(_bagDimmed ? 0.55f : 0); }
-        bool asking = Visible && _page == Container && _boxStage == -1;
+        bool asking = Visible && _page == Container && _box.Stage == -1;
         bool statusPage = Visible && _page == Status && _view.Content.Has("status_menu");
         _items.Visible = itemMenu || statusPage || Visible && (_renaming != null || _page == Container && !asking || _page == Data || _cards.Open);
         if (asking)
