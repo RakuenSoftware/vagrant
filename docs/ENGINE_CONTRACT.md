@@ -86,7 +86,10 @@ in portable `System.Numerics` coordinates. `gameplay/field/FieldPlayer.cs`
 owns 30 Hz on-foot locomotion (walking, running, wall sliding, climbing,
 ledge grabs, jumping, ceiling bounces and falling) over the engine-agnostic
 `IFieldActorBody` port. `gameplay/field/ResultsState.cs` owns MENUF/ENDING
-score reckoning, rank thresholds, bonus reel selection and 30 Hz timing.
+score reckoning, rank thresholds, bonus reel selection and 30 Hz timing, while
+`gameplay/ending/EndingPlayer.cs` owns the 60 Hz ENDING/ENDING.PRG credits
+bytecode interpreter, 32-task scheduler, LZSS illustration unpacking, GTE
+rippling title mesh and Start-skip fade over `Ps1GpuCanvas`.
 `gameplay/field/WeatherState.cs` owns 30 Hz rain and ember simulation, while
 `WolEngine.Core`'s `Ps1GpuCanvas` owns the reusable PlayStation 1 2D GPU
 VRAM/ordering-table rasterizer behind `RetailScreen`.

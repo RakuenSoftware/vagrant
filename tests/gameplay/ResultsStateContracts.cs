@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using Wol.Engine.Imaging;
+using Wol.Games.Vagrant.Ending;
 using Wol.Games.Vagrant.Field;
 
 internal static class ResultsStateContracts
@@ -44,6 +46,37 @@ internal static class ResultsStateContracts
         if (state.Showing || state.Result.Amount <= 0)
             throw new InvalidOperationException("Results screen did not close and return the landed bonus.");
 
-        Console.WriteLine("RESULTS_STATE_CONTRACTS_OK: score reckoning, rank thresholds, bonus reel spin/land and sound triggers");
+        // EndingPlayer: GTE Divide/Project, Sine/Ease, script execution and 128-frame Start skip onto Ps1GpuCanvas.
+        if (EndingPlayer.Divide(512, 512) != 0x10000 || EndingPlayer.Project(0, 0, 0) != (160, 112))
+            throw new InvalidOperationException("EndingPlayer GTE Divide/Project center mismatch.");
+        var canvas = new Ps1GpuCanvas();
+        var player = new EndingPlayer(canvas);
+        var sine = new ushort[1026];
+        for (int i = 0; i < 513; i++)
+        {
+            double rad = i * Math.PI / 2048.0;
+            sine[i * 2] = (ushort)Math.Round(Math.Sin(rad) * 4096.0);
+            sine[i * 2 + 1] = (ushort)Math.Round(Math.Cos(rad) * 4096.0);
+        }
+        // Script: 5 (FadeIn), 4, 2 (Mark), 1, 200 (Wait 400 frames), 255 (End).
+        byte[] script = { 5, 4, 2, 1, 200, 255 };
+        player.LoadSynthetic(script, 0, sine);
+        if (player.Sine(1024) != 4096 || player.Sine(3072) != -4096 || player.Ease(0, 64, 128) != 2048)
+            throw new InvalidOperationException("EndingPlayer Sine/Ease mismatch.");
+        // Step 1 triggers Start skip; skip completes after 128 ticks of Skip task (total 129 steps).
+        player.Step(startPressed: true);
+        canvas.EndFrame();
+        for (int i = 0; i < 127 && !player.Done; i++)
+        {
+            player.Step(startPressed: false);
+            canvas.EndFrame();
+        }
+        if (player.Done) throw new InvalidOperationException("EndingPlayer Start skip finished too early.");
+        player.Step(startPressed: false);
+        canvas.EndFrame();
+        if (!player.Done || player.Frames != 129)
+            throw new InvalidOperationException($"EndingPlayer Start skip did not finish on frame 129: Done={player.Done}, Frames={player.Frames}.");
+
+        Console.WriteLine("RESULTS_STATE_CONTRACTS_OK: score reckoning, rank thresholds, bonus reel spin/land, sound triggers and EndingPlayer credits/skip without Godot");
     }
 }
