@@ -286,5 +286,35 @@ internal static class BattleContracts
 
         // Unseal succeeds when roll=0.
         if (!resolver.Unseals(ashley)) throw new InvalidOperationException("Unseal should succeed on roll 0.");
+
+        // BattleTargeting: Scan + LineOfFire fighter interception and floor voiding.
+        var caster = new BattleFighter { Side = 1, Hp = 100, MaxHp = 100, Girth = 40, Height = 128 };
+        var blocker = new BattleFighter { Side = 4, Hp = 100, MaxHp = 100, Girth = 60, Height = 128, DefaultLimb = 0, Limbs = { new BattleLimb { Hp = 50, MaxHp = 50 } } };
+        var farTarget = new BattleFighter { Side = 4, Hp = 100, MaxHp = 100, Girth = 60, Height = 128, DefaultLimb = 0, Limbs = { new BattleLimb { Hp = 50, MaxHp = 50 } } };
+        var positions = new Dictionary<BattleFighter, Vector3>
+        {
+            [caster] = new Vector3(0, 0, 0),
+            [blocker] = new Vector3(0, 0, 128),
+            [farTarget] = new Vector3(0, 0, 256),
+        };
+        var sphere = BattleShape.Of(new[] { 10, 10, 10, 1 }, 0, new Vector3(0, -64, 0));
+        var scanned = BattleTargeting.Scan(caster, sphere, (Area: false, Self: false, Limbs: false, Sides: 4),
+            positions.Keys, _ => true, f => positions[f] + new Vector3(0, -64, 0), (f, _) => positions[f] + new Vector3(0, -64, 0));
+        if (scanned.Count != 2) throw new InvalidOperationException("BattleTargeting.Scan did not find both enemies in sphere.");
+
+        var lofRes = new BattleResolution { Caster = caster };
+        var lofEntry = new BattleOutcome { Who = farTarget, Limb = 0 };
+        BattleTargeting.LineOfFire(lofRes, lofEntry, positions.Keys, _ => true,
+            f => positions[f], f => positions[f] + new Vector3(0, -64, 0), (f, _) => positions[f] + new Vector3(0, -64, 0),
+            Array.Empty<(string, int, int, float)>(), _ => null, Array.Empty<Vector3>(), _ => null);
+        if (!ReferenceEquals(lofEntry.Who, blocker))
+            throw new InvalidOperationException("BattleTargeting.LineOfFire did not redirect missile to intervening fighter.");
+
+        var floorEntry = new BattleOutcome { Who = farTarget, Limb = 0 };
+        BattleTargeting.LineOfFire(lofRes, floorEntry, new[] { caster, farTarget }, _ => true,
+            f => positions[f], f => positions[f] + new Vector3(0, -64, 0), (f, _) => positions[f] + new Vector3(0, -64, 0),
+            Array.Empty<(string, int, int, float)>(), _ => null, Array.Empty<Vector3>(), _ => -100f);
+        if (!floorEntry.Void)
+            throw new InvalidOperationException("BattleTargeting.LineOfFire did not void missile hitting floor.");
     }
 }

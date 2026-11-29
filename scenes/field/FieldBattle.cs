@@ -681,157 +681,33 @@ public sealed partial class FieldBattle
     /// <summary>A fighter's middle, its model's centre height above its feet (BATTLE.PRG 0x800a190c), where its shapes are centred.</summary>
     private static Vector3 Middle(Combatant c) => c.Actor.Position + new Vector3(0, c.Centre, 0);
 
-    /// <summary>
-    /// What a shape holds, in actor order (BATTLE.PRG 0x80071f68): the fighters the action's target kind takes (its side
-    /// bits, 0x800E81D4: 7 for fighters; the user only when the kind allows, 0x800E81B4), each by its middle, or for a kind
-    /// that takes limbs (0x800E81C4) each of their limbs by its point (0x800a1b9c).
-    /// </summary>
-    /// <remarks>Only fighters are scanned here; traps (0x20) and map objects (0x80) are the room's (<see cref="FieldView.Cast"/>).</remarks>
-    private List<(Combatant Who, int Limb)> Scan(ActionRecord record, Combatant caster, BattleShape shape)
-    {
-        var kind = _view.Content.Field.TargetKind(record.TargetKind);
-        var found = new List<(Combatant, int)>();
-        if ((kind.Sides & 7) == 0) return found;
-        foreach (var c in Combatants.Values)
-        {
-            if (c == caster && !kind.Self || !Takes(c, kind.Sides)) continue;
-            if (!kind.Limbs) { if (shape.Holds(ToNumerics(Middle(c)))) found.Add((c, c.Struck)); continue; }
-            for (int limb = 0; limb < c.Limbs.Count; limb++)
-                if (c.Limbs[limb].MaxHp > 0 && shape.Holds(ToNumerics(Aim(c, limb)))) found.Add((c, limb));
-        }
-        return found;
-    }
+    private List<(Combatant Who, int Limb)> Scan(ActionRecord record, Combatant caster, BattleShape shape) =>
+        BattleTargeting.Scan(caster, shape, _view.Content.Field.TargetKind(record.TargetKind), Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)));
 
-    /// <summary>
-    /// Everything an action aimed at <paramref name="target"/> (and its limb) takes (BATTLE.PRG 0x800708ec, 0x80070b04):
-    /// for kinds 2, 4, 6 and 8 those of the range's <paramref name="candidates"/> inside the area round the chosen point
-    /// (the record's bytes 8 to 11, unturned; 0x80072734, 0x8007053c); for kinds 11 and 12 every fighter or limb inside
-    /// the range's shape from the user aimed at the point, pitched up a quarter turn (0x800719fc); else the target alone.
-    /// </summary>
-    private List<(Combatant Who, int Limb)> Area(ActionRecord record, Combatant caster, Combatant target, int limb, List<(Combatant Who, int Limb)> candidates)
-    {
-        bool limbs = _view.Content.Field.TargetKind(record.TargetKind).Limbs;
-        Vector3 Point(Combatant c, int l) => limbs && l >= 0 ? Aim(c, l) : Middle(c);
-        var point = Point(target, limb);
-        switch (record.TargetKind)
-        {
-            case 2 or 4 or 6 or 8:
-            {
-                var area = BattleShape.Of(record.Area, 0, ToNumerics(point));
-                return candidates.FindAll(c => area.Holds(ToNumerics(Point(c.Who, c.Limb))));
-            }
-            case 11 or 12:
-            {
-                var from = Middle(caster);
-                var to = point - from;
-                int pitch = (int)(Mathf.Atan2(to.Y, new Vector2(to.X, to.Z).Length()) * 4096 / Mathf.Tau / 16) + 64;
-                return Scan(record, caster, new BattleShape(record.Range[3] & 7, record.Range[0], record.Range[1], record.Range[2], pitch, caster.Actor.FacingToward(point), ToNumerics(from)));
-            }
-            default:
-                return Request(record, target, limb);
-        }
-    }
+    private List<(Combatant Who, int Limb)> Area(ActionRecord record, Combatant caster, Combatant target, int limb, List<(Combatant Who, int Limb)> candidates) =>
+        BattleTargeting.Area(record, caster, target, limb, candidates, _view.Content.Field.TargetKind(record.TargetKind), Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)), (c, p) => c.Actor.FacingToward(ToGodot(p)));
 
-    /// <summary>
-    /// Whether a fighter can be taken by an action whose kind names <paramref name="sides"/> (BATTLE.PRG 0x80071f68): one
-    /// of its sides, not out of the battle (0x8000), and present (0x800a0be0's flags 0x3000001 = 1: living, shown).
-    /// </summary>
-    private static bool Takes(Combatant c, int sides) =>
-        (c.Side & sides) != 0 && (c.Side & 0x8000) == 0 && !c.Dead && c.Hp > 0 && !c.Suspended && !c.Cube && c.Actor.Visible;
+    private static bool Takes(Combatant c, int sides) => BattleTargeting.Takes(c, sides, c.Actor.Visible);
 
-    /// <summary>
-    /// What an action launched at <paramref name="target"/> takes (BATTLE.PRG 0x80072ec4 then 0x80070f28, the same for
-    /// Ashley and the enemies): for an area kind, those its range shape holds round its user (turned with it) and then
-    /// its area (<see cref="Area"/>); else the target alone.
-    /// </summary>
-    private List<(Combatant Who, int Limb)> Targets(ActionRecord record, Combatant caster, Combatant target, int limb)
-    {
-        if (record.TargetKind is not (2 or 4 or 6 or 8 or 11 or 12)) return Request(record, target, limb);
-        var range = BattleShape.Of(record.Range[0] == 255 ? caster.WeaponRange : record.Range, caster.Actor.Facing, ToNumerics(Middle(caster)));
-        return Area(record, caster, target, limb, Scan(record, caster, range));
-    }
+    private List<(Combatant Who, int Limb)> Targets(ActionRecord record, Combatant caster, Combatant target, int limb) =>
+        BattleTargeting.Targets(record, caster, target, limb, caster.Actor.Facing, _view.Content.Field.TargetKind(record.TargetKind), Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)), (c, p) => c.Actor.FacingToward(ToGodot(p)));
 
-    /// <summary>
-    /// What the planner reckons an area action on one target with (BATTLE.PRG 0x800863a4): the shape round the target (the
-    /// record's area, kinds 2, 4, 6 and 8) or aimed at it from the user (its range, 11 and 12); then kinds 1 to 4 take
-    /// the target whole, 5 and 7 its given limb, and 6, 8, 11 and 12 each of the target's limbs inside the shape, and no
-    /// other fighter.
-    /// </summary>
-    private List<(Combatant Who, int Limb)> Reckoned(ActionRecord record, Combatant caster, Combatant target, int limb)
-    {
-        var point = Middle(target);
-        BattleShape shape;
-        if (record.TargetKind is 11 or 12)
-        {
-            var from = Middle(caster);
-            var to = point - from;
-            int pitch = (int)(Mathf.Atan2(to.Y, new Vector2(to.X, to.Z).Length()) * 4096 / Mathf.Tau / 16) + 64;
-            shape = new BattleShape(record.Range[3] & 7, record.Range[0], record.Range[1], record.Range[2], pitch, caster.Actor.FacingToward(point), ToNumerics(from));
-        }
-        else shape = BattleShape.Of(record.Area, 0, ToNumerics(point));
-        var taken = new List<(Combatant, int)>();
-        switch (record.TargetKind)
-        {
-            case <= 4: taken.Add((target, target.Struck)); break;
-            case 5 or 7: taken.Add((target, limb)); break;
-            case 6 or 8 or 11 or 12:
-                for (int l = 0; l < target.Limbs.Count; l++)
-                    if (target.Limbs[l].MaxHp > 0 && shape.Holds(ToNumerics(Aim(target, l)))) taken.Add((target, l));
-                break;
-        }
-        return taken;
-    }
+    private List<(Combatant Who, int Limb)> Reckoned(ActionRecord record, Combatant caster, Combatant target, int limb) =>
+        BattleTargeting.Reckoned(record, caster, target, limb, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)), (c, p) => c.Actor.FacingToward(ToGodot(p)));
 
-    /// <summary>
-    /// A missile's line of fire to an entry (BATTLE.PRG 0x800e6c34, from 0x80085f44 on a live resolve): from the user's
-    /// middle to the target's point in 32 steps, each step testing every fighter but the user on sides 1, 4 or 0x10 (a
-    /// box 63 units each way across and 128 high on its feet, ahead of the user) and then the floor. A fighter in the
-    /// way takes the entry, at its own limb, unless it is the target (the result is marked redirected, +0x48); the floor
-    /// makes the entry a place (+0x40), which every effect passes by.
-    /// </summary>
-    /// <remarks>A fighter's box is its model's girth across and height high (actor +0x63c, +0x63e) on its feet. A crate is
-    /// an actor (0x800765b0, side 0x10) whose body is an object of the table at 0x800f45e0 (0x8009998c), boxed 63 across
-    /// and 128 high on its body's place, the bottom of the crate. Then the room's moving platforms stop it within 64
-    /// across and from their point to 64 under it (0x800e6ba0, the list of 0x8008d2c0).</remarks>
-    private void LineOfFire(BattleResolution r, BattleOutcome entry)
-    {
-        if (entry.Void || r.Caster is not Combatant caster || entry.Who is not Combatant target) return;
-        var from = Middle(caster);
-        var to = entry.Limb >= 0 ? Aim(target, entry.Limb) : Middle(target);
-        var step = new Vector3(Mathf.Floor((to.X - from.X) / 32), Mathf.Floor((to.Y - from.Y) / 32), Mathf.Floor((to.Z - from.Z) / 32));
-        var point = from;
-        for (int i = 0; i < 32; i++)
-        {
-            point += step;
-            foreach (var c in Combatants.Values)
-            {
-                if (c == caster || c.Dead || c.Cube || !c.Actor.Visible || (c.Side & 0xFFEA) != 0) continue;
-                var at = c.Actor.Position;
-                int half = c.Height / 2;
-                if (Math.Abs(at.X - point.X) >= c.Girth || Math.Abs(at.Y - half - point.Y) >= half || Math.Abs(at.Z - point.Z) >= c.Girth) continue;
-                if ((at.X - from.X) * step.X + (at.Z - from.Z) * step.Z < 0) continue;
-                if (c != entry.Who) { entry.Who = c; entry.Limb = c.Struck; }
-                return;
-            }
-            foreach (var crate in _view.Crates)
-            {
-                var at = new Vector3(crate.X * 128 + 64, crate.Bottom, crate.Z * 128 + 64);
-                if (Math.Abs(at.X - point.X) >= 63 || Math.Abs(at.Y - 64 - point.Y) >= 64 || Math.Abs(at.Z - point.Z) >= 63) continue;
-                if ((at.X - from.X) * step.X + (at.Z - from.Z) * step.Z < 0) continue;
-                // The crate takes the entry, whole.
-                if (Crate(crate.Id) is { } cube) { entry.Who = cube; entry.Limb = -1; }
-                else entry.Void = true;
-                return;
-            }
-            foreach (var at in _view.PlatformPoints())
-                if (Math.Abs(at.X - point.X) < 64 && Math.Abs(at.Y + 32 - point.Y) < 32 && Math.Abs(at.Z - point.Z) < 64) { entry.Void = true; return; }
-            if (_view.FloorAt(point) is { } floor && point.Y >= floor) { entry.Void = true; return; }
-        }
-    }
+    private void LineOfFire(BattleResolution r, BattleOutcome entry) =>
+        BattleTargeting.LineOfFire(r, entry, Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(c.Actor.Position), c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)),
+            System.Linq.Enumerable.Select(_view.Crates, crate => (crate.Id, crate.X, crate.Z, crate.Bottom)),
+            id => Crate(id),
+            System.Linq.Enumerable.Select(_view.PlatformPoints(), ToNumerics),
+            p => _view.FloorAt(ToGodot(p)));
 
-    /// <summary>The fighters and limbs an action on <paramref name="target"/> takes: the limb chosen for one that takes limbs, else the fighter's own (its data's +0x36).</summary>
     private List<(Combatant Who, int Limb)> Request(ActionRecord record, Combatant target, int limb) =>
-        new() { (target, _view.Content.Field.TargetKind(record.TargetKind).Limbs && limb >= 0 ? limb : target.Struck) };
+        BattleTargeting.Request(target, limb, _view.Content.Field.TargetKind(record.TargetKind).Limbs);
 
     /// <summary>
     /// The battle abilities' timing (BATTLE.PRG 0x80078AB4), in 60 Hz ticks about the moment the hit lands: a button set

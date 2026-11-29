@@ -114,15 +114,16 @@ cleared-game New Game+ save transform.
 state machine, orbit/zoom/pan, visited-room stepping, area picker and 3D view math.
 `gameplay/field/EffectSimulation.cs` owns visual-effect curve/envelope/cubic
 interpolation, 4-channel camera shake, particle physics and sprite-program bytecode.
-`gameplay/battle/BattleModels.cs` and `gameplay/battle/BattleResolver.cs` own
-the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
-`BattleFighter`, `BattleShape`, `BattleOutcome`, `BattleResolution`) and action
-resolver (hit rolls, physical/magic/healing/trap formulas, limb splits, gear
-wear/drift, status timers/settling, body collision and cost payment) over the
-read-only `IBattleRules` contract implemented by `FieldContent`, while
-`gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI navigation map
-(tile attributes, pit flood-fill, crate stacks, trap/reserve marks, walls,
-bounds and flyer ceiling).
+`gameplay/battle/BattleModels.cs`, `gameplay/battle/BattleResolver.cs` and
+`gameplay/battle/BattleTargeting.cs` own the retail BATTLE.PRG combat data model
+(`BattleGear`, `BattleLimb`, `BattleFighter`, `BattleShape`, `BattleOutcome`,
+`BattleResolution`), action resolver (hit rolls, physical/magic/healing/trap
+formulas, limb splits, gear wear/drift, status timers/settling, body collision
+and cost payment) and spatial targeting/AoE/32-step projectile line-of-fire
+raycasting over the read-only `IBattleRules` contract implemented by
+`FieldContent`, while `gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI
+navigation map (tile attributes, pit flood-fill, crate stacks, trap/reserve
+marks, walls, bounds and flyer ceiling).
 `gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, AI-word
 bit decoding (`ConfigureFromAiWord`), behaviour/order/body enums, planned moves,
 scripted-walk cloning, body turning/twisting, flyer pacing and detour steering
