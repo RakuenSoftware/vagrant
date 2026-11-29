@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using Wol.Engine.Flow;
+using Wol.Games.Vagrant.Field;
 using Wol.Engine.Install;
 using Wol.Games.Vagrant.Installation;
 
@@ -14,8 +16,14 @@ namespace Wol.Games.Vagrant.Tests;
 /// Rooms' local events (their door sections) are checked too. <c>--find=TEXT</c> also names the scripts whose messages hold TEXT, and <c>--dump=NAME</c> prints one's translation.
 /// Reports how often each opcode was left unpresented; <c>--opcode=XX</c> lists one opcode's uses.
 /// </summary>
-public partial class EventContracts : Node
+public partial class EventContracts : Node, IFlowPresentation<EventCommand>
 {
+    void IFlowPresentation<EventCommand>.Present(in PresentationReceipt receipt, in EventCommand command) =>
+        throw new InvalidOperationException("The compile check should not present commands.");
+
+    void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt) =>
+        throw new InvalidOperationException("The compile check should not cancel commands.");
+
     public override void _Ready()
     {
         string disc = "", find = "", dump = "", opcode = "";
@@ -108,8 +116,7 @@ public partial class EventContracts : Node
                 if (name == dump) GD.Print("EVENT_DUMP " + result.ToJsonString());
                 if (find.Length > 0 && System.Text.RegularExpressions.Regex.Unescape(result.ToJsonString()).Contains(find, StringComparison.OrdinalIgnoreCase)) GD.Print($"EVENT: \"{find}\" is in {name}");
                 // Every flow compiles onto the field's event world, as the field compiles it when the event starts.
-                var (_, _, invalid) = new Wol.Games.Vagrant.Scenes.Field.EventWorld().Compile(result["events"]!.AsArray());
-                if (invalid.Length != 0) throw new InvalidOperationException($"{name}: {invalid}");
+                new EventInterpreter(this).Load(name, result["events"]!.AsArray());
                 if (result["untranslated"]!.AsArray().Count > 0) unusable.Add($"{name} (untranslated {result["untranslated"]![0]})");
                 foreach (var entry in result["unpresented"]!.AsArray())
                 {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Godot;
@@ -8,6 +10,7 @@ using Wol.Engine;
 using Wol.Engine.Display;
 using Wol.Engine.Flow;
 using Wol.Engine.World;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Runtime;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
@@ -19,7 +22,7 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// The room's polygons keep their retail per-vertex colours, which the PlayStation applies to texels at up to twice
 /// their value; the converted document carries half that factor in display space and every material here restores it.
 /// The room event's flows run in the shared flow runtime on the retail 30 Hz event clock; this view presents their
-/// commands: the event camera, actors, text boxes, fades and threads.
+/// presentation commands for the event camera, actors, text boxes and fades.
 /// </summary>
 public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<EventCommand>
 {
@@ -101,31 +104,20 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The installed content.</summary>
     public RetailContent Content => _content;
     private FieldMenu _menu = null!;
-    private FlowRuntime<EventWorld, EventCommand>? _events;
-    /// <summary>The flags, switch and counters the scripts run against, and the bindings they compile onto.</summary>
-    private readonly EventWorld _world = new();
-    /// <summary>Each installed event file's compiled flows and their ids (the main flow first), compiled once.</summary>
-    private readonly Dictionary<string, (FlowProgram<EventWorld, EventCommand>[] Programs, string[] Ids)> _programs = new();
-    /// <summary>The running event's flow ids, by slot.</summary>
-    private string[] _flows = [];
-    private string _mainEvent = "";
-    /// <summary>Per flow, the presentation batch it last issued and the skippable section that batch waits in (or -1).</summary>
-    private (long Sequence, int Section)[] _sections = [];
-    /// <summary>Threads that started themselves again (f5 on their own number), restarted once the frame's flows have run.</summary>
-    private readonly List<int> _restarts = new();
-    private readonly List<PresentationReceipt> _completions = new();
+    private readonly EventInterpreter _events;
+    private readonly Dictionary<JsonElement, GDictionary> _eventArguments = new();
+
+    public FieldView() => _events = new(this);
+
     private readonly Dictionary<int, GDictionary> _boxes = new();
     private GDictionary? _balloonShapes;
     private Texture2D? _paper;
-    private readonly List<(PresentationReceipt Id, Func<bool> Done)> _waits = new();
     private bool _oddFrame;
     /// <summary>
     /// The screen's fade as the last room's field left it, for the next. A field starts black and fades in (subtracting
     /// 8 a frame), as a room entered by a door does, unless its event takes the screen over (the opening fades in itself).
     /// </summary>
     private FieldScene? _previousField;
-    /// <summary>Retail's random draws for the screen (the credits' wipe edge).</summary>
-    private readonly Random _random = new();
     private (Wol.Engine.World.ScreenFadeMode Mode, float Level, float Rate, bool Blank) _carriedFade = (Wol.Engine.World.ScreenFadeMode.Subtract, 1, -8 / 255f / 2, false);
     private EventRain _rain = null!;
     /// <summary>The game's own sound driver, playing the disc's sequences and banks live.</summary>
@@ -158,7 +150,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The sky's parallax for the camera's yaw and pitch (7e; 4096 a pixel a unit of angle).</summary>
     private Vector2 _skyParallax = new(4096, 4096);
 
-    private string _pendingChain = "", _musicAsset = "";
+    private string _musicAsset = "";
     // Room geometry group state: the camera-direction cut-away, whether the groups drawn only in first-person view
     // are hidden (as they are in ordinary play), and groups a script hid.
     private bool _cutaway = true;
@@ -175,8 +167,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private readonly Dictionary<string, string> _musicSlots = new();
     private Tween? _musicFade;
     private readonly HashSet<int> _hiddenGroups = new();
-    // Set when an event has handed the camera back itself (e9), so its end does not do it again.
-    private bool _returnSuppressed;
 
     private ImageTexture? _frameOverlay;
 
@@ -206,8 +196,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return ImageTexture.CreateFromImage(image);
     }
 
-    /// <summary>Retail b7 07: the event plays in the gameplay camera, and the next e9 is passed over.</summary>
-    private bool _gameplayInEvent, _skipReturn;
     private bool _zoomPressed;
     private FieldPlayer? _control;
     /// <summary>The room's battle: Ashley and the characters the room placed.</summary>
@@ -299,7 +287,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// The 1024 retail state flags (unsigned bytes), carried across events and rooms. They have one home, the event
     /// world, which story commands change and event conditions test; the field reads and writes the same table.
     /// </summary>
-    public int[] Flags => _world.Flags;
+    public int[] Flags => _events.Flags;
     private GDictionary? _pendingTransition;
     private PresentationReceipt? _transitionReceipt;
 
@@ -575,7 +563,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         SaveCount = save.GetValueOrDefault("save_count", 0).AsInt32();
         RunSaveCount = save.GetValueOrDefault("run_save_count", SaveCount).AsInt32();
         var flags = save["flags"].AsGodotArray();
-        for (int i = 0; i < flags.Count && i < EventWorld.FlagCount; i++) Flags[i] = flags[i].AsInt32();
+        for (int i = 0; i < flags.Count && i < EventInterpreter.FlagCount; i++) Flags[i] = flags[i].AsInt32();
         _inventoryLoaded = true;
         foreach (var (id, count) in save["items"].AsGodotDictionary()) Items[int.Parse(id.AsString())] = count.AsInt32();
         foreach (var record in save["equipment"].AsGodotArray()) Equipment.Add(record);
@@ -667,11 +655,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             {
                 EndOfContent = $"zone {zone}, room {map}";
                 ShowNotice($"The story continues in zone {zone}, room {map}, which is not on the disc.");
-                _events = null;
+                _events.Unload();
                 return;
             }
-            if (reloadZone || zone != Zone) _world.BeginZone(resume);
-            _world.BeginRoom(resume);
+            if (reloadZone || zone != Zone) _events.BeginZone(resume);
+            _events.BeginRoom(resume, continueEvent);
             if (Field != null)
             {
                 RememberEnemies();
@@ -694,15 +682,13 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             if (resume) _dropped.Clear();
             _sounds.Clear();
             _boxes.Clear();
-            _waits.Clear();
+            _events.ResetRoomWaits();
             _afterLid = null;
-            _completions.Clear();
             _floorLight = null;
             _skyVisible = true;
             _skyOffset = Vector2.Zero;
             _skyParallax = new Vector2(4096, 4096);
 
-            if (!continueEvent) _pendingChain = "";
             _cutaway = true;
             _hideFirstPerson = false;
             _lookAround = false;
@@ -872,17 +858,13 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>Whether no event is running or pending, so the player would have control.</summary>
-    public bool Settled => _events != null && !Active(0) && _pendingChain.Length == 0 && _pendingTransition == null && _door == null && (CameraIdle & 0xff) == 0xff;
+    public bool Settled => _events.Loaded && !_events.MainActive && !_events.ChainPending && _pendingTransition == null && _door == null && (CameraIdle & 0xff) == 0xff;
 
     /// <summary>What the event is waiting on: the view's own waits and the open dialogue boxes, for diagnosis.</summary>
-    public string WaitingOn => $"waits [{string.Join(", ", _waits.ConvertAll(w => $"{_flows[w.Id.Slot]}.{w.Id.Command}"))}] dialogues [{string.Join(", ", Field.Dialogues.Keys)}] choice {(_choice != null)} completions {_completions.Count} engine {Field?.CommandWaits}";
+    public string WaitingOn => $"{_events.Pending} dialogues [{string.Join(", ", Field.Dialogues.Keys)}] choice {(_choice != null)} engine {Field?.CommandWaits}";
 
     /// <summary>Where the main event is: its instruction; empty before it starts, "complete" once it has ended.</summary>
-    public string EventNode => _events == null ? "" : Active(0) ? "i" + _events.Instruction(0) : "complete";
-
-    /// <summary>Whether the running event's flow in <paramref name="slot"/> has started and not yet ended.</summary>
-    private bool Active(int slot) =>
-        _events != null && slot >= 0 && slot < _flows.Length && _events.Status(slot) is not (FlowStatus.Idle or FlowStatus.Complete or FlowStatus.Cancelled or FlowStatus.Faulted);
+    public string EventNode => _events.MainInstruction;
 
     /// <summary>Runs the event runtime; a script that breaks stops the field with its error.</summary>
     private void Drive(Action step)
@@ -905,19 +887,17 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>Starts an installed event (a room's own script or a chained event file) in the shared flow runtime.</summary>
     private void StartEvent(string eventName)
     {
-        GDictionary data;
+        JsonObject data;
         try
         {
-            data = _content.Data(eventName);
+            data = _content.Field.Data(eventName) ?? throw new System.IO.InvalidDataException($"The disc has no {eventName}.");
         }
         catch (Exception error) when (error is System.IO.IOException or System.IO.InvalidDataException)
         {
             Fail(error.Message);
             return;
         }
-        var events = data["events"].AsGodotArray();
-        _scriptBalloons = data.GetValueOrDefault("balloons", new GDictionary()).AsGodotDictionary();
-        _mainEvent = events[0].AsGodotDictionary()["id"].AsString();
+        _scriptBalloons = data["balloons"] is { } balloons ? Json.ParseString(balloons.ToJsonString()).AsGodotDictionary() : new GDictionary();
         // Flag 0xac tells the event whether Ashley's weapon was drawn as it began; from play, 0xaf the octant the
         // gameplay camera was turned to and 0xb0 whether it stood far (BATTLE.PRG 0x80073718). MAP022 frames
         // Ashley from the side play saw her from (footage, Ep. 2 13:20: octant 3, the eye behind her right shoulder).
@@ -927,28 +907,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             Flags[175] = (int)(Gameplay.Yaw / 512) & 7;
             Flags[176] = Gameplay.TargetDistance == GameplayCamera.Near ? 0 : 1;
         }
-        _returnSuppressed = false;
-        _gameplayInEvent = _skipReturn = false;
-        _skippable = _skipRequested = false;
         Controlled = false;
         Array.Clear(Field.CameraCurves);
-        Events.Add(_mainEvent);
-        if (!_programs.TryGetValue(eventName, out var compiled))
-        {
-            var (programs, ids, error) = _world.Compile(_content.Field.Data(eventName)!["events"]!.AsArray());
-            if (error.Length != 0) { Fail("The room event is invalid: " + error); return; }
-            _programs[eventName] = compiled = (programs, ids);
-        }
-        // The previous event's waits and completions belong to its runtime, which this one replaces.
-        _waits.Clear();
-        _completions.Clear();
-        _restarts.Clear();
-        _world.BeginScript();
-        _flows = compiled.Ids;
-        _sections = new (long, int)[_flows.Length];
-        Array.Fill(_sections, (-1L, -1));
-        _events = new FlowRuntime<EventWorld, EventCommand>(_world, compiled.Programs, this);
-        Drive(() => { _events.StartAction("start_" + _mainEvent); _events.Drain(); });
+        try { Events.Add(_events.Load(eventName, data["events"]!.AsArray())); }
+        catch (ArgumentException error) { Fail("The room event is invalid: " + error.Message); return; }
+        Drive(_events.Start);
     }
 
     private DirectionalLight3D? _characterLight;
@@ -1243,56 +1206,90 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return effect;
     }
 
-    /// <summary>Whether the running event is inside a Start-skippable section (0d to 0e), and whether b7 2 asked to skip it.</summary>
-    private bool _skippable, _skipRequested;
-
-    public bool Skippable => _skippable;
+    public bool Skippable => _events.Skippable;
 
     /// <summary>Count of skips taken, for tests.</summary>
-    public int Skips { get; private set; }
+    public int Skips => _events.Skips;
 
-    /// <summary>
-    /// Skips the open section (BATTLE.PRG 0x800bfbb8): every flow waiting inside it lets go of its wait; the main flow
-    /// goes on at the section's fix-up and the others end.
-    /// </summary>
-    public void Skip()
+    public void Skip() => Drive(_events.Skip);
+
+    void IFlowPresentation<EventCommand>.Present(in PresentationReceipt receipt, in EventCommand command)
     {
-        if (_events is not { } events || !_skippable) return;
-        _skippable = false;
-        _skipRequested = false;
-        Skips++;
-        // Every flow waiting inside a section lets go: each section's flows are interrupted in turn.
-        var sections = new SortedSet<int>();
-        for (int slot = 0; slot < _flows.Length; slot++)
-            if (_sections[slot].Section >= 0 && Active(slot)) sections.Add(_sections[slot].Section);
-        foreach (int section in sections)
+        if (Failure.Length != 0) return;
+        Error error;
+        if (command.Field is { } field)
+            error = PresentField(receipt, field, command.Pace);
+        else
         {
-            _world.Skip = section;
-            for (int slot = 0; slot < _flows.Length; slot++)
-                if (_sections[slot].Section == section && Active(slot)) events.Invalidate(slot);
-            Drive(events.Drain);
-            _world.Skip = -1;
-            if (Failure.Length != 0) return;
+            if (!_eventArguments.TryGetValue(command.Args, out var args))
+                _eventArguments[command.Args] = args = Json.ParseString(command.Args.GetRawText()).AsGodotDictionary();
+            error = Present(receipt, command.Type, args, command.Awaited);
+        }
+        if (error != Error.Ok && Failure.Length == 0)
+            throw new InvalidOperationException($"The room event's {command.Type} could not be presented ({error}).");
+    }
+
+    private Error PresentField(in PresentationReceipt receipt, FieldCommand command, CameraGuidePace? pace)
+    {
+        switch (command)
+        {
+            case ScreenTransition transition:
+                _transitionFade = (transition.Effect, transition.Speed);
+                return Error.Ok;
+            case ScreenFrame frame:
+                Field.Filter().Overlay(frame.Enabled ? _frameOverlay ??= FrameOverlay() : null);
+                return Error.Ok;
+            case CameraStageBone stage:
+            {
+                if (Actor(stage.Actor) is not { } actor) return Error.Ok;
+                var offset = new Vector3(stage.Offset.X, stage.Offset.Y, stage.Offset.Z);
+                if (stage.Local) offset = new Basis(Vector3.Up, actor.Facing * Mathf.Tau / 4096f) * offset;
+                Field.SetCameraPoint(stage.Part, true, EventActor.RetailSpace * (actor.BonePosition(stage.Bone) + offset));
+                return Error.Ok;
+            }
+            case CameraLens lens:
+                if (lens.Near) _eventNear = lens.Distance;
+                else _eventFar = lens.Distance;
+                return Error.Ok;
+            case CameraPitch pitch:
+                Gameplay.Pitch = pitch.Pitch;
+                return Error.Ok;
+            case CameraReturn handoff:
+                if (!handoff.Automatic && !handoff.Immediate)
+                {
+                    if (handoff.Yaw >= 0) Gameplay.Yaw = handoff.Yaw;
+                    if (handoff.Distance > 0) Gameplay.Distance = Gameplay.TargetDistance = handoff.Distance;
+                }
+                ReturnCamera(immediate: !handoff.Automatic && handoff.Immediate);
+                return Error.Ok;
+            case CameraGuide guide:
+            {
+                if (pace is { } speed)
+                {
+                    float eyeDistance = (Field.CameraPoints[(int)CameraPart.Eye].End - Field.CameraEye).Length();
+                    float targetDistance = (Field.CameraPoints[(int)CameraPart.Target].End - Field.CameraTarget).Length();
+                    guide = guide with { Frames = speed.Frames(eyeDistance, targetDistance) };
+                }
+                Node3D? anchor = null;
+                if (guide.Actor.Length != 0)
+                {
+                    if (Actor(guide.Actor) is not { } actor) return Error.Ok;
+                    if (guide.Bone is int bone) anchor = actor.BoneAnchor(bone);
+                    guide = guide with { Actor = actor.Id };
+                }
+                return Field.Present(receipt, guide, _events.Complete, anchor);
+            }
+            case CameraAnchorTo anchor:
+                return Field.Present(receipt, anchor with { Actor = Actor(anchor.Actor)?.Id ?? "" }, _events.Complete);
+            default:
+                return Field.Present(receipt, command, _events.Complete);
         }
     }
 
-    /// <summary>Presents a flow's command; one that cannot be presented stops the field.</summary>
-    public void Present(in PresentationReceipt receipt, in EventCommand command)
-    {
-        if (Failure.Length != 0) return;
-        ref var section = ref _sections[receipt.Slot];
-        if (section.Sequence != receipt.Sequence) section = (receipt.Sequence, -1);
-        if (command.Args.TryGetValue("skip", out var skip)) section.Section = skip.AsInt32();
-        var error = Present(receipt, command.Type, command.Args, command.Awaited);
-        if (error != Error.Ok && Failure.Length == 0) Fail($"The room event's {command.Type} could not be presented ({error}).");
-    }
-
     /// <summary>A flow let go of what it waited on (a skip, or the flow ending): the wait is dropped.</summary>
-    public void Cancel(in PresentationReceipt receipt)
+    void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt)
     {
         var id = receipt;
-        _waits.RemoveAll(wait => wait.Id == id);
-        _completions.Remove(id);
         if (_transitionReceipt == id) { _transitionReceipt = null; _pendingTransition = null; }
         Field.CancelDialogueWait(receipt);
         Field.CancelCommand(receipt);
@@ -1304,9 +1301,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// Resolves an actor reference: a slot names the actor created in it; a character id names the actor created with
     /// that character, falling back to slot 1 as the retail lookup does.
     /// </summary>
-    private EventActor? Actor(GDictionary args, string key = "actor")
+    private EventActor? Actor(GDictionary args, string key = "actor") => Actor(args.GetValueOrDefault(key, "").AsString());
+
+    private EventActor? Actor(string reference)
     {
-        string reference = args.GetValueOrDefault(key, "").AsString();
         if (Actors.TryGetValue(reference, out var actor)) return actor;
         if (reference.StartsWith("id:", StringComparison.Ordinal))
         {
@@ -1322,38 +1320,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         switch (type)
         {
-            case "thread.start":
-            {
-                // A thread started again starts over, dropping what it waited on.
-                int slot = Array.IndexOf(_flows, args["event"].AsString());
-                if (slot < 0) return Error.DoesNotExist;
-                // One that starts itself goes no further than this batch, and starts over once the frame's flows have run.
-                if (slot == id.Slot) { _events!.Suspend(slot); _restarts.Add(slot); }
-                else
-                {
-                    _events!.Cancel(slot);
-                    _events.Start(slot);
-                }
-                return Error.Ok;
-            }
-            case "thread.join":
-            {
-                int slot = Array.IndexOf(_flows, args["event"].AsString());
-                _waits.Add((id, () => !Active(slot)));
-                return Error.Ok;
-            }
-            case "event.section":
-                return Error.Ok;
-            case "thread.stop":
-            {
-                // F4's high bit clears the selected script pointer (BATTLE.PRG 0x800BB504..0x800BB550).
-                // Retire its pending wait too, so a completed camera wait cannot restart a stopped worker.
-                int slot = Array.IndexOf(_flows, args["event"].AsString());
-                if (slot < 0) return Error.DoesNotExist;
-                _restarts.Remove(slot);
-                _events!.Cancel(slot);
-                return Error.Ok;
-            }
             case "actor.spawn":
                 return Spawn(args);
             case "actor.flags":
@@ -1469,7 +1435,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 int mask = args["mask"].AsInt32(), remaining = args["ticks"].AsInt32();
                 bool timed = remaining > 0;
                 _pressedButtons = 0;
-                _waits.Add((id, () => (_pressedButtons & mask) != 0 || timed && --remaining <= 0));
+                _events.WaitFor(id, () => (_pressedButtons & mask) != 0 || timed && --remaining <= 0);
                 return Error.Ok;
             }
             case "actor.attach":
@@ -1487,22 +1453,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             case "actor.tint":
                 if (Actor(args) is { } tinted) Tint(tinted, Retail(args["color"].AsGodotArray()));
                 return Error.Ok;
-            case "camera.stage_bone":
-            {
-                if (Actor(args) is not { } actor) return Error.Ok;
-                var offset = Retail(args["offset"].AsGodotArray());
-                if (args["local"].AsBool()) offset = new Basis(Vector3.Up, actor.Facing * Mathf.Tau / 4096f) * offset;
-                Field.SetCameraPoint(Part(args), true, EventActor.RetailSpace * (actor.BonePosition(args["bone"].AsInt32()) + offset));
-                return Error.Ok;
-            }
-            case "camera.lens":
-            {
-                // Retail's near clip (eb) and far-texture depth (ec, 128 a step), which its room renderer cuts by.
-                int value = args["value"].AsInt32();
-                if (args["property"].AsString() == "near") _eventNear = value == 0 ? 64 : value;
-                else _eventFar = value == 0 ? 4096 : value * 128;
-                return Error.Ok;
-            }
             case "text.box":
                 _boxes[args["box"].AsInt32()] = args;
                 return Error.Ok;
@@ -1543,7 +1493,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     {
                         // Button edges are sampled every display frame; the event wait runs every other frame.
                         _pressedButtons = 0;
-                        _waits.Add((id, () => _scriptBox != box || (_pressedButtons & 0x60) != 0));
+                        _events.WaitFor(id, () => _scriptBox != box || (_pressedButtons & 0x60) != 0);
                     }
                     return Error.Ok;
                 }
@@ -1581,7 +1531,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 var result = Field.OpenDialogue("box" + box, dialogue!, style);
                 if (result != Error.Ok) return result;
                 if (!awaited) return Error.Ok;
-                return Field.WaitForDialogue("box" + box, id, (in PresentationReceipt receipt, in DialogueAnswer _) => _completions.Add(receipt));
+                return Field.WaitForDialogue("box" + box, id, (in PresentationReceipt receipt, in DialogueAnswer _) => _events.Complete(receipt));
             }
             case "text.close":
             {
@@ -1626,13 +1576,13 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             {
                 // Waits while the slot's music is still fading out, then stops it.
                 _musicSlots.TryGetValue(args["slot"].AsInt32().ToString(), out var asset);
-                _waits.Add((id, () =>
+                _events.WaitFor(id, () =>
                 {
                     if (asset != _musicAsset || !MusicPlaying) return true;
                     if (_musicFade != null && _musicFade.IsRunning()) return false;
                     _driver.Stop();
                     return true;
-                }));
+                });
                 return Error.Ok;
             }
             case "sound.stop":
@@ -1713,13 +1663,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 }
                 return Error.Ok;
             }
-            case "skip.section":
-                _skippable = args["open"].AsBool();
-                if (!_skippable) _skipRequested = false;
-                return Error.Ok;
-            case "skip.request":
-                _skipRequested = true;
-                return Error.Ok;
             case "event.skipped":
             {
                 // As retail's skip: the text boxes close, what the flows waited on is dropped, and the music stops
@@ -1728,9 +1671,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 if (args["stop_music"].AsBool() && MusicPlaying) { _musicFade?.Kill(); _driver.Stop(); }
                 return Error.Ok;
             }
-            case "camera.pitch":
-                Gameplay.Pitch = args["pitch"].AsSingle();
-                return Error.Ok;
             case "effect.play":
                 // The event's effect request replaces the last (0x800CF0E8 copies it into the one request slot).
                 if (_eventEffect is { Armed: true } replaced && _effects.Remove(replaced)) replaced.QueueFree();
@@ -1743,11 +1683,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             {
                 // Without music (or a driver) the bar never comes, so the scene goes on.
                 int bar = args["bar"].AsInt32();
-                _waits.Add((id, () => _driver.MusicBar is var at && (at < 0 || at >= bar)));
+                _events.WaitFor(id, () => _driver.MusicBar is var at && (at < 0 || at >= bar));
                 return Error.Ok;
             }
             case "effect.wait":
-                _waits.Add((id, () => _effects.TrueForAll(effect => effect.Idle)));
+                _events.WaitFor(id, () => _effects.TrueForAll(effect => effect.Idle));
                 return Error.Ok;
             case "effect.stop":
                 // Every effect is cleared; the event's request stays loaded, so a later part can still start.
@@ -1829,7 +1769,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 _pressedButtons &= ~0x20;
                 bool results = op is not (13 or 15) && FlagValue(0xAB) >= 3 && FlagValue(0xB6) == 0 && OpenResults();
                 int dim = 0;
-                _waits.Add((id, () =>
+                _events.WaitFor(id, () =>
                 {
                     if (results && _results!.Showing)
                     {
@@ -1842,7 +1782,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     if (results && _dim.Color.A > 0) { _dim.Color = _dim.Color with { A = Math.Max(0, _dim.Color.A - ResultsDim / 8) }; return false; }
                     if (op is not (13 or 15)) SetFlag(0xB6, 0);
                     return true;
-                }));
+                });
                 return Error.Ok;
             }
             case "actor.collapse":
@@ -1862,7 +1802,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 int flag = args["flag"].AsInt32();
                 var values = Actor(args) is { } placed ? new[] { (int)Mathf.Floor(placed.Position.X / 128), 0, (int)Mathf.Floor(placed.Position.Z / 128) } : new[] { 0xFF };
                 for (int i = 0; i < values.Length; i++) SetFlag(flag + i, values[i]);
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             }
             case "text.integer":
@@ -1884,7 +1824,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     SetFlag(flag, args["bearing"].AsBool() ? Math.Min(255, distance) : distance);
                     if (args["bearing"].AsBool()) SetFlag(flag + 1, (int)(Mathf.PosMod(from.FacingToward(to.Position), 4096) / 16));
                 }
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             }
             case "battle.count":
@@ -1904,7 +1844,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     SetFlag(0xB1, known ? 0 : 1);
                 }
                 else SetFlag(0xB1, known ? 1 : 0);
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             }
             case "timer":
@@ -1913,7 +1853,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 _timer = !args["running"].AsBool() ? 0 : args["count_up"].AsBool() ? 1 : 2;
                 (_timerHours, _timerMinutes, _timerSeconds, _timerTicks) = _timer == 2 ? (time[0].AsInt32(), time[1].AsInt32(), time[2].AsInt32(), 0) : (0, 0, 0, 0);
                 ShowTimer();
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             }
             case "game.ending":
@@ -1943,12 +1883,12 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 // Holds the timer where it stands (its mode kept aside) or lets it run on again.
                 if (args["held"].AsBool()) { if (_timer != 0) { _heldTimer = _timer; _timer = 0; } }
                 else if (_heldTimer != 0) { _timer = _heldTimer; _heldTimer = 0; }
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             case "hud.show":
                 HudShown = args["visible"].AsBool();
                 Battle?.ShowHud(HudShown);
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             case "actor.weapon_model":
                 // An event puts a weapon model in a character's hand, takes it away (no asset), or gives back its own.
@@ -1956,11 +1896,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     if (Battle != null && Battle.Combatants.TryGetValue(armed.Id, out var holder))
                         Arm(holder, args["own"].AsBool() ? holder.OwnWeapon : args.GetValueOrDefault("asset", "").AsString());
                 Battle?.ShowWeapons();
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             case "flag.set":
                 SetFlag(args["flag"].AsInt32(), args["value"].AsInt32());
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             case "flag.combine":
             {
@@ -1978,7 +1918,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     case 8: SetFlag(a, Math.Abs(left - right)); break;
                     case 9: SetFlag(a, right); SetFlag(b, left); break;
                 }
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             }
             case "flag.item":
@@ -1989,7 +1929,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 foreach (var value in Equipment)
                     if (value.AsGodotDictionary()["record"].AsGodotDictionary().GetValueOrDefault("id", -1).AsInt32() == item) held++;
                 SetFlag(args["flag"].AsInt32(), Math.Min(255, held));
-                _completions.Add(id);
+                _events.Complete(id);
                 return Error.Ok;
             }
             case "battle.suspend":
@@ -2026,27 +1966,24 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 if (index >= 0 && index < _attributes.Length) _attributes[index] = (_attributes[index] & ~(7L << 10)) | (args["blocked"].AsBool() ? 5L << 10 : 0);
                 return Error.Ok;
             }
-            case "screen.transition":
-                _transitionFade = (args["effect"].AsInt32(), args["speed"].AsInt32());
-                return Error.Ok;
             case "actor.materialise":
                 if (Actor(args) is { } shown && args["state"].AsInt32() is 1 or 2) Materialise(shown, args["state"].AsInt32() == 2);
                 return Error.Ok;
             case "actor.redraw":
             {
                 // Only when Ashley's weapon was out as the event began; set 0 changes it at once.
-                if (FlagValue(172) == 0 || Player is not { } ashley || Battle == null) { _completions.Add(id); return Error.Ok; }
+                if (FlagValue(172) == 0 || Player is not { } ashley || Battle == null) { _events.Complete(id); return Error.Ok; }
                 bool drawn = args["drawn"].AsBool();
                 Battle.SetWeapon(ashley.Id, drawn ? 1 : 0);
                 int set = args["set"].AsInt32();
                 string battleSet = Battle.Ashley?.BattleSet ?? "battle";
-                if (set == 0 || !ashley.Animate($"{battleSet}_{FieldBattle.Draw + (set - 1) * 2 + (drawn ? 0 : 1)}", 10, once: true)) { _completions.Add(id); return Error.Ok; }
-                _waits.Add((id, () =>
+                if (set == 0 || !ashley.Animate($"{battleSet}_{FieldBattle.Draw + (set - 1) * 2 + (drawn ? 0 : 1)}", 10, once: true)) { _events.Complete(id); return Error.Ok; }
+                _events.WaitFor(id, () =>
                 {
                     if ((ashley.Waiting & EventActor.Animating) != 0) return false;
                     ashley.Animate((drawn ? battleSet + "_" : "base_") + FieldPlayer.Idle, 6);
                     return true;
-                }));
+                });
                 return Error.Ok;
             }
             case "actor.path":
@@ -2056,7 +1993,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 // Being skipped (BATTLE.PRG [0x800f4c2c] = 2), the actor is put on the point at once, at height 0
                 // (0x800a9d90); otherwise only an actor with an AI record walks there, by its AI's scripted walk
                 // (0x8007cff8), and any other does not move.
-                if (_skipRequested) walker.Position = new Vector3(point[0].AsInt32(), 0, point[1].AsInt32());
+                if (_events.SkipRequested) walker.Position = new Vector3(point[0].AsInt32(), 0, point[1].AsInt32());
                 else Battle?.ScriptedWalk(walker.Id, point[0].AsInt32(), point[1].AsInt32());
                 return Error.Ok;
             }
@@ -2079,47 +2016,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 foreach (var fallen in Targets(args))
                     if (Battle != null && Battle.Combatants.TryGetValue(fallen.Id, out var out_)) out_.Dead = args["defeated"].AsBool() || out_.Hp == 0;
                 return Error.Ok;
-            case "screen.frame":
-                Field.Filter().Overlay(args["on"].AsBool() ? _frameOverlay ??= FrameOverlay() : null);
-                return Error.Ok;
-            case "camera.gameplay":
-                _gameplayInEvent = args["on"].AsBool();
-                if (_gameplayInEvent) _returnSuppressed = _skipReturn = true;
-                return Error.Ok;
-            case "camera.return":
-                if (!args.GetValueOrDefault("automatic", false).AsBool() && _skipReturn) { _skipReturn = false; return Error.Ok; }
-                if (args.GetValueOrDefault("automatic", false).AsBool())
-                {
-                    if (_returnSuppressed || _pendingChain.Length != 0) return Error.Ok;
-                }
-                else if (args.GetValueOrDefault("immediate", false).AsBool())
-                {
-                    // At once, with the yaw and distance the gameplay camera had as the event began.
-                    _returnSuppressed = true;
-                    ReturnCamera(immediate: true);
-                    return Error.Ok;
-                }
-                else
-                {
-                    _returnSuppressed = true;
-                    if (args["yaw"].AsInt32() >= 0) Gameplay.Yaw = args["yaw"].AsInt32();
-                    if (args["distance"].AsInt32() > 0) Gameplay.Distance = Gameplay.TargetDistance = args["distance"].AsInt32();
-                }
-                ReturnCamera();
-                return Error.Ok;
             case "field.transition":
                 _pendingTransition = args;
                 _transitionReceipt = awaited ? id : null;
                 return Error.Ok;
-            case "event.chain":
-                _pendingChain = "event_" + args["event"].AsString();
-                return Error.Ok;
             case "actor.walk": case "actor.glide": case "actor.turn": case "actor.shape": case "actor.sway": case "actor.play": case "actor.queue": case "actor.wait": case "actor.rim":
-            case "camera.stage": case "camera.snap": case "camera.guide": case "camera.wait": case "camera.roll": case "camera.projection": case "camera.shake":
-            case "camera.anchor": case "camera.momentum": case "camera.stop": case "camera.curve":
-            case "screen.fade": case "screen.blank": case "screen.wait": case "screen.echo":
-            case "screen.warp": case "screen.scanlines": case "screen.glow": case "screen.filters_off":
-            case "picture.set": case "picture.ease": case "picture.wait": case "picture.clear":
                 return Engine(id, type, args, awaited);
             default:
                 return Error.Unavailable;
@@ -2127,22 +2028,14 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>
-    /// Hands one of the engine's own commands on, for the actor its reference names in this room (each, for a sway),
-    /// with the floor's height where it asks for it and the clip's set loaded. A base clip the rig has no slot for plays
-    /// clip 0 instead (BATTLE.PRG 0x800A0204 looks it up again as 0). A wait on no actor is over at once.
+    /// A converted actor command as the engine's field command (<see cref="FieldCommand"/>).
     /// </summary>
-    /// <summary>
-    /// A converted command as the engine's field command (<see cref="Wol.Engine.World.FieldCommand"/>), for the actor
-    /// it falls to and, for a camera following a bone, the bone's node.
-    /// </summary>
-    private static Wol.Engine.World.FieldCommand EngineCommand(string type, GDictionary args, string actor, Node3D? anchor)
+    private static FieldCommand EngineCommand(string type, GDictionary args, string actor)
     {
         static Vector3 V3(Variant value) { var p = value.AsGodotArray(); return new Vector3(p[0].AsSingle(), p[1].AsSingle(), p[2].AsSingle()); }
-        static Vector2 V2(Variant value) { var p = value.AsGodotArray(); return new Vector2(p[0].AsSingle(), p[1].AsSingle()); }
         float F(string key, float fallback = 0) => args.GetValueOrDefault(key, fallback).AsSingle();
         int I(string key, int fallback = 0) => args.GetValueOrDefault(key, fallback).AsInt32();
         bool B(string key, bool fallback = false) => args.GetValueOrDefault(key, fallback).AsBool();
-        var part = args.GetValueOrDefault("part", "target").AsString() == "eye" ? Wol.Engine.World.CameraPart.Eye : Wol.Engine.World.CameraPart.Target;
         return type switch
         {
             "actor.turn" => new Wol.Engine.World.ActorTurn(actor, F("heading"), I("direction"), args.ContainsKey("frames") ? F("frames") : null, F("frames_per_turn")),
@@ -2153,91 +2046,21 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             "actor.sway" => new Wol.Engine.World.ActorSway(actor, I("period")),
             "actor.rim" => new Wol.Engine.World.ActorRimCommand(actor, args.ContainsKey("offset") ? V3(args["offset"]) : Vector3.Zero, F("push"), args.ContainsKey("tint") ? new Color(V3(args["tint"]).X, V3(args["tint"]).Y, V3(args["tint"]).Z) : null),
             "actor.wait" => new Wol.Engine.World.ActorWait(actor, (Wol.Engine.World.ActorActivity)I("activity")),
-            "camera.stage" => new Wol.Engine.World.CameraStage(part, V3(args["position"])),
-            "camera.snap" => new Wol.Engine.World.CameraSnap(part),
-            "camera.guide" => new Wol.Engine.World.CameraGuide(part, args.GetValueOrDefault("path", "line").AsString() switch
-                {
-                    "radius" => Wol.Engine.World.CameraPathKind.Radius, "orbit" => Wol.Engine.World.CameraPathKind.Orbit, "turn" => Wol.Engine.World.CameraPathKind.Turn,
-                    "follow" => Wol.Engine.World.CameraPathKind.Follow, "actor" => Wol.Engine.World.CameraPathKind.Actor, _ => Wol.Engine.World.CameraPathKind.Line,
-                }, I("ease"), F("frames", 1))
-            {
-                HeadingEase = I("heading_ease"), DistanceEase = I("distance_ease"), HeightEase = I("height_ease"), Direction = I("direction"), Turn = F("turn"),
-                DistanceScale = F("distance_scale", 1), EndHeight = F("end_height"), Actor = actor, Anchor = anchor, Offset = args.ContainsKey("offset") ? V3(args["offset"]) : Vector3.Zero,
-            },
-            "camera.wait" => new Wol.Engine.World.CameraStillWait(I("mask")),
-            "camera.roll" => new Wol.Engine.World.CameraRollTo(F("angle"), I("direction"), I("ease"), F("frames")),
-            "camera.projection" => new Wol.Engine.World.CameraProjectionTo(F("value"), I("ease"), F("frames")),
-            "camera.shake" => new Wol.Engine.World.CameraShake(I("cycles"), F("amplitude"), V3(args["eye_axes"]), V3(args["target_axes"]), (Wol.Engine.World.CameraShakeEnvelope)(I("envelope") & 3), F("frames")),
-            "camera.anchor" => new Wol.Engine.World.CameraAnchorTo(actor),
-            "camera.momentum" => new Wol.Engine.World.CameraMomentumOf(B("eye"), B("target")),
-            "camera.stop" => new Wol.Engine.World.CameraStop(),
-            "camera.curve" => new Wol.Engine.World.CameraCurveSet(I("slot"), (Wol.Engine.World.CameraEaseShape)(I("shape") & 3), I("power")),
-            "screen.fade" => new Wol.Engine.World.ScreenFade(args.GetValueOrDefault("mode", "mix").AsString() switch { "subtract" => Wol.Engine.World.ScreenFadeMode.Subtract, "add" => Wol.Engine.World.ScreenFadeMode.Add, _ => Wol.Engine.World.ScreenFadeMode.Mix }, B("out", true), F("rate")),
-            "screen.blank" => new Wol.Engine.World.ScreenBlank(B("blank")),
-            "screen.wait" => new Wol.Engine.World.ScreenFadeWait(),
-            "screen.echo" => new Wol.Engine.World.ScreenEchoCommand
-            {
-                Reset = B("reset"), Preset = B("preset"), Enabled = args.ContainsKey("enabled") ? B("enabled") : null, StopFrames = F("stop_frames"),
-                Blend = args.ContainsKey("blend") ? args["blend"].AsString() switch { "add" => Wol.Engine.World.ScreenEchoBlend.Add, "subtract" => Wol.Engine.World.ScreenEchoBlend.Subtract, "quarter_add" => Wol.Engine.World.ScreenEchoBlend.QuarterAdd, _ => Wol.Engine.World.ScreenEchoBlend.Half } : null,
-                Scale = args.ContainsKey("scale") ? V2(args["scale"]) : null, Tint = args.ContainsKey("tint") ? V3(args["tint"]) : null, Offset = args.ContainsKey("offset") ? V2(args["offset"]) : null,
-                Trail = args.ContainsKey("trail") ? B("trail") : null, Depth = args.ContainsKey("depth") ? F("depth") : null, Turn = args.ContainsKey("turn") ? F("turn") : null,
-                Ease = I("ease"), Frames = F("frames"),
-            },
-            "screen.warp" => new Wol.Engine.World.ScreenWarp(F("scale"), F("falloff"), I("ease"), F("frames"), B("unless_busy")),
-            "screen.scanlines" => new Wol.Engine.World.ScreenScanlines(F("amount"), F("period_frames")),
-            "screen.glow" => new Wol.Engine.World.ScreenGlowTo(F("depth")),
-            "screen.filters_off" => new Wol.Engine.World.ScreenFiltersOff(),
-            "picture.set" => new Wol.Engine.World.PictureSet(I("layer"), args.GetValueOrDefault("blend", "over").AsString() switch { "add_until_full" => Wol.Engine.World.ScreenPictureBlend.AddUntilFull, "quarter_add" => Wol.Engine.World.ScreenPictureBlend.QuarterAdd, "wipe" => Wol.Engine.World.ScreenPictureBlend.Wipe, _ => Wol.Engine.World.ScreenPictureBlend.Over },
-                V2(args["position"]), F("scale"), F("brightness"), B("behind"), args.ContainsKey("rows") ? args["rows"].AsInt32Array() : Array.Empty<int>()),
-            "picture.ease" => new Wol.Engine.World.PictureEase(I("layer"), V2(args["position"]), F("scale"), F("brightness"), I("ease"), F("frames")),
-            "picture.wait" => new Wol.Engine.World.PictureWait(),
-            "picture.clear" => new Wol.Engine.World.PictureClear(),
             _ => throw new ArgumentException($"No engine command for {type}."),
         };
     }
 
+    /// <summary>
+    /// Hands one of the engine's own commands on, for the actor its reference names in this room (each, for a sway),
+    /// with the floor's height where it asks for it and the clip's set loaded. A base clip the rig has no slot for plays
+    /// clip 0 instead (BATTLE.PRG 0x800A0204 looks it up again as 0). A wait on no actor is over at once.
+    /// </summary>
     private Error Engine(PresentationReceipt id, string type, GDictionary args, bool awaited)
     {
-        // A guide b7 0b paces: its frames are per thousand units of the way its part still has to go, kept to a byte;
-        // paced together, the eye and look-at both take the mean.
-        if (type == "camera.guide" && args.ContainsKey("pace"))
-        {
-            int Paced(string part)
-            {
-                var which = part == "eye" ? Wol.Engine.World.CameraPart.Eye : Wol.Engine.World.CameraPart.Target;
-                var now = part == "eye" ? Field.CameraEye : Field.CameraTarget;
-                float distance = (Field.CameraPoints[(int)which].End - now).Length() * Installation.MapConversion.UnitsPerMetre;
-                int perThousand = args["pace_frames"].AsGodotDictionary().GetValueOrDefault(part, args["frames"]).AsInt32();
-                return (int)(perThousand * distance / 1000) & 0xFF;
-            }
-            var frames = args["pace_frames"].AsGodotDictionary();
-            int paced = args["pace"].AsString() == "both" && frames.ContainsKey("eye") && frames.ContainsKey("target") ? (Paced("eye") + Paced("target")) >> 1 : Paced(args["part"].AsString());
-            args = args.Duplicate();
-            args["frames"] = Math.Max(1, paced);
-        }
-        // The staff credits' wipe has a ragged edge (0x800C8550): each row 320 plus the sine, in eighths, of an angle
-        // that walks toward random targets by random steps.
-        if (type == "picture.set" && args.GetValueOrDefault("blend", "").AsString() == "wipe")
-        {
-            var rows = new int[240];
-            int angle = _random.Next(512), target = _random.Next(1024);
-            for (int y = 0; y < 240; y++)
-            {
-                rows[y] = (int)(Math.Sin(angle * Math.Tau / 4096) * 4096) / 8 + 320;
-                int step = _random.Next(256) - 64, next = _random.Next(1024);
-                if (target < angle) { angle -= step; if (target >= angle) target = next; }
-                else { angle += step; if (angle >= target) target = next; }
-                if (angle < 0) { angle = 128; target = _random.Next(1024); }
-            }
-            args = args.Duplicate();
-            args["rows"] = rows;
-        }
         // A command without an actor goes as it is.
-        if (!args.ContainsKey("actor")) return Field.Present(id, EngineCommand(type, args, "", null) with { Awaited = awaited, FrameRate = args.GetValueOrDefault("frame_rate", 0).AsDouble() }, done => _completions.Add(done));
+        if (!args.ContainsKey("actor")) return Field.Present(id, EngineCommand(type, args, "") with { Awaited = awaited, FrameRate = args.GetValueOrDefault("frame_rate", 0).AsDouble() }, done => _events.Complete(done));
         var targets = type == "actor.sway" ? new List<EventActor>(Targets(args)) : Actor(args) is { } one ? new List<EventActor> { one } : new List<EventActor>();
-        if (targets.Count == 0 && type == "actor.wait") { _completions.Add(id); return Error.Ok; }
-        // An anchor letting go names no actor.
-        if (targets.Count == 0 && type == "camera.anchor") return Field.SetCameraAnchor("");
+        if (targets.Count == 0 && type == "actor.wait") { _events.Complete(id); return Error.Ok; }
         foreach (var actor in targets)
         {
             // A wait on an actor's scripted walk lasts while its walk record has it off the record's goal tile
@@ -2245,7 +2068,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             if (type == "actor.wait" && (args["activity"].AsInt32() & 32) != 0 && Battle?.Scripted(actor.Id) == true)
             {
                 var walker = actor;
-                _waits.Add((id, () => Battle?.Scripted(walker.Id) != true));
+                _events.WaitFor(id, () => Battle?.Scripted(walker.Id) != true);
                 continue;
             }
             var own = args.Duplicate();
@@ -2257,14 +2080,12 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 var grounded = EventActor.RetailSpace * (retail with { Y = FloorHeight(retail) });
                 own["destination"] = new GArray { grounded.X, grounded.Y, grounded.Z };
             }
-            // A camera following a bone follows the bone's node.
-            var anchor = own.ContainsKey("bone") ? actor.BoneAnchor(own["bone"].AsInt32()) : null;
             if (own.TryGetValue("clip", out var named) && !actor.HasClip(named.AsString()))
             {
                 if (named.AsString().StartsWith("base_", StringComparison.Ordinal) && actor.HasClip("base_0")) own["clip"] = "base_0";
                 else continue;
             }
-            var error = Field.Present(id, EngineCommand(type, own, actor.Id, anchor) with { Awaited = awaited, FrameRate = own.GetValueOrDefault("frame_rate", 0).AsDouble() }, done => _completions.Add(done));
+            var error = Field.Present(id, EngineCommand(type, own, actor.Id) with { Awaited = awaited, FrameRate = own.GetValueOrDefault("frame_rate", 0).AsDouble() }, done => _events.Complete(done));
             if (error != Error.Ok) return error;
         }
         return Error.Ok;
@@ -2386,7 +2207,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             new Wol.Engine.World.CameraPath(Wol.Engine.World.CameraPathKind.Orbit, Heading: inOut, Distance: inOut, Height: inOut), followsStaged: true);
     }
 
-    private static Wol.Engine.World.CameraPart Part(GDictionary args) => args["channel"].AsString() == "eye" ? Wol.Engine.World.CameraPart.Eye : Wol.Engine.World.CameraPart.Target;
 
     /// <summary>
     /// A palette transform in effect: every colour of the palettes is <c>scale * original + grey * grey(original) +
@@ -4169,16 +3989,16 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             }
         }
         // Start (or b7 2) skips an open Start-skippable section to its fix-up.
-        if (_events != null && _skippable && !Controlled && (_skipRequested || Input.IsActionJustPressed("ps_start"))) Skip();
+        if (_events.Loaded && _events.Skippable && !Controlled && (_events.SkipRequested || Input.IsActionJustPressed("ps_start"))) Skip();
         else if (_choice != null) StepChoice();
-        else if (_events != null && (Input.IsActionJustPressed("ps_circle") || Input.IsActionJustPressed("ps_start"))) Field.AdvanceDialogue();
+        else if (_events.Loaded && (Input.IsActionJustPressed("ps_circle") || Input.IsActionJustPressed("ps_start"))) Field.AdvanceDialogue();
         if (Input.IsActionJustPressed("ps_circle")) _pressedButtons |= 0x20;
         if (Input.IsActionJustPressed("ps_cross")) _pressedButtons |= 0x40;
         // The retail event clock runs at 30 Hz: one event frame for every two display frames.
         _oddFrame = !_oddFrame;
         if (Input.IsActionJustPressed("ps_select")) _zoomPressed = true;
         foreach (string button in BattleButtons) if (Input.IsActionJustPressed(button)) _presses.Add(button);
-        if (_events != null && _oddFrame) StepEvent();
+        if (_events.Loaded && _oddFrame) StepEvent();
         if (_oddFrame) _rain.Step();
         if (_oddFrame) Vibration.Step();
         if (_oddFrame)
@@ -4260,25 +4080,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         }
         FadeTheDead();
         StepMaterialising();
-        foreach (var (id, done) in _waits.ToArray())
-            if (done()) { _waits.Remove((id, done)); _completions.Add(id); }
-        var events = _events!;
-        // A completion for a wait its flow has since let go of (a restart, a skip) no longer matches and is ignored.
-        foreach (var id in _completions) events.Complete(id);
-        _completions.Clear();
-        Drive(events.AdvanceTick);
+        Drive(_events.Step);
         if (Failure.Length != 0) return;
-        if (_restarts.Count > 0)
-        {
-            var restarts = _restarts.ToArray();
-            _restarts.Clear();
-            Drive(() =>
-            {
-                foreach (int slot in restarts) { events.Cancel(slot); events.Start(slot); }
-                events.Drain();
-            });
-            if (Failure.Length != 0) return;
-        }
         // What the frame's commands moved shows this frame, with the camera they cut to: placed only before them, a
         // character moved on a cut stood for a frame where it was, out of the new shot.
         foreach (var actor in Actors.Values) actor.Apply();
@@ -4304,16 +4107,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             _arrivalHalf = (changeFlags & 1) != 0;
             bool continueEvent = (changeFlags & 4) != 0;
             LoadRoom(zone == 0 ? Zone : zone, transition["map"].AsInt32(), continueEvent: continueEvent, reloadZone: zone != 0);
-            if (continueEvent && receipt is { } completed) _completions.Add(completed);
+            if (continueEvent && receipt is { } completed) _events.Complete(completed);
             return;
         }
-        if (_pendingChain.Length != 0 && !Active(0))
-        {
-            // A chained event file runs in the same room once the current event's main thread has ended.
-            string chain = _pendingChain;
-            _pendingChain = "";
-            StartEvent(chain);
-        }
+        if (_events.TakeChainedEvent() is { } chain) StartEvent(chain);
     }
 
     /// <summary>
@@ -4350,7 +4147,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         // The game over's LOAD screens run with no one in control.
         if (!Controlled && _menu.Open) { _menu.Step(button => _presses.Contains(button)); _presses.Clear(); return; }
         // An event in the gameplay camera keeps the camera following Ashley as play does.
-        if (_gameplayInEvent && !Controlled && Player is { } followed)
+        if (_events.GameplayCameraInEvent && !Controlled && Player is { } followed)
         {
             Gameplay.Step(followed.Position, 0, false);
             Field.SnapCamera(Wol.Engine.World.CameraPart.Target, EventActor.RetailSpace * Gameplay.LookAt);
@@ -4404,7 +4201,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         if (_presses.Contains("ps_cross") && Battle is { Drawn: false, Busy: false } && !_control.Busy)
         {
             _presses.Remove("ps_cross"); Interact(player);
-            if (!Controlled || _pendingChain.Length != 0) { _presses.Clear(); return; }
+            if (!Controlled || _events.ChainPending) { _presses.Clear(); return; }
         }
         if (Battle is { } battle)
         {
@@ -5789,10 +5586,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         // 0x80079c34/0x800a3760 selects an interaction actor within 160 across, 128 vertically and a forward
         // half-turn. Condition 6 (0x800bf17c) compares the acting and selected slots, with no tile argument.
         if (nearest != null) CheckConditions(0x04, participants: (ashley.Id, nearest.Id));
-        if (!Controlled || _pendingChain.Length != 0) return;
+        if (!Controlled || _events.ChainPending) return;
         // BATTLE.PRG 0x80074860 tests type-4 events against the tile ahead before doors and chests.
         CheckConditions(0x04, (x, z));
-        if (!Controlled || _pendingChain.Length != 0) return;
+        if (!Controlled || _events.ChainPending) return;
         if (MoveCrate(ashley, (x, z, quadrant))) return;
         foreach (var value in Document.GetValueOrDefault("locks", new GArray()).AsGodotArray())
         {
@@ -6134,7 +5931,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// </summary>
     private void CheckConditions(int type, (int X, int Z)? interaction = null, (string Source, string Target)? participants = null)
     {
-        if (!Controlled || _pendingChain.Length != 0 || Battle?.GameOver == true) return;
+        if (!Controlled || _events.ChainPending || Battle?.GameOver == true) return;
         foreach (var value in Document.GetValueOrDefault("conditions", new GArray()).AsGodotArray())
         {
             var record = value.AsGodotDictionary();
@@ -6272,7 +6069,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         var boxes = new List<int>();
         for (int box = 0; box < 8; box++) if ((mask >> box & 1) != 0 && Field.Dialogues.ContainsKey("box" + box)) boxes.Add(box);
-        if (boxes.Count == 0) { _completions.Add(id); return; }
+        if (boxes.Count == 0) { _events.Complete(id); return; }
         boxes.Sort((a, b) => _boxes.GetValueOrDefault(a, new GDictionary()).GetValueOrDefault("y", 0).AsInt32().CompareTo(_boxes.GetValueOrDefault(b, new GDictionary()).GetValueOrDefault("y", 0).AsInt32()));
         int cursor = FlagValue(17) - 1;
         _choice = (id, boxes, cursor >= 0 && cursor < boxes.Count ? cursor : 0);
@@ -6293,7 +6090,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 SetFlag(16, cursor + 1);
                 foreach (int box in boxes) Field.SetDialogueShade("box" + box, Colors.White);
                 _choice = null;
-                _completions.Add(id);
+                _events.Complete(id);
                 return;
             }
     }

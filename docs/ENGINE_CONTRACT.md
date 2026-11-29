@@ -45,11 +45,36 @@ The installed `title_sequence_contracts.tscn` still checks the real Godot host.
 Its optional `--menu-only` argument stops after options, Settings and LOAD/cancel;
 the default also runs both retail demos, interruption and New Game handoff.
 
-This is an asset capability interface, not the complete game host interface.
-Together with the title port, it proves content decoding and title decisions can
-run under another engine; running the whole game also requires the remaining scene/input/audio boundaries below.
+## Field event interpreter
 
-The vendored SDK contains `IAssetBackend`, `RiggedModel`, `GodotAssetBackend`
+`gameplay/field/EventInterpreter.cs` loads translated field scripts and owns
+the flags, thread control, clock waits, joins, skip interrupts and completion
+ordering. It uses `FlowRuntime` and `IFlowPresentation<EventCommand>` from
+`WolEngine.Core`. A host loads a scene, starts it, calls `Step` once per event
+frame at 30 Hz and acknowledges awaited presentation commands with their
+receipts. The interpreter routes cancellations and rejects receipts from old
+runs. The portable checks run the same interpreter with an in-memory host.
+
+The interpreter binds authored camera commands to typed records at load.
+`WolEngine.Core` supplies the camera operation records with `System.Numerics`
+positions, source-frame timing, and optional actor and bone identifiers.
+Vagrant owns its pacing and lens rules and decides when to return the camera
+to gameplay or carry it across a chained event.
+
+`FieldView` implements the host interface and resolves camera actor and bone
+identifiers at presentation time. Screen and picture commands also bind at load. The interpreter computes each
+credits wipe's row boundaries when the script issues it. The renderer receives
+typed fades, echoes, filters, pictures and their timing. Actor and other field
+commands still use the Godot dictionary adapter.
+
+The matching wol-engine source revision is
+`bace76dac5aed9ef0eaa325d12ddc33a5ebb57ec` on `refactor/portable-flow-runtime`.
+During development, use the SDK from that source with both properties below.
+Vendor its qualified engine release before making this branch ready for review
+or release. The current vendored SDK predates the portable flow and field
+command contracts.
+
+The current vendored SDK contains `IAssetBackend`, `RiggedModel`, `GodotAssetBackend`
 and `RiggedModel3D` on all three desktop targets. `addons/wol_engine/VENDOR.json` records the qualified upstream release
 and archive checksums; ordinary builds use these binaries directly.
 
@@ -63,6 +88,10 @@ During development, an unpacked new SDK can be selected with both
 dotnet build -m:1 -p:WolEngineSdkRoot=/path/to/sdk -p:WolEngineCoreRoot=/path/to/sdk/portable
 dotnet run --project tests/gameplay/GameplayContracts.csproj -p:WolEngineCoreRoot=/path/to/sdk/portable
 godot-dotnet --headless --path . res://tests/animation_script_contracts.tscn
+# Compile the scripts from the player's verified disc image.
+godot-dotnet --headless --path . res://tests/event_contracts.tscn -- --disc=/path/to/disc.cue
+# Exercise an actual field skip and room handoff through the Godot adapter.
+godot-dotnet --headless --fixed-fps 60 --audio-driver Dummy --path . res://tests/field_contracts.tscn -- --install-root=/path/to/installation --room=3,0 --at=9,4 --skip
 # This integration check needs the player's verified installation.
 godot-dotnet --headless --path . res://tests/title_sequence_contracts.tscn -- --install-root=/path/to/installation
 ```
@@ -93,12 +122,12 @@ They do not need a universal game class or title-specific code inside wol-engine
    from the Godot host into engine presentation owners. The title rules and
    timing already live in the portable gameplay library.
 2. Separate authoritative actors, battle rules, movement and event state from
-   `scenes/field` presentation. Replace live Dictionary/Variant state with explicit
-   game types at each boundary, deleting displaced execution paths.
+   `scenes/field` presentation. The field interpreter now owns the event control
+   path. Typed actor, dialogue and audio commands will let the renderer
+   consume game data directly.
 3. Move reusable settings, audio output, camera/UI drawing and remaining Godot
    scene composition into engine owners. Keep the choices, layouts and other game
    information in Vagrant as typed data.
 
 Each extraction must replace its production call sites and have a plain .NET
-check plus a focused engine integration check. The full separation is not yet
-complete; the content, asset and title-rule boundaries are implemented independently of Godot.
+check plus a focused engine integration check. The portable library now owns content, title rules and field event execution.

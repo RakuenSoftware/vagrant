@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Wol.Engine.Flow;
+using Wol.Engine.World;
+using Wol.Games.Vagrant.Field;
+
+internal static class EventInterpreterContracts
+{
+    public static void Check()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        var script = JsonNode.Parse("""
+            [
+              {"id":"main","start_action":"start_main","entry":"start","nodes":{
+                "start":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"thread.start","args":{"event":"worker"}},
+                  {"type":"thread.join","args":{"event":"worker"},"await":true}
+                ],"to":"next"}]},
+                "next":{"transitions":[{"automatic":true,"effects":[
+                  {"op":"set","path":["flags","200"],"value":42}
+                ],"commands":[{"type":"arrive","args":{"point":[7,-2,3]}}],"end":"complete"}]}
+              }},
+              {"id":"worker","start_action":"start_worker","entry":"start","nodes":{
+                "start":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"wait","args":{"ticks":2},"await":true}
+                ],"to":"draw"}]},
+                "draw":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"draw","args":{"actor":"worker"},"await":true}
+                ],"end":"complete"}]}
+              }}
+            ]
+            """)!.AsArray();
+        if (scene.Load("join", script) != "main" || scene.MainActive || host.Commands.Count != 0)
+            throw new InvalidOperationException("Loading a scene started its script.");
+        script.Clear();
+        scene.Start();
+        scene.Step();
+        if (!scene.MainActive || host.Commands.Count != 0)
+            throw new InvalidOperationException("An internal thread or clock command reached the host, or the delay elapsed early.");
+        scene.Step();
+        var draw = host.Commands[0];
+        if (draw.Command.Type != "draw" || !draw.Receipt.Awaited || draw.Command.Args.GetProperty("actor").GetString() != "worker")
+            throw new InvalidOperationException("The host did not receive the worker's awaited command and its retained arguments.");
+        scene.Complete(draw.Receipt);
+        scene.Step();
+        if (!scene.MainActive || host.Commands.Count != 1)
+            throw new InvalidOperationException("The thread join resolved before the worker's completion frame finished.");
+        scene.Step();
+        if (scene.MainActive || scene.Flags[200] != 42 || host.Commands.Count != 2 ||
+            host.Commands[1].Command.Args.GetProperty("point")[1].GetInt32() != -2)
+            throw new InvalidOperationException("The worker's completion did not resume the main scene with its original arguments.");
+
+        var selfRestart = JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","repeatable":true,"entry":"start","nodes":{
+              "start":{"transitions":[
+                {"automatic":true,"when":{"path":["flags","200"],"op":"eq","value":42},
+                 "effects":[{"op":"set","path":["flags","200"],"value":43}],
+                 "commands":[{"type":"thread.start","args":{"event":"main"}}],"to":"abandoned"},
+                {"automatic":true,"commands":[{"type":"restarted","args":{}}],"end":"complete"}
+              ]},
+              "abandoned":{"transitions":[{"automatic":true,"commands":[{"type":"abandoned","args":{}}],"end":"complete"}]}
+            }}]
+            """)!.AsArray();
+        scene.Load("restart", selfRestart);
+        scene.Start();
+        if (!scene.MainActive || host.Commands.Count != 2)
+            throw new InvalidOperationException("A self-restart continued the old thread or ran immediately.");
+        scene.Step();
+        if (scene.MainActive || host.Commands.Count != 3 || host.Commands[^1].Command.Type != "restarted")
+            throw new InvalidOperationException($"The thread did not restart after its event frame (instruction {scene.MainInstruction}, flag {scene.Flags[200]}, host commands {host.Commands.Count}, last {host.Commands[^1].Command.Type}).");
+
+        var skippable = JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start",
+              "interrupts":[{"when":{"path":["skip"],"op":"eq","value":0},"to":"fixup"}],
+              "nodes":{
+                "start":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"skip.section","args":{"open":true}},
+                  {"type":"skip.request","args":{}},
+                  {"type":"draw","args":{"skip":0},"await":true}
+                ],"to":"normal"}]},
+                "normal":{"transitions":[{"automatic":true,"commands":[{"type":"normal","args":{}}],"end":"complete"}]},
+                "fixup":{"transitions":[{"automatic":true,"commands":[{"type":"fixup","args":{}}],"end":"complete"}]}
+              }
+            }]
+            """)!.AsArray();
+        scene.Load("skip", skippable);
+        scene.Start();
+        var skipped = host.Commands[^1].Receipt;
+        if (host.Commands.Count != 4 || !scene.Skippable || !scene.SkipRequested)
+            throw new InvalidOperationException("Opening or requesting a skip escaped the interpreter.");
+        scene.Skip();
+        if (scene.MainActive || scene.Skippable || scene.SkipRequested || scene.Skips != 1 ||
+            host.Cancelled.Count != 1 || host.Cancelled[0] != skipped || host.Commands[^1].Command.Type != "fixup")
+            throw new InvalidOperationException("The skip did not cancel the pending host receipt and take the script's fix-up.");
+
+        scene.Load("skip", new JsonArray());
+        scene.Start();
+        var replacement = host.Commands[^1].Receipt;
+        scene.Complete(skipped);
+        scene.Step();
+        if (!scene.MainActive || host.Commands[^1].Receipt != replacement)
+            throw new InvalidOperationException("A stale receipt advanced a new run of the cached scene.");
+        scene.Unload();
+        if (scene.Loaded || host.Cancelled.Count != 2 || host.Cancelled[1] != replacement)
+            throw new InvalidOperationException("Unloading the script retained its outstanding host wait.");
+
+        CheckCamera();
+        CheckScreen();
+        Console.WriteLine("EVENT_INTERPRETER_CONTRACTS_OK: source ticks, thread join and restart, flags, skip, cancellation and stale receipts");
+    }
+
+    private static void CheckCamera()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        scene.Load("camera", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start",
+              "interrupts":[{"when":{"path":["skip"],"value":2},"to":"fixup"}],
+              "nodes":{
+                "start":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"skip.section","args":{"open":true}},
+                  {"type":"camera.stage","args":{"part":"eye","position":[2.5,-3,4],"frame_rate":30}},
+                  {"type":"camera.guide","args":{"path":"orbit","frames":200,"heading_ease":4,"height_ease":7,
+                    "direction":-1,"pace":"both","pace_frames":{"eye":400,"target":200}}},
+                  {"type":"camera.guide","args":{"path":"actor","part":"eye","actor":"slot:2","bone":65,"offset":[1,2,3]}},
+                  {"type":"camera.stage_bone","args":{"channel":"eye","actor":"id:3","bone":8,"offset":[80,-40,0],"local":true}},
+                  {"type":"camera.lens","args":{"property":"far","value":5}},
+                  {"type":"camera.wait","args":{"mask":131,"skip":2},"await":true}
+                ],"end":"complete"}]},
+                "fixup":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"camera.return","args":{"immediate":true}}
+                ],"end":"complete"}]}
+              }
+            }]
+            """)!.AsArray());
+        scene.Start();
+        if (host.Commands.Count != 6 || !scene.MainActive ||
+            host.Commands.Exists(item => item.Command.Args.ValueKind != JsonValueKind.Undefined))
+            throw new InvalidOperationException("A camera command retained JSON or its wait did not suspend the flow.");
+
+        if (host.Commands[0].Command.Field is not CameraStage { Part: CameraPart.Eye, FrameRate: 30 } stage ||
+            stage.Position != new Vector3(2.5f, -3f, 4f) ||
+            host.Commands[1].Command.Field is not CameraGuide { Part: CameraPart.Target, Path: CameraPathKind.Orbit,
+                Frames: 200, HeadingEase: 4, HeightEase: 7, Direction: -1, DistanceScale: 1 } ||
+            host.Commands[1].Command.Pace is not { } pace || pace.Frames(8, 4) != 127 || pace.Frames(0, 0) != 1 ||
+            host.Commands[2].Command.Field is not CameraGuide { Path: CameraPathKind.Actor, Actor: "slot:2", Bone: 65 } follow ||
+            follow.Offset != new Vector3(1, 2, 3) ||
+            host.Commands[3].Command.Field is not CameraStageBone { Part: CameraPart.Eye, Actor: "id:3", Bone: 8, Local: true } bone ||
+            bone.Offset != new Vector3(80, -40, 0) ||
+            host.Commands[4].Command.Field is not CameraLens { Near: false, Distance: 640 } ||
+            host.Commands[5].Command.Field is not CameraStillWait { Mask: 131, Awaited: true })
+            throw new InvalidOperationException("A bound camera command lost its coordinate, actor, timing or lens data.");
+
+        scene.Skip();
+        if (scene.MainActive || host.Cancelled.Count != 1 || host.Cancelled[0] != host.Commands[5].Receipt ||
+            host.Commands[^1].Command.Field is not CameraReturn { Immediate: true })
+            throw new InvalidOperationException("Skipping an awaited camera command did not retire its receipt and return the camera.");
+        host.Commands.Clear();
+        scene.Load("camera_handoff", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start","nodes":{
+              "start":{"transitions":[{"automatic":true,"commands":[
+                {"type":"camera.gameplay","args":{"on":true}},
+                {"type":"camera.return","args":{"immediate":true}},
+                {"type":"camera.return","args":{"yaw":1024,"distance":1536}},
+                {"type":"camera.return","args":{"automatic":true}}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Start();
+        if (!scene.GameplayCameraInEvent || host.Commands.Count != 1 ||
+            host.Commands[0].Command.Field is not CameraReturn { Automatic: false, Immediate: false, Yaw: 1024, Distance: 1536 })
+            throw new InvalidOperationException("The gameplay camera did not suppress the first explicit and final automatic handoffs.");
+
+        host.Commands.Clear();
+        scene.Load("camera_chain", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start","nodes":{
+              "start":{"transitions":[{"automatic":true,"commands":[
+                {"type":"event.chain","args":{"event":"next"}},
+                {"type":"camera.return","args":{"automatic":true}},
+                {"type":"camera.wait","args":{"mask":3},"await":true}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Start();
+        if (scene.GameplayCameraInEvent || !scene.ChainPending || scene.TakeChainedEvent() != null ||
+            host.Commands.Count != 1 || host.Commands[0].Command.Field is not CameraStillWait)
+            throw new InvalidOperationException("A chained event became available early or the camera returned between scenes.");
+        scene.BeginRoom(resume: false, continueEvent: true);
+        scene.Complete(host.Commands[0].Receipt);
+        scene.Step();
+        if (scene.TakeChainedEvent() != "event_next" || scene.ChainPending)
+            throw new InvalidOperationException("The chained event did not carry through the room change or was delivered twice.");
+
+        Console.WriteLine("CAMERA_EVENT_CONTRACTS_OK: typed commands, pacing, actor bones, lens, wait cancellation and chained handoffs");
+    }
+
+    private static void CheckScreen()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        var script = JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"begin","nodes":{
+              "begin":{"transitions":[{"automatic":true,"commands":[
+                {"type":"screen.echo","args":{"reset":true,"preset":true,"tint":[1.125,1.125,1.125],
+                  "offset":[0,0.01],"depth":64}},
+                {"type":"picture.set","args":{"layer":1,"position":[4,-2],"scale":1,"brightness":128,"blend":"wipe"}},
+                {"type":"screen.fade","args":{"mode":"subtract","rate":0.125,"frame_rate":30},"await":true}
+              ],"to":"done"}]},
+              "done":{"transitions":[{"automatic":true,"commands":[{"type":"picture.clear","args":{}}],"end":"complete"}]}
+            }}]
+            """)!.AsArray();
+        scene.Load("screen", script);
+        scene.Start();
+        if (host.Commands.Count != 3 || !scene.MainActive ||
+            host.Commands.Exists(item => item.Command.Args.ValueKind != JsonValueKind.Undefined) ||
+            host.Commands[0].Command.Field is not ScreenEchoCommand { Reset: true, Preset: true, Enabled: null, Scale: null, Depth: 64 } echo ||
+            echo.Tint != new Vector3(1.125f) || echo.Offset != new Vector2(0, 0.01f) ||
+            host.Commands[1].Command.Field is not PictureSet { Layer: 1, Blend: ScreenPictureBlend.Wipe, Brightness: 128 } wipe ||
+            wipe.Position != new Vector2(4, -2) || wipe.Rows.Length != 240 ||
+            Array.Exists(wipe.Rows, row => row < -192 || row > 832) ||
+            host.Commands[2].Command.Field is not ScreenFade { Mode: ScreenFadeMode.Subtract, Out: true, Awaited: true, FrameRate: 30, Rate: 0.125f })
+            throw new InvalidOperationException("Screen commands lost typed options, wipe rows or the awaited fade.");
+
+        scene.Complete(host.Commands[2].Receipt);
+        scene.Step();
+        if (scene.MainActive || host.Commands[^1].Command.Field is not PictureClear)
+            throw new InvalidOperationException("Completing the fade did not resume the screen sequence.");
+
+        scene.Load("screen", script);
+        scene.Start();
+        if (host.Commands[^2].Command.Field is not PictureSet next || ReferenceEquals(wipe.Rows, next.Rows))
+            throw new InvalidOperationException("A new wipe reused the cached command's rows.");
+        Console.WriteLine("SCREEN_EVENT_CONTRACTS_OK: typed echo, picture wipe and awaited fade");
+    }
+
+    private sealed class Host : IFlowPresentation<EventCommand>
+    {
+        public readonly List<(PresentationReceipt Receipt, EventCommand Command)> Commands = new();
+        public readonly List<PresentationReceipt> Cancelled = new();
+
+        public void Present(in PresentationReceipt receipt, in EventCommand command) => Commands.Add((receipt, command));
+        public void Cancel(in PresentationReceipt receipt) => Cancelled.Add(receipt);
+    }
+}

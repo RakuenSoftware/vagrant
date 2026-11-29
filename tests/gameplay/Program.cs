@@ -18,6 +18,7 @@ InstallationContracts.Check();
 CharacterContracts.Check();
 ContentBackendContracts.Check(args);
 TitleFlowContracts.Check();
+EventInterpreterContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try
