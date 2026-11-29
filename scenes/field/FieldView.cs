@@ -89,6 +89,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private readonly RoomCrates _crates = new();
     private readonly RoomConditions _conditions = new();
     private readonly PaletteTransforms _palettes = new();
+    public readonly PlayRecord Record = new();
     private readonly Dictionary<string, (Node3D Node, Vector3 RestPosition)> _crateNodes = new();
     private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
     private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
@@ -333,7 +334,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>How many times this game has been saved.</summary>
     public int SaveCount { get; private set; }
     /// <summary>Saves in this game (0x8006003a), separate from the lifetime card-header count.</summary>
-    public int RunSaveCount { get; private set; }
+    public int RunSaveCount { get => Record.RunSaveCount; private set => Record.RunSaveCount = value; }
 
     /// <summary>A saved game the title's Continue asks the next field to resume.</summary>
     public static GDictionary? PendingSave;
@@ -448,7 +449,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             ["weapon"] = EquippedWeapon ?? new GDictionary(), ["unarmed"] = Unarmed,
             ["armour"] = new GArray(System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(EquippedArmour, a => (Variant)new GDictionary { ["limb"] = a.Key, ["record"] = a.Value }))), ["gains"] = new GArray(Array.ConvertAll(Gains, a => (Variant)a)), ["art_kills"] = new GArray(Array.ConvertAll(ArtKills, a => (Variant)a)), ["drawn"] = Battle.Drawn, ["hud"] = HudShown, ["options"] = (long)Options, ["yaw"] = Gameplay.Yaw, ["distance"] = Gameplay.TargetDistance,
         };
-        save["clear_use_tracked"] = _clearUseTracked;
+        save["clear_use_tracked"] = Record.ClearUseTracked;
         save["map_percent"] = MapPercent();
         save["save_count"] = Math.Min(9999, SaveCount + 1);
         save["run_save_count"] = Math.Min(9999, RunSaveCount + 1);
@@ -559,7 +560,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>Resumes a saved game in its room, with Ashley where she was saved.</summary>
     private void Resume(GDictionary save)
     {
-        _clearUseTracked = save.GetValueOrDefault("clear_use_tracked", false).AsBool();
+        Record.ClearUseTracked = save.GetValueOrDefault("clear_use_tracked", false).AsBool();
         PlayFrames = save.GetValueOrDefault("frames", 0).AsInt64();
         SaveCount = save.GetValueOrDefault("save_count", 0).AsInt32();
         RunSaveCount = save.GetValueOrDefault("run_save_count", SaveCount).AsInt32();
@@ -4093,8 +4094,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 _content.HudLettering);
             Screen.AddChild(_results);
         }
-        OtherScore = Math.Min(999999999L, OtherScore + Math.Max(0, 100000 - 100 * HealCount));
-        HealCount = 0;
+        Record.ApplyHealBonus();
         long score = _results.Reckon(EnemyKills, WeaponAttacks, MaxChain, Clears, TimeTrials.Count, Clears > 0 ? BestClearMinutes : PlayFrames / 3600, StreakScore, OtherScore);
         // The screen's music (MENUF 0x80103748): the piece playing when it opens, 31 to 39 and 45 to 49 as their
         // results themes 100 on, anything else as 128; loaded into slot 2 and played at full volume.
@@ -4149,7 +4149,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// weapon kind (0 for kind 10, as retail files it), the highest chain, the kill streaks' score, the other score
     /// (the heal bonuses) and the heals since the last bonus.
     /// </summary>
-    public readonly int[] EnemyKills = new int[6], WeaponAttacks = new int[10];
+    public int[] EnemyKills => Record.EnemyKills;
+    public int[] WeaponAttacks => Record.WeaponAttacks;
     /// <summary>
     /// The points toward reclaiming a battle ability, which the Battle Abilities page counts down to the next (retail's
     /// "kills.total", though no kill adds to it: a chain link in time adds one once the story has reached flag 0x82 =
@@ -4192,81 +4193,32 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         while (learned < 4 && Arts.Contains(184 + (category - 1) * 4 + learned)) learned++;
         return learned;
     }
-    public int MaxChain, HealCount;
-    public long StreakScore, OtherScore;
+    public int MaxChain { get => Record.MaxChain; set => Record.MaxChain = value; }
+    public int HealCount { get => Record.HealCount; set => Record.HealCount = value; }
+    public long StreakScore { get => Record.StreakScore; set => Record.StreakScore = value; }
+    public long OtherScore { get => Record.OtherScore; set => Record.OtherScore = value; }
+    public int Clears { get => Record.Clears; set => Record.Clears = value; }
+    public HashSet<int> TimeTrials => Record.TimeTrials;
+    public uint Titles { get => Record.Titles; set => Record.Titles = value; }
+    public long BestClearMinutes { get => Record.BestClearMinutes; set => Record.BestClearMinutes = value; }
+    public int BestMapPercent { get => Record.BestMapPercent; set => Record.BestMapPercent = value; }
+    public int TitleCount => Record.TitleCount;
 
-    /// <summary>How many times the game has been cleared, and the rooms whose boss time trials are recorded.</summary>
-    public int Clears;
-    public readonly HashSet<int> TimeTrials = new();
-    /// <summary>The persistent title bitfield (0x8005fea0), best clear time and map record.</summary>
-    public uint Titles;
-    // Older saves predate the native per-game usage flags; their missing history cannot earn no-use titles.
-    private bool _clearUseTracked = true;
-    public long BestClearMinutes;
-    public int BestMapPercent;
-    public int TitleCount => System.Numerics.BitOperations.PopCount(Titles & 0xffff);
+    private void RecordClear() => Record.RecordClear(PlayFrames, MapPercent(), Flags, Arts, Abilities);
 
-    /// <summary>ENDING 0x8006b760/0x8006b9fc records clear achievements before resetting the story.</summary>
-    private void RecordClear()
-    {
-        long minutes = PlayFrames / 3600;
-        if (Clears == 1 || minutes < BestClearMinutes) BestClearMinutes = minutes;
-        BestMapPercent = MapPercent();
-        if (BestClearMinutes < 600) Titles |= 2;
-        if (Enumerable.Range(184, 40).All(Arts.Contains)) Titles |= 0x4000;
-        if (Enumerable.Range(22, 32).Where(i => i is not (33 or 36 or 38 or 39)).All(Abilities.Contains)) Titles |= 0x8000;
-        if (RunSaveCount == 0) Titles |= 0x10000;
-        if (_clearUseTracked)
-            for (int i = 0; i < 3; i++) if (Flags[0xb7 + i] == 0) Titles |= 0x20000u << i;
-        for (int i = 0; i < 6; i++) if (Flags[0xcc + i] != 0) Titles |= 0x10u << i;
-        if (Flags[0x383] != 0) Titles |= 0x1000;
-        if (Flags[0x387] != 0) Titles |= 0x2000;
-    }
-
-    private int _streakClass = -1, _streakKills, _streakCategory = -1, _weaponStreak;
-
-    /// <summary>An attack or Break Art of Ashley's at an enemy: its weapon kind's count rises.</summary>
     public void Attacked()
     {
-        if (Battle?.Ashley is not { } ashley) return;
-        int kind = ashley.Category == 10 ? 0 : Math.Clamp(ashley.Category, 0, 9);
-        WeaponAttacks[kind] = Math.Min(0xFFFF, WeaponAttacks[kind] + 1);
+        if (Battle?.Ashley is { } ashley) Record.Attacked(ashley.Category);
     }
 
-    /// <summary>
-    /// An action of Ashley's past her attacks (a spell or an item, 55 and on) breaks her weapon's kill streak; a
-    /// healing one (77, 96, 224 to 227, 232 to 235) counts as a heal against the heal bonus.
-    /// </summary>
-    public void Acted(int action)
-    {
-        // BATTLE.PRG 0x800714ec/0x80071568: magic and Break Art use, for the clear's no-use titles.
-        if (action is >= 54 and < 141) Flags[0xb7] = 1;
-        if (action is >= 184 and < 224) Flags[0xb9] = 1;
-        if (action < 55) return;
-        _weaponStreak = 0;
-        if (action is 0x4D or 0x60 or >= 0xE0 and <= 0xE3 or >= 0xE8 and <= 0xEB) HealCount = Math.Min(1000, HealCount + 1);
-    }
+    public void Acted(int action) => Record.Acted(action, Flags);
 
-    /// <summary>
-    /// An enemy Ashley felled: its class's kill count, the run of kills of one class, and the streak
-    /// score, its most hit points with half again for each kill of the run and each kill of the weapon's run. An
-    /// attack's kill (an action below 40) carries on the weapon's run while the blade's kind stays the same.
-    /// </summary>
-    private void RecordKill(FieldBattle.Combatant enemy, int action)
-    {
-        int kind = enemy.Class & 7;
-        if (kind < 6) EnemyKills[kind] = Math.Min(0xFFFF, EnemyKills[kind] + 1);
-        if (_streakClass != kind) { _streakClass = kind; _streakKills = 0; }
-        else if (_streakKills < 100) _streakKills++;
-        StreakScore = Math.Min(999999999L, StreakScore + enemy.MaxHp + enemy.MaxHp * _streakKills / 2 + enemy.MaxHp * _weaponStreak / 2);
-        if (action >= 40 || Battle?.Ashley is not { } ashley) return;
-        if (_streakCategory != ashley.Category) { _streakCategory = ashley.Category; _weaponStreak = 0; }
-        else if (_weaponStreak < 100) _weaponStreak++;
-    }
+    private void RecordKill(FieldBattle.Combatant enemy, int action) =>
+        Record.RecordKill(enemy.Class, enemy.MaxHp, action, Battle?.Ashley?.Category);
 
     /// <summary>The Break Arts Ashley knows (actions), and her kills by weapon category (category mod 10).</summary>
     public readonly List<int> Arts = new();
-    public readonly int[] ArtKills = new int[10];
+    public int[] ArtKills => Record.ArtKills;
 
     /// <summary>Uses a Break Art from the menu; returns a message, or empty once it is under way.</summary>
     public string UseArt(int art) => Battle == null || _control == null ? "Not now." : Battle.Art(art, _control);

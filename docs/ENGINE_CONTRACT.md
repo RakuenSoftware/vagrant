@@ -99,6 +99,8 @@ crate and magnetic block lifting, placing, repulsion, pushing, breaking,
 collapsing and stacked-crate falling. `gameplay/field/RoomConditions.cs` owns
 room event trigger evaluation over `IRoomConditionContext`, and
 `gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math.
+`gameplay/field/PlayRecord.cs` owns playthrough kill/attack counts, kill
+streaks, heal bonuses and ENDING/MENUF clear title bits.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
