@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using Wol.Games.Vagrant.Runtime;
 
@@ -1106,5 +1107,149 @@ public sealed class EnemyMind
         if (spd < Math.Abs(dy)) { Course = new Vector3((ax >> 12) - x, dy, (az >> 12) - z); return paceCode; }
         Course = new Vector3(ax / 4096, arc, az / 4096);
         return 8;
+    }
+
+    /// <summary>
+    /// Starts a flyer landing (landing=true) or rising (landing=false) sequence (BATTLE.PRG 0x800aa290, 0x800aa698).
+    /// Returns the immediate position if frames==0 (Immediate=true), and the initial pose/queued pose to play.
+    /// </summary>
+    public (Vector3 NewPos, bool Immediate, int Pose, int? QueuedPose, bool Landed) StartSettling(
+        Vector3 position,
+        float facing,
+        bool landing,
+        int targetY,
+        Vector3? faceTargetPos,
+        IBattlePlannerRules rules)
+    {
+        int x = (short)(int)MathF.Round(position.X), y = (short)(int)MathF.Round(position.Y), z = (short)(int)MathF.Round(position.Z);
+        int cx = LeapTile.X * 128 + 64, cz = LeapTile.Z * 128 + 64;
+        SettleTo = new Vector3(cx, targetY, cz);
+        SettleFacing = faceTargetPos is { } t ? rules.Angle((int)t.X - x, (int)t.Z - z) + 2048
+            : landing ? rules.Angle(-LeapTile.X, -LeapTile.Z) + 2048 : rules.Angle(-x, -z) + 2048;
+        int dx = (short)(cx - x), dy = (short)(targetY - y), dz = (short)(cz - z);
+        long p = (long)rules.Root((long)Math.Abs((long)dx * dx) + Math.Abs((long)dz * dz) + Math.Abs((long)dy * dy)) * 8;
+        int frames = (int)(p >> 7) + ((p & 0x7F) != 0 ? 1 : 0);
+        AimTurn(facing, WrapAngle((SettleFacing & 0xFFF) - ((int)MathF.Round(facing) & 0xFFF)), -1, 8);
+        SettleLeft = (dx, dy, dz);
+        SettleFrames = frames;
+        if (!landing) Airborne = true;
+        if (frames == 0)
+        {
+            var nextPos = new Vector3((short)(x + dx), (short)(y + dy), (short)(z + dz));
+            if (landing) { Airborne = false; Settling = 0; }
+            Settled = true;
+            return (nextPos, true, 1, null, landing);
+        }
+        Settling = landing ? 2 : 5;
+        return (position, false, landing ? 9 : 7, landing ? null : 37, false);
+    }
+
+    /// <summary>
+    /// Steps an active flyer landing or rising sequence (BATTLE.PRG 0x800a2cd4 states 2, 3, 5).
+    /// </summary>
+    public (bool Active, Vector3 NewPos, int? Pose, bool Landed) StepSettle(
+        Vector3 position,
+        IEnumerable<Vector3> activePlatforms,
+        bool anim10Ended)
+    {
+        switch (Settling)
+        {
+            case 2 or 5:
+            {
+                int f = SettleFrames;
+                var (lx, ly, lz) = SettleLeft;
+                int sx = (short)lx / f, sy = (short)ly / f, sz = (short)lz / f;
+                SettleFrames = f - 1;
+                SettleLeft = ((short)(lx - sx), (short)(ly - sy), (short)(lz - sz));
+                var nextPos = new Vector3(
+                    (short)((int)MathF.Round(position.X) + sx),
+                    (short)((int)MathF.Round(position.Y) + sy),
+                    (short)((int)MathF.Round(position.Z) + sz));
+                if (Settling == 2)
+                {
+                    int x = (int)MathF.Round(nextPos.X), y = (int)MathF.Round(nextPos.Y), z = (int)MathF.Round(nextPos.Z);
+                    foreach (var platform in activePlatforms)
+                    {
+                        int ex = (int)platform.X, ez = (int)platform.Z, top = (int)platform.Y;
+                        if (ex - 64 <= x && x < ex + 64 && ez - 64 <= z && z < ez + 64 && y - 128 <= top && top < y)
+                        {
+                            Airborne = true;
+                            Settling = 0;
+                            Settled = true;
+                            return (true, nextPos, 8, false);
+                        }
+                    }
+                    if (SettleFrames == 0) { Airborne = false; Settling = 3; return (true, nextPos, 10, false); }
+                }
+                else if (SettleFrames == 0)
+                {
+                    Settling = 0;
+                    Settled = true;
+                    return (true, nextPos, 1, false);
+                }
+                return (true, nextPos, null, false);
+            }
+            case 3:
+                if (!anim10Ended) return (true, position, null, false);
+                Airborne = false;
+                Settling = 0;
+                Settled = true;
+                return (true, position, 1, true);
+        }
+        return (false, position, null, false);
+    }
+
+    /// <summary>
+    /// Resolves the next waypoint across zone links and platform connectors (BATTLE.PRG 0x800e19fc, 0x800dfbcc).
+    /// </summary>
+    public (Vector3 Target, bool BoardedPlatform) ResolveWaypoint(
+        Vector3 position,
+        Vector3 point,
+        bool claimPlatform,
+        ref int claimed,
+        Func<int, int, int> tileZone,
+        Func<int, int, uint> zoneLink,
+        Func<(int X, int Z), int> dockedAccess,
+        Func<int, bool> platformWaiting,
+        Func<(int X, int Z), (int X, int Z, int Platform)> partner)
+    {
+        int x = (int)MathF.Floor(position.X / 128), z = (int)MathF.Floor(position.Z / 128);
+        int tx = (int)MathF.Floor(point.X / 128), tz = (int)MathF.Floor(point.Z / 128);
+        int from = tileZone(x, z), to = tileZone(tx, tz);
+        if (!Routes || from == to) return (point, false);
+        uint link = zoneLink(to, from);
+        if ((link & 0x1be0) == 0) return (point, false);
+        Passage = to;
+        int best = -1, bestDistance = int.MaxValue;
+        int count = (link & 0x1be00000) != 0 ? 2 : 1;
+        for (int i = 0; i < count; i++)
+        {
+            int half = i == 0 ? (int)(link & 0xFFFF) : (int)(link >> 16);
+            if ((half & 0x8000) != 0) continue;
+            int cx = half >> 5 & 31, cz = half & 31, distance = (cx - tx) * (cx - tx) + (cz - tz) * (cz - tz);
+            if (distance < bestDistance) (best, bestDistance) = (half, distance);
+        }
+        if (best < 0) return (point, false);
+        int connectorX = best >> 5 & 31, connectorZ = best & 31;
+        if (x == connectorX && z == connectorZ && (best & 0x400) != 0)
+        {
+            int k = dockedAccess((x, z));
+            if (k >= 0 && platformWaiting(k >> 1) && (claimed >> ((k >> 1) + 2) & 1) == 0)
+            {
+                Riding = (k >> 1) + 2;
+                if (claimPlatform) claimed |= 1 << Riding;
+                Dock = partner((x, z));
+                return (position, true);
+            }
+            return (new Vector3(connectorX * 128 + 64, position.Y, connectorZ * 128 + 64), false);
+        }
+        if (x == connectorX && z == connectorZ)
+        {
+            int octant = (best >> 11 & 3) switch { 0 => 2, 1 => 6, 2 => 4, _ => 0 };
+            int steps = (best >> 13 & 3) + 1;
+            var (dx, dz) = BattleNavGrid.Directions[octant];
+            return (new Vector3((x + dx * steps) * 128 + 64, position.Y, (z + dz * steps) * 128 + 64), false);
+        }
+        return (z != connectorZ ? new Vector3(position.X, position.Y, connectorZ * 128 + 64) : new Vector3(connectorX * 128 + 64, position.Y, position.Z), false);
     }
 }

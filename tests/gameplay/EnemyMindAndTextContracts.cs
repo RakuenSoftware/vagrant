@@ -142,6 +142,61 @@ internal static class EnemyMindAndTextContracts
         if (jumper2.Jump != 0 || !jumper2.Settled || pos.Y != 0)
             throw new InvalidOperationException($"StepJump did not complete landing/recovery: Jump={jumper2.Jump}, Settled={jumper2.Settled}, Pos={pos}.");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump) and EnemyPlanEntry without Godot");
+        // StartSettling + StepSettle (flyer landing -> pose 10 -> Landed) and ResolveWaypoint (zone connector + platform board).
+        var flyer = new EnemyMind { LeapTile = (1, 1), Airborne = true, Routes = true };
+        var settleRules = new StubSettleRules();
+        var s0 = flyer.StartSettling(new Vector3(192, -64, 192), 0f, true, 0, null, settleRules);
+        if (s0.Immediate || s0.Pose != 9 || flyer.Settling != 2 || flyer.SettleFrames != 4)
+            throw new InvalidOperationException("StartSettling did not start 4-frame landing.");
+        var fpos = new Vector3(192, -64, 192);
+        for (int i = 0; i < 4; i++)
+        {
+            var step = flyer.StepSettle(fpos, Array.Empty<Vector3>(), false);
+            fpos = step.NewPos;
+        }
+        if (flyer.Settling != 3 || fpos.Y != 0)
+            throw new InvalidOperationException("StepSettle did not transition to landing recovery state 3 at ground.");
+        var fin = flyer.StepSettle(fpos, Array.Empty<Vector3>(), true);
+        if (!fin.Landed || flyer.Settling != 0 || !flyer.Settled || flyer.Airborne)
+            throw new InvalidOperationException("StepSettle state 3 did not complete landing.");
+
+        // ResolveWaypoint: connector at (2, 1), bit 10 platform board.
+        int claimed = 0;
+        uint link = (uint)((2 << 5) | 1 | 0x400);
+        var (wpApproach, boarded0) = flyer.ResolveWaypoint(new Vector3(192, 0, 64), new Vector3(512, 0, 192), true, ref claimed, (x, z) => x < 3 ? 0 : 1, (_, _) => link, _ => 0, _ => true, _ => (4, 1, 0));
+        if (boarded0 || wpApproach.Z != 192)
+            throw new InvalidOperationException("ResolveWaypoint did not steer along Z toward connector first.");
+        var (_, boarded1) = flyer.ResolveWaypoint(new Vector3(320, 0, 192), new Vector3(512, 0, 192), true, ref claimed, (x, z) => x < 3 ? 0 : 1, (_, _) => link, _ => 0, _ => true, _ => (4, 1, 0));
+        if (!boarded1 || flyer.Riding != 2 || (claimed & 4) == 0 || flyer.Dock != (4, 1, 0))
+            throw new InvalidOperationException("ResolveWaypoint did not board waiting platform and claim bit.");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump/settle/waypoint) and EnemyPlanEntry without Godot");
+    }
+
+    private sealed class StubSettleRules : IBattlePlannerRules
+    {
+        public int Sin(int angle) => 0;
+        public int Cos(int angle) => 4096;
+        public int Root(long value) => (int)Math.Sqrt(Math.Max(0, value));
+        public int Angle(int dx, int dz) => 0;
+        public (int X, int Y, int Z) Normalise(int dx, int dy, int dz) => (0, 0, 0);
+        public bool IsSpecial(int action) => false;
+        public int MagicCost(int action) => 0;
+        public bool IsEnemyMagic(int action) => false;
+        public int ActionBasePower(int action) => 0;
+        public int ActionStatusMask(int action) => 0;
+        public bool ActionRestoresMp(int action) => false;
+        public int[] ActionRange(int action) => Array.Empty<int>();
+        public (bool Area, bool Self, bool Limbs, int Sides) TargetKind(int action) => (false, false, false, 0);
+        public int TargetLimit(int action) => 1;
+        public bool Unheeded(int action) => false;
+        public int[] NearRange(int index) => Array.Empty<int>();
+        public (int Horizon, int Keep)[] PlanPasses() => Array.Empty<(int, int)>();
+        public int Relation(int index, bool other) => 0;
+        public Wol.Games.Vagrant.Runtime.ActionRecord Action(int action) => default;
+        public (int Weight, uint Clears, uint BlockedBy, int Period, uint Own, int Duration) Status(int status) => default;
+        public uint StatusGroup(int status) => 0;
+        public int PhantomShare(int action) => 0;
+        public int CrippledBit(int limb) => 0;
     }
 }

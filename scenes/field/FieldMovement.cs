@@ -544,44 +544,18 @@ public sealed partial class FieldBattle
     /// </summary>
     private Vector3 Waypoint(Combatant enemy, Vector3 point)
     {
-        var m = enemy.Mind!;
-        var position = enemy.Actor.Position;
-        int x = (int)Mathf.Floor(position.X / 128), z = (int)Mathf.Floor(position.Z / 128);
-        int tx = (int)Mathf.Floor(point.X / 128), tz = (int)Mathf.Floor(point.Z / 128);
-        int from = _view.TileZone(x, z), to = _view.TileZone(tx, tz);
-        if (!m.Routes || from == to) return point;
-        uint link = _view.ZoneLink(to, from);
-        if ((link & 0x1be0) == 0) return point;
-        m.Passage = to;
-        int best = -1, bestDistance = int.MaxValue;
-        foreach (int half in (link & 0x1be00000) != 0 ? new[] { (int)(link & 0xFFFF), (int)(link >> 16) } : new[] { (int)(link & 0xFFFF) })
-        {
-            if ((half & 0x8000) != 0) continue;
-            int cx = half >> 5 & 31, cz = half & 31, distance = (cx - tx) * (cx - tx) + (cz - tz) * (cz - tz);
-            if (distance < bestDistance) (best, bestDistance) = (half, distance);
-        }
-        if (best < 0) return point;
-        int connectorX = best >> 5 & 31, connectorZ = best & 31;
-        if (x == connectorX && z == connectorZ && (best & 0x400) != 0)
-        {
-            int k = Docked((x, z), true);
-            if (k >= 0 && _view.PlatformState(k >> 1) is { Waited: >= 0 } && (_claimed >> ((k >> 1) + 2) & 1) == 0)
-            {
-                m.Riding = (k >> 1) + 2;
-                if (enemy.Index != 0) _claimed |= 1 << m.Riding;
-                m.Dock = Partner((x, z));
-                Face(enemy);
-                return position;
-            }
-            return new Vector3(connectorX * 128 + 64, position.Y, connectorZ * 128 + 64);
-        }
-        if (x == connectorX && z == connectorZ)
-        {
-            int octant = new[] { 2, 6, 4, 0 }[best >> 11 & 3], steps = (best >> 13 & 3) + 1;
-            var (dx, dz) = Directions[octant];
-            return new Vector3((x + dx * steps) * 128 + 64, position.Y, (z + dz * steps) * 128 + 64);
-        }
-        return z != connectorZ ? new Vector3(position.X, position.Y, connectorZ * 128 + 64) : new Vector3(connectorX * 128 + 64, position.Y, position.Z);
+        var (target, boarded) = enemy.Mind!.ResolveWaypoint(
+            ToNumerics(enemy.Actor.Position),
+            ToNumerics(point),
+            enemy.Index != 0,
+            ref _claimed,
+            _view.TileZone,
+            _view.ZoneLink,
+            t => Docked(t, true),
+            p => _view.PlatformState(p) is { Waited: >= 0 },
+            Partner);
+        if (boarded) Face(enemy);
+        return ToGodot(target);
     }
 
     /// <summary>The other end of a platform's crossing (BATTLE.PRG 0x800df9a8): the dock of the entry paired with the one this tile accesses, and its platform; the tile itself without one.</summary>
@@ -1117,34 +1091,20 @@ public sealed partial class FieldBattle
     private void StartSettling(Combatant enemy, bool landing)
     {
         var m = enemy.Mind!;
-        var actor = enemy.Actor;
-        int x = (short)(int)MathF.Round(actor.Position.X), y = (short)(int)MathF.Round(actor.Position.Y), z = (short)(int)MathF.Round(actor.Position.Z);
         int cx = m.LeapTile.X * 128 + 64, cz = m.LeapTile.Z * 128 + 64;
         int ty = landing ? Ground(cx, cz) : FloorOf(m.LeapTile) + Cruise;
-        m.SettleTo = new System.Numerics.Vector3(cx, ty, cz);
-        m.SettleFacing = At(m.FaceTarget) is { } t ? Angle((int)t.Actor.Position.X - x, (int)t.Actor.Position.Z - z) + 2048
-            : landing ? Angle(-m.LeapTile.X, -m.LeapTile.Z) + 2048 : Angle(-x, -z) + 2048;
-        if (landing) Pose(enemy, 9, 8);
-        else { Pose(enemy, 7, 8); Queue(enemy, 37, 8); }
-        int dx = (short)(cx - x), dy = (short)(ty - y), dz = (short)(cz - z);
-        int frames = 0;
+        System.Numerics.Vector3? facePos = At(m.FaceTarget) is { } t ? ToNumerics(t.Actor.Position) : null;
+        var (newPos, immediate, pose, queuedPose, landed) = m.StartSettling(
+            ToNumerics(enemy.Actor.Position), enemy.Actor.Facing, landing, ty, facePos, _view.Content.Field);
+        if (immediate)
         {
-            long p = (long)Root((long)Math.Abs((long)dx * dx) + Math.Abs((long)dz * dz) + Math.Abs((long)dy * dy)) * 8;
-            frames = (int)(p >> 7) + ((p & 0x7F) != 0 ? 1 : 0);
-        }
-        AimTurn(enemy, Wrap((m.SettleFacing & 0xFFF) - ((int)MathF.Round(actor.Facing) & 0xFFF)), -1, 8);
-        m.SettleLeft = (dx, dy, dz);
-        m.SettleFrames = frames;
-        if (!landing) m.Airborne = true;
-        if (frames == 0)
-        {
-            actor.Position = new Vector3((short)(x + dx), (short)(y + dy), (short)(z + dz));
-            if (landing) Landed(enemy);
-            else Pose(enemy, 1, 8);
-            m.Settled = true;
+            enemy.Actor.Position = ToGodot(newPos);
+            if (landed) Reserve(TileOf(enemy), false);
+            Pose(enemy, pose, 8);
             return;
         }
-        m.Settling = landing ? 2 : 5;
+        Pose(enemy, pose, 8);
+        if (queuedPose is { } q) Queue(enemy, q, 8);
     }
 
     /// <summary>
@@ -1162,72 +1122,32 @@ public sealed partial class FieldBattle
         return h;
     }
 
-    /// <summary>A landing's end (state 3's finish): grounded, its ground bookkeeping, the tile it stands on freed, idle (blend 8).</summary>
-    private void Landed(Combatant enemy)
-    {
-        var m = enemy.Mind!;
-        m.Airborne = false;
-        Reserve(TileOf(enemy), false);
-        Pose(enemy, 1, 8);
-        m.Settling = 0;
-    }
-
     /// <summary>
     /// A landing or rising under way (BATTLE.PRG 0x800a2cd4 states 2, 3 and 5): each frame it moves by its way left over
     /// its frames left, truncated (0x800a2fbc), so the last frame takes the rest. Descending, a platform's top just
     /// under it (within 128, and 64 across) stops the landing where it is, aloft, playing its airborne idle, its tile
-    /// left taken (0x800a9378); at the end it plays 10 (blend 8), is grounded, and waits out that animation, then lands
-    /// (<see cref="Landed"/>). Rising, at the end it plays its airborne idle (blend 8), which drops the queued 37.
+    /// left taken (0x800a9378); at the end it plays 10 (blend 8), is grounded, and waits out that animation, then lands.
+    /// Rising, at the end it plays its airborne idle (blend 8), which drops the queued 37.
     /// Returns whether it was under way this frame.
     /// </summary>
     private bool Settle(Combatant enemy)
     {
-        var m = enemy.Mind!;
-        var actor = enemy.Actor;
-        switch (m.Settling)
-        {
-            case 2 or 5:
-            {
-                int f = m.SettleFrames;
-                var (lx, ly, lz) = m.SettleLeft;
-                int sx = (short)lx / f, sy = (short)ly / f, sz = (short)lz / f;
-                m.SettleFrames = f - 1;
-                m.SettleLeft = ((short)(lx - sx), (short)(ly - sy), (short)(lz - sz));
-                actor.Position = new Vector3((short)((int)MathF.Round(actor.Position.X) + sx), (short)((int)MathF.Round(actor.Position.Y) + sy), (short)((int)MathF.Round(actor.Position.Z) + sz));
-                if (m.Settling == 2)
-                {
-                    int x = (int)MathF.Round(actor.Position.X), y = (int)MathF.Round(actor.Position.Y), z = (int)MathF.Round(actor.Position.Z);
-                    for (int i = _view.PlatformCount - 1; i >= 0; i--)
-                    {
-                        if (_view.PlatformState(i) is not { Off: false } platform) continue;
-                        int ex = (int)platform.Now.X, ez = (int)platform.Now.Z, top = (int)platform.Now.Y;
-                        if (ex - 64 <= x && x < ex + 64 && ez - 64 <= z && z < ez + 64 && y - 128 <= top && top < y)
-                        {
-                            m.Airborne = true;
-                            Pose(enemy, 8, 8);
-                            m.Settling = 0;
-                            m.Settled = true;
-                            return true;
-                        }
-                    }
-                    if (m.SettleFrames == 0) { Pose(enemy, 10, 8); m.Airborne = false; m.Settling = 3; }
-                }
-                else if (m.SettleFrames == 0)
-                {
-                    Pose(enemy, 1, 8);
-                    m.Settling = 0;
-                    m.Settled = true;
-                }
-                return true;
-            }
-            case 3:
-                // The finish comes the frame after the animation pass that first found 10 at its end.
-                if (!Ended(enemy, 10)) return true;
-                Landed(enemy);
-                m.Settled = true;
-                return true;
-        }
-        return false;
+        var (active, newPos, pose, landed) = enemy.Mind!.StepSettle(
+            ToNumerics(enemy.Actor.Position),
+            ActivePlatformsReversed(),
+            Ended(enemy, 10));
+        if (!active) return false;
+        enemy.Actor.Position = ToGodot(newPos);
+        if (landed) Reserve(TileOf(enemy), false);
+        if (pose is { } p) Pose(enemy, p, 8);
+        return true;
+    }
+
+    private IEnumerable<System.Numerics.Vector3> ActivePlatformsReversed()
+    {
+        for (int i = _view.PlatformCount - 1; i >= 0; i--)
+            if (_view.PlatformState(i) is { Off: false } platform)
+                yield return ToNumerics(platform.Now);
     }
 
     /// <summary>Whether a body's animation has reached its last frame and holds there (body +0x119c bit 0x20000).</summary>
