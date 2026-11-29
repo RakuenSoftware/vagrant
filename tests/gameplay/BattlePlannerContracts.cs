@@ -28,6 +28,7 @@ internal static class BattlePlannerContracts
         public int Sin(int angle) => (int)MathF.Round(MathF.Sin(angle * (MathF.PI * 2f) / 4096f) * 4096f);
         public int Cos(int angle) => (int)MathF.Round(MathF.Cos(angle * (MathF.PI * 2f) / 4096f) * 4096f);
         public int Root(long value) => value <= 0 ? 0 : (int)Math.Sqrt(value);
+        public int Angle(int dx, int dz) => (int)MathF.Round(MathF.Atan2(dx, dz) * 4096f / (MathF.PI * 2f)) & 0xFFF;
     }
 
     public static void Check()
@@ -159,6 +160,29 @@ internal static class BattlePlannerContracts
         if (!hurtHook || enemy.Mind.Converted || enemy.Mind.Behaviour != EnemyBehaviour.Fighter || enemy.Mind.Cue != 2)
             throw new InvalidOperationException("React(harm from Ashley) did not calm converted enemy or fire hurt hook.");
 
-        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens and faction reactions without Godot");
+        // FinalFormBoss: orbit, HP-stage swoop request + plan hiding, swoop traversal, dive & OnPlanned 4->5.
+        var boss = new BattleFighter { Index = 3, Hp = 700, MaxHp = 1000, Mind = new EnemyMind() };
+        for (int i = 0; i < 5; i++) boss.Limbs.Add(new BattleLimb { Hp = 100, MaxHp = 100, Actions = i == 4 ? new[] { 150, 0, 0, 0 } : new[] { 10, 0, 0, 0 } });
+        boss.Plans.Add(new EnemyPlanEntry { Action = 10, Target = ashley, Weight = 128 });
+        var bossAi = new FinalFormBoss(boss, new[] { (64, -10), (64, 10) }) { Cooldown = 1 };
+        int diveAction = 0;
+        int swoopVar = bossAi.Step(0, isActing: false, due: false, swoopEndBlocked: false,
+            selfPos: (1984 + 1024, 160, 1984), playerPos: (1984, 1984), rules, () => 1u,
+            () => { }, () => { }, () => { }, action => diveAction = action);
+        if (swoopVar != 1 || bossAi.Stage != 1 || bossAi.Hidden == null || boss.Plans.Count != 0 || bossAi.Cooldown != 900)
+            throw new InvalidOperationException("FinalFormBoss did not request swoop at <=75% HP and hide plans.");
+
+        // Swoop phase (swoopVar == 4): 2 path steps then dive on step 3.
+        for (int i = 0; i < 2; i++)
+            swoopVar = bossAi.Step(4, false, false, false, (1984 + 500, 160, 1984), (1984, 1984), rules, () => 1u, () => { }, () => { }, () => { }, action => diveAction = action);
+        if (!boss.Pitched || !bossAi.Swooping || diveAction != 0)
+            throw new InvalidOperationException("FinalFormBoss mid-swoop pitch/state mismatch.");
+        swoopVar = bossAi.Step(4, false, false, false, (1984 + 500, 160, 1984), (1984, 1984), rules, () => 1u, () => { }, () => { }, () => { }, action => diveAction = action);
+        if (diveAction != 150 || !bossAi.Dived || bossAi.Swooping || boss.Plans.Count != 1)
+            throw new InvalidOperationException("FinalFormBoss did not execute dive and reveal plans at swoop end.");
+        if (bossAi.OnPlanned(boss, 4) != 5)
+            throw new InvalidOperationException("FinalFormBoss.OnPlanned did not advance swoopVar 4 -> 5 after dive.");
+
+        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens, reactions and FinalFormBoss without Godot");
     }
 }

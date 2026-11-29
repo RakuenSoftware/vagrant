@@ -17,6 +17,7 @@ public interface IBattlePlannerRules : IBattleRules
     int Sin(int angle);
     int Cos(int angle);
     int Root(long value);
+    int Angle(int dx, int dz);
 }
 
 /// <summary>

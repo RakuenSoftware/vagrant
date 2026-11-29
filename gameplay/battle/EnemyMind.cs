@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Numerics;
+using Wol.Games.Vagrant.Runtime;
 
 namespace Wol.Games.Vagrant.Battle;
 
@@ -150,6 +151,52 @@ public sealed class EnemyMind
     {
         get => ((int)Course.X, (int)Course.Z);
         set => Course = new Vector3(value.X, Course.Y, value.Z);
+    }
+
+    /// <summary>
+    /// Decodes the 32-bit retail BATTLE.PRG AI word (0x800e5a9c / 0x800e6178) into senses, temper flags,
+    /// wander pace, step limits, trap shunning, and hop reach. Returns the decoded faction (bits 21..22).
+    /// </summary>
+    public int ConfigureFromAiWord(
+        uint ai,
+        int actorIndex,
+        int girth,
+        (int Flags, int Speed) profileA,
+        (int Flags, int Speed) profileB,
+        bool hasProfiles,
+        FieldContent field)
+    {
+        var (sight, cone, rate) = field.Senses(ai);
+        Radius = actorIndex == 0 ? 40 : Math.Min(girth, 62);
+        SightSquared = sight;
+        HearingSquared = Math.Min(sight, 0x240000u);
+        ConeCosine = field.Cos(cone / 2 * 4096 / 360);
+        DefaultTurn = girth > 128 ? 32 : 128;
+        KeepsFacing = (ai >> 7 & 1) != 0;
+        SearchesLost = (ai >> 13 & 1) != 0;
+        BlindSight = (ai >> 15 & 1) != 0;
+        Forgets = (ai >> 23 & 1) != 0;
+        Defends = (ai >> 24 & 1) != 0;
+        Retaliates = (ai >> 25 & 1) != 0;
+        Avenges = (ai >> 26 & 1) != 0;
+        Convertible = (ai >> 27 & 1) != 0;
+        FleeRule = (int)(ai >> 28 & 3);
+        (MoveFrames, IdleFrames, Chance) = field.WanderPace(ai);
+        TurnSpeed = DefaultTurn * rate >> 4;
+        if (hasProfiles)
+        {
+            (FlagsA, SpeedA) = (profileA.Flags, profileA.Speed * 9 / 10);
+            (FlagsB, SpeedB) = (profileB.Flags, profileB.Speed * 9 / 10);
+        }
+        Moves = FlagsA | FlagsB;
+        StepReach = (int)(ai >> 10 & 3) + 1;
+        StepHeight = (ai >> 8 & 3) switch { 1 => 130, 2 => 258, 3 => 514, _ => 0 };
+        Shuns = (Moves & 0xC0) != 0 ? 0 : (ai >> 30) switch { 0 => 4, 1 => 5, 2 => 5, _ => 7 };
+        Girth = girth > 128 ? girth : Radius;
+        ReachBonus = Math.Max(SpeedA, SpeedB);
+        HopReach = (FlagsA & 8) != 0 ? SpeedA << 7 : (FlagsB & 8) != 0 ? SpeedB << 7 : 0;
+        if ((long)(HopReach - 64) * (HopReach - 64) > SightSquared) HopReach = field.Root(SightSquared) - 64;
+        return (int)(ai >> 21 & 3);
     }
 
     /// <summary>

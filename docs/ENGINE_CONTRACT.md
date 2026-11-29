@@ -123,9 +123,11 @@ read-only `IBattleRules` contract implemented by `FieldContent`, while
 `gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI navigation map
 (tile attributes, pit flood-fill, crate stacks, trap/reserve marks, walls,
 bounds and flyer ceiling).
-`gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, behaviour/order/body
-enums, planned moves, scripted-walk cloning, body turning/twisting, flyer pacing and
-detour steering state machine, while `gameplay/battle/BattlePlanner.cs`
+`gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, AI-word
+bit decoding (`ConfigureFromAiWord`), behaviour/order/body enums, planned moves,
+scripted-walk cloning, body turning/twisting, flyer pacing and detour steering
+state machine, `gameplay/battle/FinalFormBoss.cs` owns Guildenstern's final form
+orbit/swoop/dive boss AI state machine, while `gameplay/battle/BattlePlanner.cs`
 owns the BATTLE.PRG 3-pass enemy AI planner, scoring, reach/measure evaluator,
 faction relation/reaction/conversion rules, bearing/restore packing and token-telegraph
 rules over `IBattlePlannerRules` (implemented by `FieldContent`). `gameplay/field/RetailText.cs`

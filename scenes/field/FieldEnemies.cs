@@ -81,50 +81,28 @@ public sealed partial class FieldBattle
         if (c.Cube || c.Index >= 16) return;
         var definition = _view.Content.Character(c.Actor.Character);
         int girth = definition.GetValueOrDefault("girth", 63).AsInt32();
-        var (sight, cone, rate) = _view.Content.Field.Senses(ai);
         var m = new Mind
         {
-            Height = (int)c.Centre, Head = definition.GetValueOrDefault("height", 0).AsInt32(),
-            Radius = c.Index == 0 ? 40 : Math.Min(girth, 62),
-            SightSquared = sight, HearingSquared = Math.Min(sight, 0x240000u),
-            ConeCosine = Cos(cone / 2 * 4096 / 360),
-            DefaultTurn = girth > 128 ? 32 : 128,
-            KeepsFacing = (ai >> 7 & 1) != 0, SearchesLost = (ai >> 13 & 1) != 0, BlindSight = (ai >> 15 & 1) != 0,
-            Forgets = (ai >> 23 & 1) != 0, Defends = (ai >> 24 & 1) != 0, Retaliates = (ai >> 25 & 1) != 0, Avenges = (ai >> 26 & 1) != 0,
-            Convertible = (ai >> 27 & 1) != 0, FleeRule = (int)(ai >> 28 & 3),
+            Height = (int)c.Centre,
+            Head = definition.GetValueOrDefault("height", 0).AsInt32(),
             Behaviour = (Behaviour)Math.Min(stats.GetValueOrDefault("behaviour", 0).AsInt32(), (int)Behaviour.None),
-            Group = stats.GetValueOrDefault("group", 0).AsInt32(), LeaderGroup = stats.GetValueOrDefault("leader", 0).AsInt32(),
-            HomeRadius = stats.GetValueOrDefault("home_radius", 0).AsInt32(), Dormant = stats.GetValueOrDefault("dormant", false).AsBool() ? 1 : 0,
+            Group = stats.GetValueOrDefault("group", 0).AsInt32(),
+            LeaderGroup = stats.GetValueOrDefault("leader", 0).AsInt32(),
+            HomeRadius = stats.GetValueOrDefault("home_radius", 0).AsInt32(),
+            Dormant = stats.GetValueOrDefault("dormant", false).AsBool() ? 1 : 0,
             UsesSpots = (ai >> 12 & 1) != 0 && Array.Exists(Spots, spot => (spot & 0x8000) != 0),
-            Route = stats.GetValueOrDefault("route", 0).AsInt32() & 3, Routes = c.Routes,
+            Route = stats.GetValueOrDefault("route", 0).AsInt32() & 3,
+            Routes = c.Routes,
             PatrolTurns = _view.Content.Field.PatrolTurns(stats.GetValueOrDefault("patrol_turns", 0).AsInt32()),
+            Twists = definition.GetValueOrDefault("twists", false).AsBool(),
+            Airborne = c.Gait == Gait.Fly && c.Altitude > 16,
         };
-        if (stats.GetValueOrDefault("home", new Godot.Collections.Array()).AsGodotArray() is { Count: 2 } home) m.Home = (home[0].AsInt32(), home[1].AsInt32());
-        (m.MoveFrames, m.IdleFrames, m.Chance) = _view.Content.Field.WanderPace(ai);
-        m.TurnSpeed = m.DefaultTurn * rate >> 4;
-        // AI +0x2a (0x800e633c): whether the model has a bone of part group 2, which its twist needs (0x800a152c).
-        m.Twists = definition.GetValueOrDefault("twists", false).AsBool();
-        c.Faction = (int)(ai >> 21 & 3);
-        // Its movement profiles: their flags (+0x15e) and the larger of their speeds, its reach extension (+0xb3, 0x800e685c).
+        if (stats.GetValueOrDefault("home", new Godot.Collections.Array()).AsGodotArray() is { Count: 2 } home)
+            m.Home = (home[0].AsInt32(), home[1].AsInt32());
         var profiles = stats.GetValueOrDefault("moves", new Godot.Collections.Array()).AsGodotArray();
-        if (profiles.Count == 2)
-        {
-            // Its record keeps nine tenths of each speed, truncated (0x800769b0, 0x80076a04).
-            (m.FlagsA, m.SpeedA) = (profiles[0].AsGodotArray()[0].AsInt32(), profiles[0].AsGodotArray()[1].AsInt32() * 9 / 10);
-            (m.FlagsB, m.SpeedB) = (profiles[1].AsGodotArray()[0].AsInt32(), profiles[1].AsGodotArray()[1].AsInt32() * 9 / 10);
-        }
-        m.Moves = m.FlagsA | m.FlagsB;
-        // Its steps (0x800e5a9c): their reach in tiles (bits 10-11), the height one may rise or drop (bits 8-9), the
-        // trap marks it shuns (bits 30-31, none for a profile with 0xc0), and its girth for spacing (+0x94).
-        m.StepReach = (int)(ai >> 10 & 3) + 1;
-        m.StepHeight = new[] { 0, 130, 258, 514 }[ai >> 8 & 3];
-        m.Shuns = (m.Moves & 0xC0) != 0 ? 0 : new[] { 4, 5, 5, 7 }[ai >> 30];
-        m.Girth = girth > 128 ? girth : m.Radius;
-        m.Airborne = c.Gait == Gait.Fly && c.Altitude > 16;
-        m.ReachBonus = Math.Max(m.SpeedA, m.SpeedB);
-        // Its hop's reach (0x800e6178): the hopping profile's speed, 128 units a point, kept within its sight.
-        m.HopReach = (m.FlagsA & 8) != 0 ? m.SpeedA << 7 : (m.FlagsB & 8) != 0 ? m.SpeedB << 7 : 0;
-        if ((long)(m.HopReach - 64) * (m.HopReach - 64) > m.SightSquared) m.HopReach = Root(m.SightSquared) - 64;
+        var profileA = profiles.Count == 2 ? (profiles[0].AsGodotArray()[0].AsInt32(), profiles[0].AsGodotArray()[1].AsInt32()) : (0, 0);
+        var profileB = profiles.Count == 2 ? (profiles[1].AsGodotArray()[0].AsInt32(), profiles[1].AsGodotArray()[1].AsInt32()) : (0, 0);
+        c.Faction = m.ConfigureFromAiWord(ai, c.Index, girth, profileA, profileB, profiles.Count == 2, _view.Content.Field);
         c.Mind = m;
         // Guildenstern's final form (characters 172 and 173, 0x800e5e3c): its own routine, no memory of failing, and the
         // fight's block for its orbit and swoop (0x800e7660).
@@ -132,7 +110,7 @@ public sealed partial class FieldBattle
         {
             m.Behaviour = Behaviour.FinalForm;
             m.NeverRemembers = true;
-            _finalForm = new FinalFormBlock { Owner = c, Path = _view.Content.Field.SwoopPath() };
+            _finalForm = new FinalFormBoss(c, _view.Content.Field.SwoopPath());
         }
         Relate(c);
         // Leaders (0x800e5998): one without finds the first actor, Ashley first, whose group is its leader's group.
@@ -1555,254 +1533,37 @@ public sealed partial class FieldBattle
     /// Ashley's harm spoil the swoop (0x800dd220) and hides the boss's plan as the planner ends (0x800dea40). Its +0x18
     /// and +0x1a (the swoop's starting x and z) are written and never read, and are not kept.
     /// </summary>
-    private sealed class FinalFormBlock
-    {
-        /// <summary>The boss it serves (the actor whose node's +0x1a is 172 or 173).</summary>
-        public Combatant Owner = null!;
-        /// <summary>The swoop's path (<see cref="Runtime.FieldContent.SwoopPath"/>).</summary>
-        public (int Ahead, int Down)[] Path = System.Array.Empty<(int, int)>();
-        /// <summary>Its angle about the room's centre (+0, a turn 4096) and whether it has taken it up (+0x1c); its radius squared (+4) and whether it has measured it (+3).</summary>
-        public int Angle, RadiusSquared;
-        public bool Orbiting, Measured;
-        /// <summary>Its cruising height (+0x12, y growing downward).</summary>
-        public int Cruise;
-        /// <summary>The swoop: under way (+2), the step it has come to (+0xb), its heading (+0x10), and unhurt by Ashley since it began (+0xa).</summary>
-        public bool Swooping, Unhurt;
-        public int Step, Heading;
-        /// <summary>The frames before it may ask for a swoop again (+0xc), whether it would (+0xe), and the hit-point stages it has asked at (+0x14: 0 none, 1 three quarters, 2 a quarter).</summary>
-        public int Cooldown = 900, Stage;
-        public bool Requested;
-        /// <summary>Its plan, put aside from the swoop's asking to its end (+0x16, and its count at +0x17); null while shown.</summary>
-        public List<PlanEntry>? Hidden;
-        /// <summary>Its body's command is the dive (command 24 on limb slot 4's first action) until it next flies.</summary>
-        public bool Dived;
-    }
+    private FinalFormBoss? _finalForm;
 
-    private FinalFormBlock? _finalForm;
-    /// <summary>The final form's orbit: its angular speed (word [0x800f5918], 16.16 angle units a frame) and its height offset (word [0x800f591c], -100 to 500, upward).</summary>
-    private int _orbitSpeed, _altitudeOffset;
-    /// <summary>The scenario variable the final form and its room's scenes hand the swoop over by (byte 0x80061598 + 166: 0 orbit, 1 a swoop asked for, 4 under way, 5 the dive made, 6 broken off hurt).</summary>
-    private const int SwoopVariable = 166;
-    /// <summary>The middle of a 31-tile room, about which the final form circles.</summary>
-    private const int RoomCentre = 1984;
-
-    /// <summary>
-    /// Guildenstern's final form's routine (BATTLE.PRG 0x800e7f8c; it always gives an order, so it never wanders):
-    /// with its first move due it takes a token; its swoop cooldown runs; then by the swoop variable. At 0 it shows its
-    /// plan, is not hurt in a swoop, circles (<see cref="Orbit"/>), and asks for a swoop (1, its plan hidden, the
-    /// cooldown 900 again) when one is wanted, due and its dive limb (slot 4) stands. At 4, set by the room's scene,
-    /// it lets its token go and swoops (<see cref="Swoop"/>); at the path's end, unhurt, it dives on Ashley if the limb
-    /// stands, takes its height as its cruise and shows its plan, while hurt it ends the swoop (6); either way the
-    /// orbit's speed and height offset start again. Other values leave it hovering for the scenes. It gives no order
-    /// while its own move is under way.
-    /// </summary>
     private bool FinalForm(Combatant c)
     {
         var b = _finalForm!;
-        // While its own move is under way it gives no order, as retail's tick skips an actor in an action (0x800d8ef4);
-        // the port's AI otherwise runs on through an enemy's spell.
-        if (_acted?.Caster == c) return true;
-        if (Due(c)) AcquireToken(c);
-        int v = _view.Flags[SwoopVariable];
-        if (b.Cooldown > 0) b.Cooldown--;
-        switch (v)
-        {
-            case 0:
-                Reveal(c);
-                b.Unhurt = false;
-                Orbit(c);
-                if (b.Requested && b.Cooldown == 0 && DiveReady(c))
-                {
-                    b.Cooldown = 900;
-                    b.Requested = false;
-                    b.Hidden = new List<PlanEntry>(c.Plans);
-                    c.Plans.Clear();
-                    v = 1;
-                }
-                break;
-            case 4:
-                b.Orbiting = false;
-                ReleaseToken(c);
-                if (!Swoop(c)) break;
-                if (b.Unhurt)
-                {
-                    if (DiveReady(c)) Dive(c);
-                    b.Cruise = (int)c.Actor.Position.Y;
-                    Reveal(c);
-                }
-                else v = 6;
-                _altitudeOffset = 0;
-                b.Requested = false;
-                _orbitSpeed = 0;
-                break;
-        }
-        _view.Flags[SwoopVariable] = v & 0xFF;
+        var pos = c.Actor.Position;
+        var player = Ashley!.Actor.Position;
+        bool swoopBlocked = _player is { Busy: true } || _phase != Phase.Free || _enemyCast != null || _enemyRelease != null;
+        int nextVar = b.Step(
+            _view.Flags[FinalFormBoss.SwoopVariable],
+            isActing: _acted?.Caster == c,
+            due: Due(c),
+            swoopEndBlocked: swoopBlocked,
+            selfPos: ((int)pos.X, (int)pos.Y, (int)pos.Z),
+            playerPos: ((int)player.X, (int)player.Z),
+            rules: _view.Content.Field,
+            nextRandom: _random.Randi,
+            acquireToken: () => AcquireToken(c),
+            releaseToken: () => ReleaseToken(c),
+            facePlayer: () => Face(c),
+            executeDive: action => Execute(c, new PlanEntry { Action = action, Slot = 4, Index = 0, Target = Ashley!, Limb = Ashley!.Struck, Weight = 128 }));
+        _view.Flags[FinalFormBoss.SwoopVariable] = nextVar;
         return true;
     }
 
-    /// <summary>Whether its first planned move is due (BATTLE.PRG 0x800e78f4): it has one, it is ready for it, and the planner's clock is past its frame.</summary>
     private bool Due(Combatant c) => c.Plans.Count != 0 && Ready(c, c.Plans[0]) && c.Plans[0].Horizon < _planner.PlanClock;
 
-    /// <summary>Whether the final form's dive limb (slot 4, its data's +0x708) has 2 hit points or more.</summary>
-    private static bool DiveReady(Combatant c) => c.Limbs.Count > 4 && c.Limbs[4].Hp >= 2;
-
-    /// <summary>Puts the final form's hidden plan back (its +0x470 from the block's +0x17, the block's +0x16 cleared).</summary>
-    private void Reveal(Combatant c)
-    {
-        var b = _finalForm!;
-        if (b.Hidden == null) return;
-        c.Plans.Clear();
-        c.Plans.AddRange(b.Hidden);
-        b.Hidden = null;
-    }
-
-    /// <summary>
-    /// The final form circles the room (BATTLE.PRG 0x800e7960): from its angle about the centre taken up as it begins
-    /// (with its height as its cruise) and its distance, the radius comes in to 1024 at 32 a frame and the cruise to
-    /// 160 at 12 (at once within 16). With its move due and its telegraph done it makes for Ashley's bearing from the
-    /// centre, else the far side. Its angular speed gains a 16.16 unit a frame toward the way it turns, an eighth of
-    /// itself more past 0x280000 while its mark lies ahead, a quarter while behind, the gain reversed while the mark
-    /// is behind and either it means to strike or the mark is over 222 off; it is kept within 0x820000. Without a
-    /// cooldown it asks for a swoop as its hit points first fall to three quarters and to under a quarter, or, slow,
-    /// striking and low enough, at a roll of 1 in 512. It faces Ashley at its point on the circle, its height
-    /// offset drifting toward -80 striking with its mark ahead, toward 300 heading round, and back toward 10 when
-    /// neither, by the speed over the angle left (more than four times the speed: back to none, or down by that, as
-    /// BATTLE.PRG does), then flies there (command 8), never lower than 255.
-    /// </summary>
-    private void Orbit(Combatant c)
-    {
-        c.Pitched = false;
-        var b = _finalForm!;
-        var m = c.Mind!;
-        int x = (int)c.Actor.Position.X, y = (int)c.Actor.Position.Y, z = (int)c.Actor.Position.Z;
-        if (!b.Orbiting)
-        {
-            b.Angle = (3072 - (Angle(RoomCentre - x, RoomCentre - z) & 0xFFF)) & 0xFFF;
-            b.Orbiting = true;
-            b.Cruise = (short)y;
-        }
-        if (!b.Measured)
-        {
-            b.RadiusSquared = (RoomCentre - x) * (RoomCentre - x) + (RoomCentre - z) * (RoomCentre - z);
-            b.Measured = true;
-        }
-        int radius = Root(b.RadiusSquared);
-        if (radius < 1024) radius += 32;
-        if (radius > 1024) radius -= 32;
-        if (Math.Abs(radius - 1024) < 32) radius = 1024;
-        b.RadiusSquared = radius * radius;
-        b.Cruise = (short)(Math.Abs(b.Cruise - 160) < 16 ? 160 : b.Cruise < 160 ? b.Cruise + 12 : b.Cruise - 12);
-        var player = Ashley!.Actor.Position;
-        int pa = Angle(RoomCentre - (int)player.X, RoomCentre - (int)player.Z), ma = Angle(RoomCentre - x, RoomCentre - z);
-        bool attack = Due(c) && m.Token >= 32;
-        int mark = attack ? pa : pa + 2048;
-        int sign = _orbitSpeed < 0 ? -1 : 1;
-        bool ahead = sign * (Cos(3072 - ma) * Sin(3072 - mark) - Sin(3072 - ma) * Cos(3072 - mark)) >= 0;
-        int gain = ahead ? (Math.Abs(_orbitSpeed) > 0x280000 ? _orbitSpeed / 8 + sign * 0x10000 : sign * 0x10000) : _orbitSpeed / 4 + sign * 0x10000;
-        if (!ahead && (attack || Cos(ma - mark) < Cos(222))) gain = -gain;
-        _orbitSpeed += gain;
-        if (Math.Abs(_orbitSpeed) > 0x820000) _orbitSpeed = Math.Sign(_orbitSpeed) * 0x820000;
-        if (b.Cooldown == 0)
-        {
-            int share = c.MaxHp == 0 ? 0 : (c.Hp << 16) / c.MaxHp;
-            if (b.Stage == 0 && share <= 0xBFFF || b.Stage == 1 && share < 0x4000)
-            {
-                b.Stage++;
-                b.Requested = true;
-            }
-            else if (Math.Abs(_orbitSpeed) <= 0x3FFFF && attack && _altitudeOffset < 30 && (_random.Randi() & 0x1FF) == 0) b.Requested = true;
-        }
-        b.Angle = (b.Angle + (_orbitSpeed >> 16)) & 0xFFFF;
-        m.FaceTarget = 0;
-        int goalX = (RoomCentre << 12) + radius * Cos(b.Angle), goalZ = (RoomCentre << 12) + radius * Sin(b.Angle);
-        int left, toward;
-        if (attack && ahead) (left, toward) = (ma - pa, -80 - _altitudeOffset);
-        else if (attack || ahead) (left, toward) = (pa - (ma - 2048), 300 - _altitudeOffset);
-        else (left, toward) = (Math.Abs(_orbitSpeed) >> 16, 10);
-        left &= 0xFFF;
-        if (left > 2048) left = 4096 - left;
-        if (left == 0) (left, toward) = (1, 0);
-        int speed = Math.Abs(_orbitSpeed);
-        int drift = unchecked((int)((long)speed * toward)) / left;
-        if (Math.Abs(drift) > 4 * speed) drift = drift < 0 ? -4 * speed : 0;
-        _altitudeOffset = Math.Clamp(_altitudeOffset + (drift >> 16), -100, 500);
-        int height = (b.Cruise << 12) - (_altitudeOffset << 12);
-        FlyFor(c, goalX, Math.Min(height, 0xFF000), goalZ);
-    }
-
-    /// <summary>
-    /// The final form's swoop (BATTLE.PRG 0x800e7698), its plan hidden throughout: begun, it is unhurt, heads for the
-    /// room's centre from where it is and starts its path; each frame it flies the path's next step on from where it
-    /// is (<see cref="Runtime.FieldContent.SwoopPath"/>). At the path's end it waits facing while Ashley is off the
-    /// ground (and, in the port, while another move is under way, as it makes one at a time), then takes up its
-    /// angle about the centre again and is done (returns true). Its body's flag 0x10 at +0x5b0 (<see cref="Combatant.Pitched"/>)
-    /// is set for each call that finds the step it came to under 14 (0x800e76d4, read before a new swoop starts its
-    /// steps again, so a later swoop's first call, finding the last swoop's 29, is clear), and cleared as the path ends.
-    /// </summary>
-    private bool Swoop(Combatant c)
-    {
-        var b = _finalForm!;
-        c.Pitched = b.Step < 14;
-        c.Plans.Clear();
-        int x = (int)c.Actor.Position.X, y = (int)c.Actor.Position.Y, z = (int)c.Actor.Position.Z;
-        if (!b.Swooping)
-        {
-            b.Unhurt = true;
-            b.Heading = (3072 - (Angle(x - RoomCentre, z - RoomCentre) & 0xFFF)) & 0xFFF;
-            b.Step = 0;
-            b.Swooping = true;
-        }
-        else if (b.Step >= b.Path.Length)
-        {
-            if (_player is { Busy: true } || _phase != Phase.Free || _enemyCast != null || _enemyRelease != null) { Face(c); return false; }
-            b.Swooping = false;
-            c.Pitched = false;
-            b.Angle = (3072 - (Angle(RoomCentre - x, RoomCentre - z) & 0xFFF)) & 0xFFF;
-            return true;
-        }
-        var (ahead, down) = b.Path[b.Step];
-        FlyFor(c, (x << 12) + Cos(b.Heading) * ahead, (y + down) << 12, (z << 12) + Sin(b.Heading) * ahead);
-        b.Measured = false;
-        b.Step++;
-        return false;
-    }
-
-    /// <summary>
-    /// The final form's dive at the swoop's end (BATTLE.PRG 0x800e80d0): command 24 on its own, limb slot 4's first
-    /// action at Ashley (retail aims at her middle, her y less half her height). The planner's end marks it made
-    /// (<see cref="Planned"/>).
-    /// </summary>
-    private void Dive(Combatant c)
-    {
-        _finalForm!.Dived = true;
-        int action = c.Limbs[4].Actions[0];
-        if (action != 0) Execute(c, new PlanEntry { Action = action, Slot = 4, Index = 0, Target = Ashley!, Limb = Ashley!.Struck, Weight = 128 });
-    }
-
-    /// <summary>
-    /// Has an enemy fly to a point (command 8, BATTLE.PRG 0x800df574: actor code 19 with the point at +0x17c, +0x180 and
-    /// +0x184 in 20.12 fixed, whole units taken toward 0).
-    /// </summary>
-    private void FlyFor(Combatant c, int x, int y, int z)
-    {
-        var m = c.Mind!;
-        m.Order = Order.Fly;
-        m.FlyTo = (x / 4096, y / 4096, z / 4096);
-        if (_finalForm?.Owner == c) _finalForm.Dived = false;
-    }
-
-    /// <summary>
-    /// The planner's end with the final form's block about (BATTLE.PRG 0x800dea40): with the swoop under way (4) and
-    /// the planned enemy's command the dive, the dive is made (5); and the final form's new plan stays hidden while
-    /// it is set aside.
-    /// </summary>
     private void Planned(Combatant enemy)
     {
         if (_finalForm is not { } b) return;
-        if (_view.Flags[SwoopVariable] == 4 && b.Dived && b.Owner == enemy) _view.Flags[SwoopVariable] = 5;
-        if (b.Hidden == null || b.Owner != enemy) return;
-        b.Hidden = new List<PlanEntry>(enemy.Plans);
-        enemy.Plans.Clear();
+        _view.Flags[FinalFormBoss.SwoopVariable] = b.OnPlanned(enemy, _view.Flags[FinalFormBoss.SwoopVariable]);
     }
 
 }
