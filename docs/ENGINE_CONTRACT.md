@@ -93,6 +93,8 @@ VRAM/ordering-table rasterizer behind `RetailScreen`.
 `gameplay/field/RoomCollision.cs` owns the room's floor/ceiling heightmaps,
 tile attributes (stairs, pits, diagonal/full blocking), enemy tile sampling
 and A* pathfinding in portable `System.Numerics` coordinates.
+`gameplay/field/RoomMechanics.cs` owns scripted room geometry groups, swinging
+lids/doors and moving platforms/lifts.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable

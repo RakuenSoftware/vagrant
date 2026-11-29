@@ -85,9 +85,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The field camera around Ashley once the events hand control back.</summary>
     public readonly GameplayCamera Gameplay = new();
     private readonly RoomCollision _collision = new();
+    private readonly RoomMechanics _mechanics = new();
     private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
     private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
-    public float? FloorAt(System.Numerics.Vector3 point) => _collision.FloorAt(point, p => PlatformTop(ToGodot(p)), p => CrateTop(ToGodot(p)));
+    public float? FloorAt(System.Numerics.Vector3 point) => _collision.FloorAt(point, _mechanics.PlatformTop, p => CrateTop(ToGodot(p)));
     public bool Stairs(System.Numerics.Vector3 point) => _collision.Stairs(point);
     /// <summary>Whether Ashley is under the player's control: no event runs and the camera is back on her.</summary>
     public bool Controlled { get; private set; }
@@ -727,7 +728,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             ReadGroupScripts();
             // Platforms switched off from the start are not drawn.
             ReadPlatforms();
-            foreach (var platform in _platforms) if (platform.Off) _hiddenGroups.Add(platform.Group);
+            foreach (var platform in _mechanics.Platforms) if (platform.Off) _hiddenGroups.Add(platform.Group);
             ReadFloor();
             // The camera's yaw and distance carry over between rooms; its pitch and bounds are the room's.
             var bounds = document.GetValueOrDefault("camera_bounds", new GArray()).AsGodotArray();
@@ -770,11 +771,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             if (Spawn("slot:0", 0, _arrival.X, _arrival.Z) != Error.Ok) return;
             if (Player is { } ashley)
             {
-                if (_arrival.Level >= 2 && _arrival.Level - 2 < _platforms.Count)
+                if (_arrival.Level >= 2 && _arrival.Level - 2 < _mechanics.Platforms.Count)
                 {
-                    var platform = _platforms[_arrival.Level - 2];
-                    ashley.Position = platform.Position + new Vector3(0, platform.Top, 0);
-                    Field.SetActorPosition(platform.Group.ToString(), EventActor.RetailSpace * platform.Position);
+                    var platform = _mechanics.Platforms[_arrival.Level - 2];
+                    ashley.Position = ToGodot(platform.Position) + new Vector3(0, platform.Top, 0);
+                    Field.SetActorPosition(platform.Group.ToString(), EventActor.RetailSpace * ToGodot(platform.Position));
                 }
                 if (_arrivalHalf)
                 {
@@ -1192,7 +1193,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             Trail = (actor, part, style, on) => SetTrail(actor, part, style, on),
             RevealTrap = TrapSeen,
             WeaponGlow = (actor, grey) => actor?.GlowWeapon(grey),
-            HoldPlatforms = frames => { if (_platforms.Count > 0) _platformHold = frames; },
+            HoldPlatforms = frames => { if (_mechanics.Platforms.Count > 0) _mechanics.PlatformHold = frames; },
             ActorSound = (actor, number) => { if (actor != null) PlayActorSound(actor, $"c{actor.Character:X2}_{number}_p128"); },
             Rumble = envelope => Vibration.Start(envelope, 1),
         };
@@ -1643,23 +1644,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 return Error.Ok;
             }
             case RoomAnimation animation:
-                // A swinging group starts (or swings back), or holds where it is; the other kinds run on their own.
-                foreach (var script in _groupScripts)
-                    if (script.Index == animation.Index)
-                    {
-                        if (animation.Start) { script.Running = true; script.Counter = 0; }
-                        else script.Paused = !script.Paused;
-                    }
-                foreach (var swing in _swings)
-                    if (swing.Index == animation.Index)
-                    {
-                        if (animation.Start) { swing.Running = true; swing.Fresh = true; }
-                        else swing.Paused = !swing.Paused;
-                    }
+                _mechanics.TriggerAnimation(animation.Index, animation.Start);
                 return Error.Ok;
             case RoomPlatforms platforms:
-                if (platforms.Frozen is bool frozen) _platformsFrozen = frozen;
-                if (platforms.Hold is int hold) _platformHold = hold;
+                if (platforms.Frozen is bool frozen) _mechanics.PlatformsFrozen = frozen;
+                if (platforms.Hold is int hold) _mechanics.PlatformHold = hold;
                 return Error.Ok;
             case RoomPlatform platform:
             {
@@ -1668,7 +1657,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 if (platform.Platform >= platforms.Count) return Error.Ok;
                 int group = platforms[platform.Platform].AsGodotDictionary()["group"].AsInt32();
                 if (platform.On) _hiddenGroups.Remove(group); else _hiddenGroups.Add(group);
-                if (platform.Platform < _platforms.Count) _platforms[platform.Platform].Off = !platform.On;
+                if (platform.Platform < _mechanics.Platforms.Count) _mechanics.Platforms[platform.Platform].Off = !platform.On;
                 return Error.Ok;
             }
             case RoomGroup group:
@@ -2795,93 +2784,18 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     /// <summary>The room's floor height (retail y) under a map position, from the collision map's 32-unit sub-cells.</summary>
     public float FloorHeight(Vector3 position) =>
-        _collision.FloorHeight(ToNumeric(position), p => PlatformTop(ToGodot(p)), p => CrateTop(ToGodot(p)));
-
-    /// <summary>
-    /// A scripted group animation (see MapConversion.GroupScripts): its commands, where it is in them, and the moving
-    /// group's position (16ths of a map unit), rotation (4096 a turn), velocity and turning speed.
-    /// </summary>
-    private sealed class GroupScript
-    {
-        public int Index, Group = -1, Pc, Counter, Bounces;
-        public bool Running, Paused;
-        public readonly List<(int Op, int[] Args)> Commands = new();
-        /// <summary>Position in 16ths of a map unit; velocity in 16ths a frame; angles 4096 a turn.</summary>
-        public Vector3I Position, Velocity, Rotation, Turning;
-        /// <summary>Damping of the velocity and of the turning, in 16ths a frame (state +0x2a and +0x32).</summary>
-        public int Damping, TurnDamping;
-
-        private static int Damp(int value, int damping) => value - value * damping / 16;
-
-        private void Turn() => Rotation = new Vector3I((Rotation.X + Turning.X) & 0xFFF, (Rotation.Y + Turning.Y) & 0xFFF, (Rotation.Z + Turning.Z) & 0xFFF);
-
-        /// <summary>
-        /// Operation 0 (BATTLE.PRG 0x80092c68): a blast from a point (arguments 0 to 2, map units) of a reach
-        /// (argument 3). On each axis the group is pushed away from the point at a quarter of the reach less its
-        /// distance on that axis, none beyond it; it tumbles by the low bits of its new velocity, and its velocity
-        /// damps by argument 4 plus one.
-        /// </summary>
-        public void Blast(int x, int y, int z, int reach, int damping)
-        {
-            int Axis(int position, int target)
-            {
-                int v = (short)(reach - Math.Abs(position / 16 - target));
-                if (v <= 0) return 0;
-                return (position - target * 16 >= 0 ? v : -v) / 4;
-            }
-            Velocity = new Vector3I(Axis(Position.X, x), Axis(Position.Y, y), Axis(Position.Z, z));
-            Damping = damping + 1;
-            Turning = new Vector3I((Velocity.X & 0x1F) - 16, (Velocity.Y & 0x3F) - 32, 0);
-            TurnDamping = 0;
-        }
-
-        /// <summary>
-        /// Operation 5's mode 1 (0x8009306c): it moves and turns, falling 16 a frame faster. Below the floor it
-        /// bounces, at most twice while it damps: back on the floor, its fall turned back and divided by its damping
-        /// plus two, its other speeds and turning halved; then it rests. Returns whether it still moves.
-        /// </summary>
-        public bool Fall(Func<int, int, int, int> floor)
-        {
-            Position += Velocity;
-            Turn();
-            int ground = floor(Position.X / 16, Position.Y / 16, Position.Z / 16);
-            if (ground < Position.Y / 16)
-            {
-                if (++Bounces >= 3 || Damping <= 0) { Bounces = 0; return false; }
-                Position = Position with { Y = ground * 16 };
-                Velocity = new Vector3I(Velocity.X / 2, Velocity.Y / -(Math.Abs(Damping) + 2), Velocity.Z / 2);
-                Turning = new Vector3I(Turning.X / 2, Turning.Y / 2, Turning.Z / 2);
-            }
-            if (Damping != 0) Velocity = new Vector3I(Damp(Velocity.X, Damping), Velocity.Y, Damp(Velocity.Z, Damping));
-            Velocity = Velocity with { Y = Velocity.Y + 16 };
-            if (TurnDamping != 0) Turning = new Vector3I(Damp(Turning.X, TurnDamping), Damp(Turning.Y, TurnDamping), Damp(Turning.Z, TurnDamping));
-            return true;
-        }
-
-        /// <summary>Operation 5's mode 2 (0x80093364): it moves and turns, both damping.</summary>
-        public void Drift()
-        {
-            Position += Velocity;
-            Turn();
-            if (Damping != 0) Velocity = new Vector3I(Damp(Velocity.X, Damping), Damp(Velocity.Y, Damping), Damp(Velocity.Z, Damping));
-            if (TurnDamping != 0) Turning = new Vector3I(Damp(Turning.X, TurnDamping), Damp(Turning.Y, TurnDamping), Damp(Turning.Z, TurnDamping));
-        }
-    }
-
-    private readonly List<GroupScript> _groupScripts = new();
+        _collision.FloorHeight(ToNumeric(position), _mechanics.PlatformTop, p => CrateTop(ToGodot(p)));
 
     private void ReadGroupScripts()
     {
-        _groupScripts.Clear();
+        _mechanics.GroupScripts.Clear();
         foreach (var value in Document.GetValueOrDefault("group_scripts", new GArray()).AsGodotArray())
         {
             var record = value.AsGodotDictionary();
             var groups = record["groups"].AsGodotArray();
-            // Each of the script's groups runs the commands with its own state (BATTLE.PRG 0x80092B04 steps them in
-            // turn): MAP004's script 0x40 stands both leaves of its door ajar.
             for (int g = 0; g < Math.Max(1, groups.Count); g++)
             {
-                var script = new GroupScript { Index = record["index"].AsInt32(), Running = record["running"].AsBool(), Group = g < groups.Count ? groups[g].AsInt32() : -1 };
+                var script = new RoomGroupScript { Index = record["index"].AsInt32(), Running = record["running"].AsBool(), Group = g < groups.Count ? groups[g].AsInt32() : -1 };
                 foreach (var command in record["commands"].AsGodotArray())
                 {
                     var entry = command.AsGodotDictionary();
@@ -2890,111 +2804,42 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     for (int i = 0; i < list.Count; i++) numbers[i] = list[i].AsInt32();
                     script.Commands.Add((entry["op"].AsInt32(), numbers));
                 }
-                // It starts where its group stands.
                 if (Field != null && Field.Actors.TryGetValue(script.Group.ToString(), out var node))
-                    script.Position = (Vector3I)(EventActor.RetailSpace.AffineInverse() * node.Position * 16).Round();
-                _groupScripts.Add(script);
+                {
+                    var p = (Vector3I)(EventActor.RetailSpace.AffineInverse() * node.Position * 16).Round();
+                    script.Position = new IntVector3(p.X, p.Y, p.Z);
+                }
+                _mechanics.GroupScripts.Add(script);
             }
         }
     }
 
-    /// <summary>
-    /// Runs each scripted animation one event frame (BATTLE.PRG's interpreter at 0x80092b04): commands run in turn
-    /// until one waits. 0 blasts the group away from a point; 1 sets the velocity (arguments 0 to 2), its damping (3),
-    /// the turning speed (4 to 6) and its damping (7); 2 does nothing; 3 hides the script's own group, 4 shows group n
-    /// and 10 hides it; 5 moves (mode 1 falling, 2 drifting) for n frames (0x8000 while it falls); 8 places the group
-    /// (words of 16ths at arguments 0, 2 and 4; angles at 6, 8 and 10); 9 starts room animation n; 11 jumps back; 12
-    /// restarts script 0x40 + n. 6 and 7 play and stop a sound from the room's own bank. The end stops it.
-    /// </summary>
     private void StepGroupScripts()
     {
-        foreach (var script in _groupScripts)
-        {
-            if (!script.Running || script.Paused) continue;
-            for (int steps = 0; steps < 64 && script.Running; steps++)
+        _mechanics.StepGroupScripts(
+            (x, y, z) => (int)FloorHeight(new Vector3(x, y, z)),
+            (group, hidden) => { if (hidden) _hiddenGroups.Add(group); else _hiddenGroups.Remove(group); },
+            sound => PlaySound($"room{Zone:d3}{Map:d2}_{sound}_p128", 127),
+            sound => StopSound($"room{Zone:d3}{Map:d2}_{sound}"),
+            (group, position, rotation) =>
             {
-                if (script.Pc >= script.Commands.Count) { script.Running = false; break; }
-                var (op, a) = script.Commands[script.Pc];
-                int Arg(int i) => i < a.Length ? a[i] : 0;
-                bool wait = false;
-                switch (op)
-                {
-                    case 0:
-                        script.Blast(Arg(0), Arg(1), Arg(2), Arg(3), Arg(4));
-                        break;
-                    case 1:
-                        // 0x80092e14: velocity, its damping, turning and the turning's damping.
-                        script.Velocity = new Vector3I(Arg(0), Arg(1), Arg(2));
-                        script.Damping = Arg(3);
-                        script.Turning = new Vector3I(Arg(4), Arg(5), Arg(6));
-                        script.TurnDamping = Arg(7);
-                        break;
-                    case 3: _hiddenGroups.Add(script.Group); break;
-                    case 4: _hiddenGroups.Remove(Arg(0)); break;
-                    case 10: _hiddenGroups.Add(Arg(0)); break;
-                    case 5:
-                    {
-                        // 0x80092fbc: mode 1 falls and bounces, 2 drifts, others only wait. For n frames, or with
-                        // 0x8000 for as long as it falls.
-                        bool moving = false;
-                        if (Arg(1) == 1) moving = script.Fall((x, y, z) => (int)FloorHeight(new Vector3(x, y, z)));
-                        else if (Arg(1) == 2) script.Drift();
-                        if (Arg(0) == -32768) wait = moving;
-                        else if (++script.Counter < Arg(0)) wait = true;
-                        else script.Counter = 0;
-                        break;
-                    }
-                    case 8:
-                        script.Position = new Vector3I((Arg(0) & 0xFFFF) | Arg(1) << 16, (Arg(2) & 0xFFFF) | Arg(3) << 16, (Arg(4) & 0xFFFF) | Arg(5) << 16);
-                        script.Rotation = new Vector3I(Arg(6) & 0xFFF, Arg(8) & 0xFFF, Arg(10) & 0xFFF);
-                        break;
-                    case 9:
-                        PresentWorld(new PresentationReceipt(0, 0, 0, -1), new RoomAnimation(Arg(0), true));
-                        break;
-                    case 6:
-                        // A sound from the room's own bank (BATTLE.PRG 0x8009352c, on the room's voice 0x200).
-                        PlaySound($"room{Zone:d3}{Map:d2}_{Arg(1)}_p128", 127);
-                        break;
-                    case 7:
-                        StopSound($"room{Zone:d3}{Map:d2}_{Arg(1)}");
-                        break;
-                    case 11: script.Pc = Arg(0); continue;
-                    case 12:
-                        foreach (var other in _groupScripts)
-                            if (other.Index == 0x40 + Arg(0)) { other.Pc = 0; other.Counter = 0; other.Running = true; }
-                        break;
-                }
-                if (wait) break;
-                script.Pc++;
-            }
-            string group = script.Group.ToString();
-            if (Field == null || !Field.Actors.ContainsKey(group)) continue;
-            // Retail turns y, then x, then z (the engine's own order); its y and z turn the other way in the engine's space.
-            float unit = Mathf.Tau / 4096f;
-            Field.SetActorPosition(group, EventActor.RetailSpace * ((Vector3)script.Position / 16));
-            Field.RotateActor(group, Vector3.Axis.X, script.Rotation.X * unit, false);
-            Field.RotateActor(group, Vector3.Axis.Y, -script.Rotation.Y * unit, false);
-            Field.RotateActor(group, Vector3.Axis.Z, -script.Rotation.Z * unit, false);
-        }
+                string key = group.ToString();
+                if (Field == null || !Field.Actors.ContainsKey(key)) return;
+                float unit = Mathf.Tau / 4096f;
+                Field.SetActorPosition(key, EventActor.RetailSpace * ToGodot(position));
+                Field.RotateActor(key, Vector3.Axis.X, rotation.X * unit, false);
+                Field.RotateActor(key, Vector3.Axis.Y, -rotation.Y * unit, false);
+                Field.RotateActor(key, Vector3.Axis.Z, -rotation.Z * unit, false);
+            });
     }
-
-    /// <summary>A swinging geometry group (see MapConversion.Swings): its spring towards a target angle.</summary>
-    private sealed class Swing
-    {
-        public int Index, Group, Accel, Damping, Target, Start, Velocity, Angle, Speed;
-        public string Axis = "y";
-        public bool Running, Paused, Fresh, Pending;
-    }
-
-    private readonly List<Swing> _swings = new();
 
     private void ReadSwings()
     {
-        _swings.Clear();
+        _mechanics.Swings.Clear();
         foreach (var value in Document.GetValueOrDefault("swings", new GArray()).AsGodotArray())
         {
             var record = value.AsGodotDictionary();
-            _swings.Add(new Swing
+            _mechanics.Swings.Add(new RoomSwing
             {
                 Index = record["index"].AsInt32(), Group = record["group"].AsInt32(), Axis = record["axis"].AsString(), Running = record["running"].AsBool(), Fresh = true,
                 Accel = record["accel"].AsInt32(), Damping = record["damping"].AsInt32(), Target = record["target"].AsInt32(), Start = record["start"].AsInt32(), Velocity = record["velocity"].AsInt32(),
@@ -3005,53 +2850,17 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             if (value.AsGodotDictionary() is var chest && chest["index"].AsInt32() is int index && index < 0x40 && FlagValue(0x3C0 + index) != 0) OpenLid(chest, true);
     }
 
-    private void StepSwings()
-    {
-        foreach (var swing in _swings)
-        {
-            // A lid set open as the room loaded is posed once its group is built.
-            if (swing.Pending && Field != null && Field.Actors.ContainsKey(swing.Group.ToString())) { swing.Pending = false; Pose(swing); }
-            if (!swing.Running || swing.Paused) continue;
-            if (swing.Fresh) { swing.Fresh = false; swing.Angle = swing.Start; swing.Speed = swing.Velocity; }
-            swing.Angle += swing.Speed;
-            swing.Speed += swing.Accel * 8;
-            int apart = (swing.Angle - swing.Target) & 0xFFF;
-            if (apart > 0x800) apart = 0x1000 - apart;
-            bool settled = false;
-            if (apart < Math.Abs(swing.Speed))
-            {
-                swing.Speed = -(swing.Speed >> Math.Clamp(swing.Damping, 0, 31));
-                if (Math.Abs(swing.Speed) <= 32) { swing.Angle = swing.Target; settled = true; }
-            }
-            Pose(swing);
-            if (!settled) continue;
-            Settle(swing);
-        }
-    }
+    private void StepSwings() =>
+        _mechanics.StepSwings(group => Field != null && Field.Actors.ContainsKey(group.ToString()), Pose);
 
-    private void Pose(Swing swing)
+    private void Pose(RoomSwing swing)
     {
         if (Field == null || !Field.Actors.ContainsKey(swing.Group.ToString())) return;
-        // About retail's x the engine turns the same way; about its y and z, the other way.
         float angle = swing.Angle * Mathf.Tau / 4096f;
         var axis = swing.Axis == "y" ? Vector3.Axis.Y : swing.Axis == "x" ? Vector3.Axis.X : Vector3.Axis.Z;
         Field.RotateActor(swing.Group.ToString(), axis, axis == Vector3.Axis.X ? angle : -angle, false);
     }
 
-    // At rest, the next start swings it back.
-    private static void Settle(Swing swing)
-    {
-        swing.Running = false;
-        (swing.Start, swing.Target) = (swing.Target, swing.Start);
-        swing.Velocity = -swing.Velocity;
-        swing.Accel = -swing.Accel;
-    }
-
-    /// <summary>
-    /// A chest's or container's lid: the room animation its record names (sub-section 11's swinging group) swings open
-    /// as Ashley opens it, and stays open; with <paramref name="snap"/> it stands open at once, as BATTLE.PRG
-    /// 0x8008D710 sets an opened chest's lid as the room loads (0x80093824).
-    /// </summary>
     /// <summary>Swings the lid open, then (once it is still, as retail shows the bag or the container's question only then) does <paramref name="then"/>; Ashley stands meanwhile.</summary>
     private void AfterLid(GDictionary chest, Action then, GDictionary? paired = null)
     {
@@ -3069,77 +2878,42 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private void StepAfterLid()
     {
         if (_afterLid is not { } pending) return;
-        foreach (var swing in _swings) if ((swing.Index == pending.Lid || swing.Index == pending.Other) && swing.Running) return;
-        foreach (var script in _groupScripts) if ((script.Index == pending.Lid || script.Index == pending.Other) && script.Running) return;
+        if (_mechanics.IsAnimationRunning(pending.Lid, pending.Other)) return;
         _afterLid = null;
         pending.Then();
     }
 
-    private void OpenLid(GDictionary chest, bool snap)
-    {
-        int index = chest.GetValueOrDefault("object", -1).AsInt32();
-        if (!snap)
-            foreach (var script in _groupScripts)
-                if (script.Index == index) { script.Pc = script.Counter = 0; script.Running = true; script.Paused = false; }
-        foreach (var swing in _swings)
-        {
-            if (swing.Index != index) continue;
-            if (!snap) { swing.Running = true; swing.Fresh = true; continue; }
-            swing.Angle = swing.Target;
-            swing.Pending = true;
-            Settle(swing);
-        }
-    }
+    private void OpenLid(GDictionary chest, bool snap) =>
+        _mechanics.OpenLid(chest.GetValueOrDefault("object", -1).AsInt32(), snap);
 
-
-    /// <summary>
-    /// A moving platform (see MapConversion.Platforms): its group, path and where it is now (map units, y down). A lift
-    /// moves only while Ashley rides it, and dips as it sets off (BATTLE.PRG's offsets at 0x80068bec).
-    /// </summary>
-    private sealed class Platform
-    {
-        public int Group, Last, Target, Leg, Elapsed, DoorStop, Dip = 7;
-        public long Attributes;
-        public bool Off, Lift, Forward, Dwelling, Ridden;
-        public Vector3 Position;
-        public readonly List<(Vector3 Point, int Wait)> Waypoints = new();
-        public readonly List<(Vector3 Velocity, int Frames)> Legs = new();
-        public int MinX, MaxX, Top, MinZ, MaxZ;
-        public bool HasFootprint;
-    }
-
-    private static readonly int[] PlatformDip = { 8, 14, 16, 11, 7, 3, 1, 0 };
-    private readonly List<Platform> _platforms = new();
     /// <summary>Set when the room's event keeps it off the map (retail b7 0x11).</summary>
     private bool _unmapped;
-    private bool _platformsFrozen;
-    private int _platformHold;
 
     private void ReadPlatforms()
     {
-        _platforms.Clear();
-        _platformsFrozen = false;
-        _platformHold = 0;
+        _mechanics.Platforms.Clear();
+        _mechanics.PlatformsFrozen = false;
+        _mechanics.PlatformHold = 0;
         foreach (var value in Document.GetValueOrDefault("platforms", new GArray()).AsGodotArray())
         {
             var record = value.AsGodotDictionary();
-            var platform = new Platform
+            var platform = new MovingPlatform
             {
                 Group = record["group"].AsInt32(), Off = record["off"].AsBool(), Lift = record.GetValueOrDefault("lift", false).AsBool(),
                 Target = record.GetValueOrDefault("target", 0).AsInt32(), Forward = record.GetValueOrDefault("forward", true).AsBool(),
                 Leg = record.GetValueOrDefault("leg", 0).AsInt32(),
                 DoorStop = record.GetValueOrDefault("door_stop", 0).AsInt32(), Attributes = record.GetValueOrDefault("attributes", 0).AsInt64(),
-                Position = record.ContainsKey("start") ? Retail(record["start"].AsGodotArray()) : Vector3.Zero,
+                Position = record.ContainsKey("start") ? ToNumeric(Retail(record["start"].AsGodotArray())) : System.Numerics.Vector3.Zero,
             };
             foreach (var point in record.GetValueOrDefault("waypoints", new GArray()).AsGodotArray())
             {
                 var p = point.AsGodotArray();
-                platform.Waypoints.Add((Retail(p), p[3].AsInt32()));
+                platform.Waypoints.Add((ToNumeric(Retail(p)), p[3].AsInt32()));
             }
             foreach (var leg in record.GetValueOrDefault("legs", new GArray()).AsGodotArray())
             {
                 var l = leg.AsGodotArray();
-                platform.Legs.Add((Retail(l), l[3].AsInt32()));
+                platform.Legs.Add((ToNumeric(Retail(l)), l[3].AsInt32()));
             }
             platform.Last = platform.Waypoints.Count - 1;
             var footprint = record.GetValueOrDefault("footprint", new GArray()).AsGodotArray();
@@ -3148,142 +2922,32 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 platform.HasFootprint = true;
                 (platform.MinX, platform.MaxX, platform.Top, platform.MinZ, platform.MaxZ) = (footprint[0].AsInt32(), footprint[1].AsInt32(), footprint[2].AsInt32(), footprint[4].AsInt32(), footprint[5].AsInt32());
             }
-            _platforms.Add(platform);
+            _mechanics.Platforms.Add(platform);
         }
-        if (_arrival.Level >= 2 && _arrival.Level - 2 < _platforms.Count)
-        {
-            // BATTLE.PRG 0x8008c674/0x8008c6b4 enables the receiving platform at its door stop, then sends it
-            // along the next leg without dwelling. Actor placement takes this platform's point (0x800a3220).
-            var platform = _platforms[_arrival.Level - 2];
-            int stop = platform.DoorStop;
-            if (stop >= 0 && stop < platform.Waypoints.Count)
-            {
-                platform.Off = false;
-                platform.Position = platform.Waypoints[stop].Point;
-                platform.Forward = stop < platform.Last;
-                platform.Target = stop + (platform.Forward ? 1 : -1);
-                platform.Leg = stop;
-            }
-        }
+        _mechanics.ActivateArrivalPlatform(_arrival.Level);
     }
 
-    /// <summary>The room's collision map in tiles: its width and depth.</summary>
     public (int Width, int Depth) Tiles => (_collision.TileColumns, _collision.TileRows);
+    public int PlatformCount => _mechanics.Platforms.Count;
 
-    /// <summary>How many platforms the room has (its 184-byte records at 0x800f1ca0).</summary>
-    public int PlatformCount => _platforms.Count;
+    public (Vector3 Now, Vector3 Bound, int Waited, bool Off)? PlatformState(int index) =>
+        _mechanics.PlatformState(index) is { } state ? (ToGodot(state.Now), ToGodot(state.Bound), state.Waited, state.Off) : null;
 
-    /// <summary>
-    /// Platform <paramref name="index"/> as the enemies' AI reads its record: where it is now, its top dipped as it sets
-    /// off (0x8008d2c0), the waypoint it travels to (0x8008e2d4), the frames it has waited at one, -1 while travelling
-    /// (0x8008e320), and whether it is switched off; null for none.
-    /// </summary>
-    public (Vector3 Now, Vector3 Bound, int Waited, bool Off)? PlatformState(int index)
-    {
-        if (index < 0 || index >= _platforms.Count) return null;
-        var platform = _platforms[index];
-        var bound = platform.Waypoints.Count == 0 ? platform.Position : platform.Waypoints[Math.Clamp(platform.Target, 0, platform.Last)].Point;
-        return (platform.Position + new Vector3(0, PlatformDip[platform.Dip], 0), bound, platform.Dwelling ? platform.Elapsed : -1, platform.Off);
-    }
+    public int PlatformUnder(Vector3 position) => _mechanics.PlatformUnder(ToNumeric(position));
 
-    /// <summary>The platform an actor at a position stands on (within 16 of its top), or -1.</summary>
-    public int PlatformUnder(Vector3 position)
-    {
-        for (int i = 0; i < _platforms.Count; i++)
-        {
-            var platform = _platforms[i];
-            if (platform.Off || !platform.HasFootprint || platform.Waypoints.Count == 0) continue;
-            float x = position.X - platform.Position.X, z = position.Z - platform.Position.Z;
-            if (x >= platform.MinX && x <= platform.MaxX && z >= platform.MinZ && z <= platform.MaxZ && Math.Abs(position.Y - (platform.Position.Y + platform.Top + PlatformDip[platform.Dip])) <= 16) return i;
-        }
-        return -1;
-    }
+    public List<Vector3> PlatformPoints() => _mechanics.PlatformPoints().ConvertAll(ToGodot);
 
-    /// <summary>
-    /// The points of the room's platforms that are switched on (BATTLE.PRG 0x8008d2c0 lists them from 0x800f1ca0: x and z
-    /// its place, y its lift's dip less its height (the record's y is up), so its place with the dip added, y down; as
-    /// <see cref="PlatformState"/> has it), which stop a missile (0x800e6ba0) and which Fixate is cast on (0x80070cac).
-    /// </summary>
-    public List<Vector3> PlatformPoints()
-    {
-        var points = new List<Vector3>();
-        for (int i = 0; i < _platforms.Count; i++) if (PlatformState(i) is { Off: false } state) points.Add(state.Now);
-        return points;
-    }
-
-    /// <summary>The top of a platform under a position (y down), at most 256 above it (BATTLE.PRG 0x800a93c8, 0x800a9460).</summary>
-    private float? PlatformTop(Vector3 position)
-    {
-        float? top = null;
-        foreach (var platform in _platforms)
-        {
-            if (platform.Off || !platform.HasFootprint || platform.Waypoints.Count == 0) continue;
-            float x = position.X - platform.Position.X, z = position.Z - platform.Position.Z;
-            if (x < platform.MinX || x > platform.MaxX || z < platform.MinZ || z > platform.MaxZ) continue;
-            float y = platform.Position.Y + platform.Top + PlatformDip[platform.Dip];
-            if (y < position.Y - 256) continue;
-            if (top == null || y < top) top = y;
-        }
-        return top;
-    }
-
-    /// <summary>
-    /// Moves the platforms one event frame: along the leg in hand, then a wait at the waypoint reached, then on to the
-    /// next, turning back at either end. Ashley, standing on one, goes with it.
-    /// </summary>
     private void StepPlatforms()
     {
-        if (_platformsFrozen) return;
-        if (_platformHold > 0) { _platformHold--; return; }
         var ashley = Player;
-        for (int index = 0; index < _platforms.Count; index++)
+        _mechanics.StepPlatforms(ashley, index =>
         {
-            var platform = _platforms[index];
-            if (platform.Off || platform.Waypoints.Count < 2 || platform.Legs.Count == 0) continue;
-            bool riding = false;
-            if (ashley != null && platform.HasFootprint)
-            {
-                float x = ashley.Position.X - platform.Position.X, z = ashley.Position.Z - platform.Position.Z;
-                float top = platform.Position.Y + platform.Top + PlatformDip[platform.Dip];
-                riding = x >= platform.MinX && x <= platform.MaxX && z >= platform.MinZ && z <= platform.MaxZ && Math.Abs(ashley.Position.Y - top) <= 16;
-            }
-            if (riding && !platform.Ridden && platform.Lift) platform.Dip = 0;
-            platform.Ridden = riding;
-            if (platform.Lift && !riding) continue;
-            var before = platform.Position;
-            // Enemies standing on it ride with it (BATTLE.PRG 0x800a51a0, each body's platform at +0x6e4).
-            var riders = new List<EventActor>();
+            var riders = new List<IFieldActorBody>();
             if (Battle != null)
                 foreach (var fighter in Battle.Combatants.Values)
                     if (fighter.Actor != ashley && !fighter.Dead && PlatformUnder(fighter.Actor.Position) == index) riders.Add(fighter.Actor);
-            if (platform.Dip < 7) platform.Dip++;
-            if (!platform.Dwelling)
-            {
-                var (velocity, frames) = platform.Legs[platform.Leg % platform.Legs.Count];
-                platform.Position += velocity;
-                if (++platform.Elapsed >= frames)
-                {
-                    platform.Position = platform.Waypoints[Math.Clamp(platform.Target, 0, platform.Last)].Point;
-                    platform.Elapsed = 0;
-                    platform.Dwelling = true;
-                    if (platform.Target == platform.DoorStop) platform.Attributes |= 1 << 14;
-                }
-            }
-            else if (++platform.Elapsed >= platform.Waypoints[Math.Clamp(platform.Target, 0, platform.Last)].Wait)
-            {
-                int reached = platform.Target;
-                platform.Elapsed = 0;
-                platform.Dwelling = false;
-                platform.Attributes &= ~(1 << 14);
-                if (reached <= 0) platform.Forward = true;
-                else if (reached >= platform.Last) platform.Forward = false;
-                platform.Target = reached + (platform.Forward ? 1 : -1);
-                platform.Leg = (platform.Leg + 1) % platform.Legs.Count;
-            }
-            if (riding && ashley != null) ashley.Position += platform.Position - before;
-            foreach (var rider in riders) rider.Position += platform.Position - before;
-            Field?.SetActorPosition(platform.Group.ToString(), EventActor.RetailSpace * (platform.Position + new Vector3(0, PlatformDip[platform.Dip], 0)));
-        }
+            return riders;
+        }, (group, position) => Field?.SetActorPosition(group.ToString(), EventActor.RetailSpace * ToGodot(position)));
     }
 
     /// <summary>A crate or block standing in the room: its kind, tile, the height of its base (y down), and its node.</summary>
@@ -3921,7 +3585,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         // Retail checks a pit even without a tile change, once the body falls below Y = 16.
         // Crossing its tile in the air, or on a platform or block, does not fall (0x80074f20..0x80075184).
         if (Controlled && (attributes & 1 << 17) != 0 && player.Position.Y > 16
-            && PlatformTop(player.Position) == null && CrateTop(player.Position) == null) FallInPit();
+            && _mechanics.PlatformTop(ToNumeric(player.Position)) == null && CrateTop(player.Position) == null) FallInPit();
     }
 
     /// <summary>Stops or restarts every actor's animation.</summary>
@@ -5494,10 +5158,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         Battle.Strike(ashley, Math.Min(20, ashley.Hp));
         if (ashley.Dead) return;
         player.Position = new Vector3(_arrival.X * 128 + 64, 0, _arrival.Z * 128 + 64);
-        if (_arrival.Level >= 2 && _arrival.Level - 2 < _platforms.Count)
+        if (_arrival.Level >= 2 && _arrival.Level - 2 < _mechanics.Platforms.Count)
         {
-            var platform = _platforms[_arrival.Level - 2];
-            player.Position = platform.Position + new Vector3(0, platform.Top + PlatformDip[platform.Dip], 0);
+            var platform = _mechanics.Platforms[_arrival.Level - 2];
+            player.Position = ToGodot(platform.Position) + new Vector3(0, platform.Top + RoomMechanics.PlatformDip[platform.Dip], 0);
         }
         else player.Position = player.Position with { Y = FloorHeight(player.Position) };
         player.Facing = _arrival.Facing;
@@ -5505,7 +5169,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     /// <summary>A collision tile's attribute word, or 0 outside the room.</summary>
     public long TileAttributes(int x, int z, int level = 0) =>
-        level >= 2 ? (level - 2 < _platforms.Count ? _platforms[level - 2].Attributes : 0) : _collision.TileAttributes(x, z);
+        level >= 2 ? (level - 2 < _mechanics.Platforms.Count ? _mechanics.Platforms[level - 2].Attributes : 0) : _collision.TileAttributes(x, z);
 
     /// <summary>
     /// Takes the first door on Ashley's tile whose flag test passes (a door needing a flag value skips while the flag
