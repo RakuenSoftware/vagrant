@@ -207,7 +207,30 @@ internal static class EnemyMindAndTextContracts
         if (wanderer.Mode != 3 || wanderer.Order != EnemyOrder.Away || wanderer.WanderState != 1)
             throw new InvalidOperationException("StepWander free wander did not set Away order.");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump/settle/waypoint/chase/flee/wander) and EnemyPlanEntry without Godot");
+        // PostCommand (glance -> code 6, head-first turn -> code 7 twist / code 4 final step) and ShouldLandHover.
+        var poster = new EnemyMind { Command = EnemyBodyCommand.Stand, Glance = 800 };
+        poster.PostCommand(0f, -1);
+        if (!poster.Posted || poster.Code != 6 || poster.CodeValue != 800 || poster.Glance != null)
+            throw new InvalidOperationException("PostCommand did not emit glance code 6.");
+        poster.Command = EnemyBodyCommand.Turn;
+        poster.Twists = true;
+        poster.Twist = 0;
+        poster.TurnTo = 200;
+        poster.TurnRate = 64;
+        poster.PostCommand(0f, -1);
+        if (poster.Code != 7 || poster.CodeValue != 64)
+            throw new InvalidOperationException("PostCommand head-first turn did not emit twist step code 7.");
+        poster.TurnTo = 32;
+        poster.PostCommand(0f, -1);
+        if (poster.Code != 4 || poster.CodeValue != 32)
+            throw new InvalidOperationException("PostCommand within TurnRate did not emit final turn code 4.");
+        poster.Airborne = true;
+        poster.Moves = 0x12;
+        poster.Aground = 121;
+        if (!poster.ShouldLandHover(true))
+            throw new InvalidOperationException("ShouldLandHover did not trigger after 121 frames.");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump/settle/waypoint/chase/flee/wander/post) and EnemyPlanEntry without Godot");
     }
 
     private sealed class StubSettleRules : IBattlePlannerRules

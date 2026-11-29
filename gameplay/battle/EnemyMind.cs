@@ -1516,4 +1516,45 @@ public sealed class EnemyMind
                 return;
         }
     }
+
+    /// <summary>
+    /// Posts the actor command code/value for the next frame's body update (BATTLE.PRG 0x800df720).
+    /// </summary>
+    public void PostCommand(float actorFacing, int issued)
+    {
+        int yaw = (int)MathF.Round(actorFacing) & 0xFFF;
+        switch (Command)
+        {
+            case EnemyBodyCommand.Stand when Glance is { } glance:
+                (Code, CodeValue) = (6, glance);
+                break;
+            case EnemyBodyCommand.Stand:
+                Code = 2;
+                break;
+            case EnemyBodyCommand.Turn when BodyTurn:
+                (Code, CodeValue) = (3, (int)TurnTo & 0xFFF);
+                break;
+            case EnemyBodyCommand.Turn:
+            {
+                int facing = (short)yaw + (short)Twist, goal = (int)TurnTo & 0xFFF, spd = (int)TurnRate & 0xFFFF;
+                int diff = (goal - facing) & 0xFFF, dir = diff < 2048 ? 1 : -1;
+                bool can = dir > 0 ? Twist < 800 : Twist > -800;
+                if (diff < 1 || diff < spd || 4096 - diff < spd) (Code, CodeValue) = (4, goal);
+                else if (Twists && can) (Code, CodeValue) = (7, (dir * spd + Twist) & 0xFFFF);
+                else (Code, CodeValue) = (3, (dir * spd + yaw) & 0xFFFF);
+                break;
+            }
+            case EnemyBodyCommand.Leap:
+                break;
+            default:
+                Code = issued;
+                break;
+        }
+        Glance = null;
+        Posted = true;
+    }
+
+    /// <summary>Whether a hovering flyer that can walk has waited 120 frames and should land on its current tile.</summary>
+    public bool ShouldLandHover(bool currentTileFree) =>
+        Airborne && Aground++ >= 121 && (Moves & 6) != 0 && (Moves & 0x30) != 0 && currentTileFree;
 }

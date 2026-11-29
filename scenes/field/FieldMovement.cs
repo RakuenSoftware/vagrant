@@ -436,8 +436,7 @@ public sealed partial class FieldBattle
     /// </summary>
     private bool Hover(Combatant c)
     {
-        var m = c.Mind!;
-        if (!m.Airborne || m.Aground++ < 121 || (m.Moves & 6) == 0 || (m.Moves & 0x30) == 0 || TileFree(c, m.Tile) <= 0) return false;
+        if (!c.Mind!.ShouldLandHover(TileFree(c, c.Mind.Tile) > 0)) return false;
         Unclaim(c);
         Issue(c, 11);
         return true;
@@ -618,40 +617,7 @@ public sealed partial class FieldBattle
     /// the last step (4, the goal), else a step of the twist (7, the twist a step on) while one with a twist has it
     /// short of 800 that way, else a step of the body (3, its facing a step on); the rest as they are.
     /// </summary>
-    internal void Post(Combatant enemy)
-    {
-        var m = enemy.Mind!;
-        int yaw = (int)MathF.Round(enemy.Actor.Facing) & 0xFFF;
-        switch (m.Command)
-        {
-            case Body.Stand when m.Glance is { } glance:
-                (m.Code, m.CodeValue) = (6, glance);
-                break;
-            case Body.Stand:
-                m.Code = 2;
-                break;
-            case Body.Turn when m.BodyTurn:
-                (m.Code, m.CodeValue) = (3, (int)m.TurnTo & 0xFFF);
-                break;
-            case Body.Turn:
-            {
-                int facing = (short)yaw + (short)m.Twist, goal = (int)m.TurnTo & 0xFFF, spd = (int)m.TurnRate & 0xFFFF;
-                int diff = (goal - facing) & 0xFFF, dir = diff < 2048 ? 1 : -1;
-                bool can = dir > 0 ? m.Twist < 800 : m.Twist > -800;
-                if (diff < 1 || diff < spd || 4096 - diff < spd) (m.Code, m.CodeValue) = (4, goal);
-                else if (m.Twists && can) (m.Code, m.CodeValue) = (7, (dir * spd + m.Twist) & 0xFFFF);
-                else (m.Code, m.CodeValue) = (3, (dir * spd + yaw) & 0xFFFF);
-                break;
-            }
-            case Body.Leap:
-                break;
-            default:
-                m.Code = _issued;
-                break;
-        }
-        m.Glance = null;
-        m.Posted = true;
-    }
+    internal void Post(Combatant enemy) => enemy.Mind!.PostCommand(enemy.Actor.Facing, _issued);
 
     /// <summary>
     /// An enemy's body for a frame, before the AI's tick (BATTLE.PRG's frame: the actor update 0x80075554 carries out a
