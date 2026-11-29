@@ -288,8 +288,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// world, which story commands change and event conditions test; the field reads and writes the same table.
     /// </summary>
     public int[] Flags => _events.Flags;
-    private GDictionary? _pendingTransition;
-    private PresentationReceipt? _transitionReceipt;
 
     /// <summary>
     /// Where the memory cards are kept: a folder for each of the two slots, card1 and card2, each holding the five
@@ -858,7 +856,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>Whether no event is running or pending, so the player would have control.</summary>
-    public bool Settled => _events.Loaded && !_events.MainActive && !_events.ChainPending && _pendingTransition == null && _door == null && (CameraIdle & 0xff) == 0xff;
+    public bool Settled => _events.Loaded && !_events.MainActive && !_events.ChainPending && !_events.TransitionPending && _door == null && (CameraIdle & 0xff) == 0xff;
 
     /// <summary>What the event is waiting on: the view's own waits and the open dialogue boxes, for diagnosis.</summary>
     public string WaitingOn => $"{_events.Pending} dialogues [{string.Join(", ", Field.Dialogues.Keys)}] choice {(_choice != null)} engine {Field?.CommandWaits}";
@@ -1217,7 +1215,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         if (Failure.Length != 0) return;
         Error error;
-        if (command.Field is { } field)
+        if (command.Field is ActorCommand actor)
+            error = PresentActor(receipt, actor, command.PlaceActorOnFloor);
+        else if (command.Field is { } field)
             error = PresentField(receipt, field, command.Pace);
         else
         {
@@ -1289,8 +1289,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>A flow let go of what it waited on (a skip, or the flow ending): the wait is dropped.</summary>
     void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt)
     {
-        var id = receipt;
-        if (_transitionReceipt == id) { _transitionReceipt = null; _pendingTransition = null; }
         Field.CancelDialogueWait(receipt);
         Field.CancelCommand(receipt);
     }
@@ -2016,79 +2014,56 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 foreach (var fallen in Targets(args))
                     if (Battle != null && Battle.Combatants.TryGetValue(fallen.Id, out var out_)) out_.Dead = args["defeated"].AsBool() || out_.Hp == 0;
                 return Error.Ok;
-            case "field.transition":
-                _pendingTransition = args;
-                _transitionReceipt = awaited ? id : null;
-                return Error.Ok;
-            case "actor.walk": case "actor.glide": case "actor.turn": case "actor.shape": case "actor.sway": case "actor.play": case "actor.queue": case "actor.wait": case "actor.rim":
-                return Engine(id, type, args, awaited);
             default:
                 return Error.Unavailable;
         }
     }
 
-    /// <summary>
-    /// A converted actor command as the engine's field command (<see cref="FieldCommand"/>).
-    /// </summary>
-    private static FieldCommand EngineCommand(string type, GDictionary args, string actor)
+    /// <summary>Resolves actor selectors and the room's live floor and animation bindings for a typed command.</summary>
+    private Error PresentActor(PresentationReceipt receipt, ActorCommand command, bool placeOnFloor)
     {
-        static Vector3 V3(Variant value) { var p = value.AsGodotArray(); return new Vector3(p[0].AsSingle(), p[1].AsSingle(), p[2].AsSingle()); }
-        float F(string key, float fallback = 0) => args.GetValueOrDefault(key, fallback).AsSingle();
-        int I(string key, int fallback = 0) => args.GetValueOrDefault(key, fallback).AsInt32();
-        bool B(string key, bool fallback = false) => args.GetValueOrDefault(key, fallback).AsBool();
-        return type switch
+        List<EventActor> targets = command is ActorSway ? new List<EventActor>(Targets(command.Actor))
+            : Actor(command.Actor) is { } one ? [one] : [];
+        if (targets.Count == 0 && command is ActorWait)
         {
-            "actor.turn" => new Wol.Engine.World.ActorTurn(actor, F("heading"), I("direction"), args.ContainsKey("frames") ? F("frames") : null, F("frames_per_turn")),
-            "actor.glide" => new Wol.Engine.World.ActorGlide(actor, V3(args["destination"]), B("relative"), F("frames_per_unit")),
-            "actor.walk" => new Wol.Engine.World.ActorWalkTo(actor, V3(args["destination"]), B("relative"), args.ContainsKey("heading") ? F("heading") : null, F("frames_per_unit"), F("frames_per_turn")),
-            "actor.play" or "actor.queue" => new Wol.Engine.World.ActorClip(actor, args["clip"].AsString(), type == "actor.queue", args.ContainsKey("loop") ? B("loop") : null, F("blend_seconds"), F("start_seconds")),
-            "actor.shape" => new Wol.Engine.World.ActorReshape(actor, args.ContainsKey("angles") ? V3(args["angles"]) : null, B("relative"), F("frames_per_turn"), args.ContainsKey("scale") ? V3(args["scale"]) : null, F("frames")),
-            "actor.sway" => new Wol.Engine.World.ActorSway(actor, I("period")),
-            "actor.rim" => new Wol.Engine.World.ActorRimCommand(actor, args.ContainsKey("offset") ? V3(args["offset"]) : Vector3.Zero, F("push"), args.ContainsKey("tint") ? new Color(V3(args["tint"]).X, V3(args["tint"]).Y, V3(args["tint"]).Z) : null),
-            "actor.wait" => new Wol.Engine.World.ActorWait(actor, (Wol.Engine.World.ActorActivity)I("activity")),
-            _ => throw new ArgumentException($"No engine command for {type}."),
-        };
-    }
-
-    /// <summary>
-    /// Hands one of the engine's own commands on, for the actor its reference names in this room (each, for a sway),
-    /// with the floor's height where it asks for it and the clip's set loaded. A base clip the rig has no slot for plays
-    /// clip 0 instead (BATTLE.PRG 0x800A0204 looks it up again as 0). A wait on no actor is over at once.
-    /// </summary>
-    private Error Engine(PresentationReceipt id, string type, GDictionary args, bool awaited)
-    {
-        // A command without an actor goes as it is.
-        if (!args.ContainsKey("actor")) return Field.Present(id, EngineCommand(type, args, "") with { Awaited = awaited, FrameRate = args.GetValueOrDefault("frame_rate", 0).AsDouble() }, done => _events.Complete(done));
-        var targets = type == "actor.sway" ? new List<EventActor>(Targets(args)) : Actor(args) is { } one ? new List<EventActor> { one } : new List<EventActor>();
-        if (targets.Count == 0 && type == "actor.wait") { _events.Complete(id); return Error.Ok; }
+            _events.Complete(receipt);
+            return Error.Ok;
+        }
         foreach (var actor in targets)
         {
-            // A wait on an actor's scripted walk lasts while its walk record has it off the record's goal tile
-            // (BATTLE.PRG 0x8007d03c).
-            if (type == "actor.wait" && (args["activity"].AsInt32() & 32) != 0 && Battle?.Scripted(actor.Id) == true)
+            // The game's scripted routes wait on its AI record instead of the engine's route track.
+            if (command is ActorWait wait && (wait.Activity & ActorActivity.Routing) != 0 && Battle?.Scripted(actor.Id) == true)
             {
-                var walker = actor;
-                _events.WaitFor(id, () => Battle?.Scripted(walker.Id) != true);
+                _events.WaitFor(receipt, () => Battle?.Scripted(actor.Id) != true);
                 continue;
             }
-            var own = args.Duplicate();
-            own["actor"] = actor.Id;
-            if (own.GetValueOrDefault("ground", false).AsBool())
+
+            var resolved = command with { Actor = actor.Id };
+            if (placeOnFloor)
             {
-                var point = own["destination"].AsGodotArray();
-                var retail = EventActor.RetailSpace.AffineInverse() * new Vector3(point[0].AsSingle(), point[1].AsSingle(), point[2].AsSingle());
-                var grounded = EventActor.RetailSpace * (retail with { Y = FloorHeight(retail) });
-                own["destination"] = new GArray { grounded.X, grounded.Y, grounded.Z };
+                resolved = resolved switch
+                {
+                    ActorWalkTo walk => walk with { Destination = Grounded(walk.Destination) },
+                    ActorGlide glide => glide with { Destination = Grounded(glide.Destination) },
+                    _ => resolved,
+                };
             }
-            if (own.TryGetValue("clip", out var named) && !actor.HasClip(named.AsString()))
+            if (resolved is ActorClip clip && !actor.HasClip(clip.Clip))
             {
-                if (named.AsString().StartsWith("base_", StringComparison.Ordinal) && actor.HasClip("base_0")) own["clip"] = "base_0";
-                else continue;
+                if (!clip.Clip.StartsWith("base_", StringComparison.Ordinal) || !actor.HasClip("base_0")) continue;
+                resolved = clip with { Clip = "base_0" };
             }
-            var error = Field.Present(id, EngineCommand(type, own, actor.Id) with { Awaited = awaited, FrameRate = own.GetValueOrDefault("frame_rate", 0).AsDouble() }, done => _events.Complete(done));
+            var error = Field.Present(receipt, resolved, _events.Complete);
             if (error != Error.Ok) return error;
         }
         return Error.Ok;
+
+        System.Numerics.Vector3 Grounded(System.Numerics.Vector3 destination)
+        {
+            var retail = EventActor.RetailSpace.AffineInverse() * new Vector3(destination.X, destination.Y, destination.Z);
+            var grounded = EventActor.RetailSpace * (retail with { Y = FloorHeight(retail) });
+            return new System.Numerics.Vector3(grounded.X, grounded.Y, grounded.Z);
+        }
     }
 
     /// <summary>
@@ -2414,14 +2389,16 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The ambience a hold stopped, to start again when it is let go.</summary>
     private readonly List<string> _heldAmbience = new();
 
-    private IEnumerable<EventActor> Targets(GDictionary args)
+    private IEnumerable<EventActor> Targets(GDictionary args) => Targets(args["actor"].AsString());
+
+    private IEnumerable<EventActor> Targets(string reference)
     {
-        if (args["actor"].AsString() == "all") return Actors.Values;
+        if (reference == "all") return Actors.Values;
         // Retail's 0x2003 selector keeps only battle side 4, including neither Ashley nor allies
         // (0x800bb6c4..0x800bb740). Treating it as every actor freezes Ashley in the mine's earthquake.
-        if (args["actor"].AsString() == "side:4")
+        if (reference == "side:4")
             return System.Linq.Enumerable.Where(Actors.Values, actor => Battle != null && Battle.Combatants.TryGetValue(actor.Id, out var fighter) && fighter.Side == 4);
-        return Actor(args) is { } actor ? new[] { actor } : Array.Empty<EventActor>();
+        return Actor(reference) is { } actor ? new[] { actor } : Array.Empty<EventActor>();
     }
 
     /// <summary>Removes a game actor and its battle references before the engine frees its scene nodes.</summary>
@@ -4087,27 +4064,13 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         foreach (var actor in Actors.Values) actor.Apply();
         StepControl();
         foreach (var actor in Actors.Values) PlaceShadow(actor);
-        if (_pendingTransition is { } transition)
+        if (_events.TakeRoomTransition() is { } pending)
         {
-            // Opcode 68 bit 2 keeps the event running across the load: 0x800b99f4 chooses state 1,
-            // 0x800bea7c acknowledges it as 2, and 0x800b9a14 resumes the waiting opcode. State 3
-            // replaces the event with the destination's script instead.
-            _pendingTransition = null;
-            var receipt = _transitionReceipt;
-            _transitionReceipt = null;
-            int zone = transition["zone"].AsInt32();
-            var tile = transition["tile"].AsGodotArray();
-            // 68 fills a door record (0x800B98C0) and arrives through it, Ashley facing its quadrant (with the walk-in
-            // flag, bit 1, she walks in along it). Footage, Ep. 2 13:16-13:22: after map017's vision she gets up in
-            // map022 with her back to the opening camera and is framed from behind (the script picks that framing by
-            // flag 0xaf, the octant play's camera was turned to).
-            int changeFlags = transition.GetValueOrDefault("flags", 0).AsInt32();
-            float facing = transition["facing"].AsSingle();
-            _arrival = (tile[0].AsInt32(), tile[1].AsInt32(), facing, transition.GetValueOrDefault("level", 0).AsInt32());
-            _arrivalHalf = (changeFlags & 1) != 0;
-            bool continueEvent = (changeFlags & 4) != 0;
-            LoadRoom(zone == 0 ? Zone : zone, transition["map"].AsInt32(), continueEvent: continueEvent, reloadZone: zone != 0);
-            if (continueEvent && receipt is { } completed) _events.Complete(completed);
+            var room = pending.Room;
+            _arrival = (room.TileX, room.TileZ, room.Facing, room.Level);
+            _arrivalHalf = room.HalfStep;
+            LoadRoom(room.Zone == 0 ? Zone : room.Zone, room.Map, continueEvent: room.ContinueEvent, reloadZone: room.Zone != 0);
+            if (pending.Receipt is { } completed) _events.Complete(completed);
             return;
         }
         if (_events.TakeChainedEvent() is { } chain) StartEvent(chain);
@@ -4129,7 +4092,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             _menu.OpenLoad();
             return;
         }
-        if (!Controlled && Settled && Player is { } ashley && _pendingTransition == null)
+        if (!Controlled && Settled && Player is { } ashley)
         {
             Controlled = true;
             if (!_unmapped) Visited.Add((Zone, Map));

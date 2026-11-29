@@ -446,7 +446,8 @@ public sealed class EventActor
         float perUnit = (speed < 0 ? DefaultMoveSpeed : speed) * Installation.MapConversion.UnitsPerMetre / 128f, perTurn = turnSpeed < 0 ? DefaultTurnSpeed : turnSpeed;
         // Retail tests the bytes as given: both 0 is the teleport, a default (0xff) is not.
         if (speed == 0 && turnSpeed == 0) perUnit = perTurn = 0;
-        Command(new Wol.Engine.World.ActorWalkTo(Id, RetailSpace * target, false, heading >= 0 ? Installation.EventConversion.Heading(heading) : null, perUnit, perTurn));
+        var point = RetailSpace * target;
+        Command(new Wol.Engine.World.ActorWalkTo(Id, new(point.X, point.Y, point.Z), false, heading >= 0 ? Installation.EventConversion.Heading(heading) : null, perUnit, perTurn));
     }
 
 
@@ -462,7 +463,8 @@ public sealed class EventActor
     public void Glide(Vector3 target, int speed)
     {
         if (Scene == null || !Scene.Actors.ContainsKey(Id)) { Position = target; return; }
-        Command(new Wol.Engine.World.ActorGlide(Id, RetailSpace * target, false, (speed < 0 ? DefaultMoveSpeed : speed) * Installation.MapConversion.UnitsPerMetre / 128f));
+        var point = RetailSpace * target;
+        Command(new Wol.Engine.World.ActorGlide(Id, new(point.X, point.Y, point.Z), false, (speed < 0 ? DefaultMoveSpeed : speed) * Installation.MapConversion.UnitsPerMetre / 128f));
     }
 
     /// <summary>Turns to a heading the shorter way, evenly over a number of event frames (as the player turns, 12).</summary>
@@ -480,12 +482,12 @@ public sealed class EventActor
     public void Rotate(Vector3 angles, bool relative, int speed)
     {
         float unit = Mathf.Tau / 4096;
-        Command(new Wol.Engine.World.ActorReshape(Id, new Vector3(angles.X * unit, -angles.Y * unit, -angles.Z * unit), relative, Math.Max(0, speed), null, 0));
+        Command(new Wol.Engine.World.ActorReshape(Id, new System.Numerics.Vector3(angles.X * unit, -angles.Y * unit, -angles.Z * unit), relative, Math.Max(0, speed), null, 0));
     }
 
     /// <summary>Retail 2e: eases its scale (1 its own size) over the frames.</summary>
     public void ScaleTo(Vector3 scale, int frames) =>
-        Command(new Wol.Engine.World.ActorReshape(Id, null, false, 0, scale, frames));
+        Command(new Wol.Engine.World.ActorReshape(Id, null, false, 0, new System.Numerics.Vector3(scale.X, scale.Y, scale.Z), frames));
 
     /// <summary>Retail 5d: the body's idle sway, its count climbing to the period (twice the script's byte) and back; 0 stops it.</summary>
     public void Sway(int period) => Command(new Wol.Engine.World.ActorSway(Id, period));

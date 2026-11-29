@@ -14,8 +14,13 @@ public readonly record struct EventCommand(string Type, JsonElement Args, bool A
 {
     public FieldCommand? Field { get; init; }
     public CameraGuidePace? Pace { get; init; }
+    public bool PlaceActorOnFloor { get; init; }
     public int? SkipSection { get; init; }
 }
+
+/// <summary>A script's destination and arrival. Zone zero means the current zone.</summary>
+public sealed record RoomTransition(int Zone, int Map, int TileX, int TileZ, int Level, float Facing,
+    bool HalfStep, bool ContinueEvent) : FieldCommand;
 
 /// <summary>
 /// Executes a room's event flows and owns their script state: the 1024 retail state flags (story commands change them, event conditions
@@ -31,6 +36,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
     private readonly Dictionary<string, (FlowProgram<EventInterpreter, EventCommand>[] Programs, string[] Ids)> _programs = new(StringComparer.Ordinal);
     private FlowRuntime<EventInterpreter, EventCommand>? _runtime;
     private string? _pendingChain;
+    private (RoomTransition Room, PresentationReceipt? Receipt)? _pendingTransition;
     private string[] _flows = [];
     private (long Sequence, int Section)[] _sections = [];
     private readonly List<int> _restarts = new();
@@ -41,6 +47,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
     public bool Loaded => _runtime != null;
     public bool MainActive => Active(0);
     public bool ChainPending => _pendingChain != null;
+    public bool TransitionPending => _pendingTransition.HasValue;
     public string MainInstruction => !Loaded ? "" : MainActive ? "i" + _runtime!.Instruction(0) : "complete";
     public bool Skippable { get; private set; }
     public bool SkipRequested { get; private set; }
@@ -106,7 +113,9 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
         var args = command.GetProperty("args");
         bool awaited = command.TryGetProperty("await", out var wait) && wait.GetBoolean();
         CameraGuidePace? pace = null;
-        var field = type.StartsWith("camera.", StringComparison.Ordinal) ? BindCamera(type, args, out pace) : BindScreen(type, args);
+        var field = type.StartsWith("camera.", StringComparison.Ordinal) ? BindCamera(type, args, out pace)
+            : type.StartsWith("actor.", StringComparison.Ordinal) ? BindActor(type, args)
+            : type == "field.transition" ? BindRoomTransition(args) : BindScreen(type, args);
         if (field is not null)
             field = field with { Awaited = awaited, FrameRate = args.TryGetProperty("frame_rate", out var rate) ? rate.GetDouble() : 0 };
         // Keep legacy arguments alive after the document is disposed. Typed commands bind all parameters now.
@@ -114,9 +123,20 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
         {
             Field = field,
             Pace = pace,
+            PlaceActorOnFloor = (field is ActorGlide or ActorWalkTo) && args.TryGetProperty("ground", out var ground) && ground.GetBoolean(),
             SkipSection = args.TryGetProperty("skip", out var skip) ? skip.GetInt32() : null,
         };
         return _ => bound;
+    }
+
+    private static RoomTransition BindRoomTransition(JsonElement args)
+    {
+        var tile = args.GetProperty("tile");
+        int flags = args.TryGetProperty("flags", out var bits) ? bits.GetInt32() : 0;
+        return new RoomTransition(args.GetProperty("zone").GetInt32(), args.GetProperty("map").GetInt32(),
+            tile[0].GetInt32(), tile[1].GetInt32(),
+            args.TryGetProperty("level", out var level) ? level.GetInt32() : 0, args.GetProperty("facing").GetSingle(),
+            HalfStep: (flags & 1) != 0, ContinueEvent: (flags & 4) != 0);
     }
 
     /// <summary>Compiles and selects an event file. The main flow comes first, followed by its worker threads.</summary>
@@ -163,10 +183,18 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
     /// <summary>Releases a chained event name once the main flow ends.</summary>
     public string? TakeChainedEvent()
     {
-        if (MainActive) return null;
+        if (MainActive || TransitionPending) return null;
         string? chain = _pendingChain;
         _pendingChain = null;
         return chain;
+    }
+
+    /// <summary>Hands the host one room load. A continuing event resumes when the host acknowledges its receipt.</summary>
+    public (RoomTransition Room, PresentationReceipt? Receipt)? TakeRoomTransition()
+    {
+        var transition = _pendingTransition;
+        _pendingTransition = null;
+        return transition is { } pending ? (pending.Room, pending.Room.ContinueEvent ? pending.Receipt : null) : null;
     }
 
     public void Unload()
@@ -175,6 +203,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
             for (int slot = 0; slot < _flows.Length; slot++) runtime.Cancel(slot);
         ResetRoomWaits();
         _restarts.Clear();
+        _pendingTransition = null;
         _runtime = null;
     }
 
@@ -275,6 +304,10 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
             case "event.chain":
                 _pendingChain = "event_" + command.Args.GetProperty("event").GetString();
                 break;
+            case "field.transition":
+                var room = (RoomTransition)command.Field!;
+                _pendingTransition = (room, receipt.Awaited ? receipt : null);
+                break;
             default:
                 if (command.Field is CameraGameplay gameplay)
                 {
@@ -305,6 +338,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
     void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt)
     {
         var id = receipt;
+        if (_pendingTransition?.Receipt == id) _pendingTransition = null;
         _waits.RemoveAll(wait => wait.Id == id);
         _completions.Remove(id);
         if (_hostWaits.Remove(id)) _host.Cancel(receipt);

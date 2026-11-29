@@ -111,6 +111,8 @@ internal static class EventInterpreterContracts
 
         CheckCamera();
         CheckScreen();
+        CheckActors();
+        CheckRoomTransitions();
         Console.WriteLine("EVENT_INTERPRETER_CONTRACTS_OK: source ticks, thread join and restart, flags, skip, cancellation and stale receipts");
     }
 
@@ -236,6 +238,84 @@ internal static class EventInterpreterContracts
         if (host.Commands[^2].Command.Field is not PictureSet next || ReferenceEquals(wipe.Rows, next.Rows))
             throw new InvalidOperationException("A new wipe reused the cached command's rows.");
         Console.WriteLine("SCREEN_EVENT_CONTRACTS_OK: typed echo, picture wipe and awaited fade");
+    }
+
+    private static void CheckActors()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        scene.Load("actors", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"entry","nodes":{
+              "entry":{"transitions":[{"automatic":true,"commands":[
+                {"type":"actor.walk","args":{"actor":"slot:1","destination":[4,0,-2],"ground":true,
+                  "frames_per_unit":16,"frames_per_turn":32,"frame_rate":30}},
+                {"type":"actor.queue","args":{"actor":"id:2","clip":"base_4","loop":false,"start_seconds":0.25}},
+                {"type":"actor.shape","args":{"actor":"slot:1","angles":[-1,2,3],"relative":true,"frames_per_turn":4}},
+                {"type":"actor.rim","args":{"actor":"slot:1","tint":[0.5,0.25,1],"push":2}},
+                {"type":"actor.sway","args":{"actor":"side:4","period":12}},
+                {"type":"actor.wait","args":{"actor":"slot:1","activity":36},"await":true}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Start();
+        if (!scene.MainActive || host.Commands.Count != 6 ||
+            host.Commands.Exists(item => item.Command.Args.ValueKind != JsonValueKind.Undefined) ||
+            !host.Commands[0].Command.PlaceActorOnFloor ||
+            host.Commands[0].Command.Field is not ActorWalkTo { Actor: "slot:1", Heading: null, FrameRate: 30,
+                FramesPerUnit: 16, FramesPerTurn: 32, Relative: false } walk || walk.Destination != new Vector3(4, 0, -2) ||
+            host.Commands[1].Command.Field is not ActorClip { Actor: "id:2", Clip: "base_4", Queue: true, Loop: false, StartSeconds: 0.25f } ||
+            host.Commands[2].Command.Field is not ActorReshape { Relative: true, Scale: null, FramesPerTurn: 4 } pose ||
+            pose.Angles != new Vector3(-1, 2, 3) ||
+            host.Commands[3].Command.Field is not ActorRimCommand { Push: 2 } rim || rim.Tint != new Vector4(0.5f, 0.25f, 1, 1) ||
+            host.Commands[4].Command.Field is not ActorSway { Actor: "side:4", Period: 12 } ||
+            host.Commands[5].Command.Field is not ActorWait { Awaited: true, Activity: ActorActivity.Routing | ActorActivity.Animating })
+            throw new InvalidOperationException("Actor commands lost their selectors, coordinates, clip options, or wait flags.");
+        scene.Complete(host.Commands[^1].Receipt);
+        scene.Step();
+        if (scene.MainActive) throw new InvalidOperationException("Completing the actor wait did not resume the scene.");
+        Console.WriteLine("ACTOR_EVENT_CONTRACTS_OK: typed movement, animation, body, rim, selectors and waits");
+    }
+
+    private static void CheckRoomTransitions()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        var script = JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start",
+              "interrupts":[{"when":{"path":["skip"],"value":1},"to":"fixup"}],
+              "nodes":{
+                "start":{"transitions":[{"automatic":true,"commands":[
+                  {"type":"skip.section","args":{"open":true}},
+                  {"type":"field.transition","args":{"zone":0,"map":12,"tile":[5,8],"level":2,"facing":3072,"flags":5,"skip":1},"await":true}
+                ],"to":"next"}]},
+                "next":{"transitions":[{"automatic":true,"commands":[{"type":"arrive","args":{}}],"end":"complete"}]},
+                "fixup":{"transitions":[{"automatic":true,"end":"complete"}]}
+              }
+            }]
+            """)!.AsArray();
+        scene.Load("transition", script);
+        scene.Start();
+        if (!scene.MainActive || !scene.TransitionPending || host.Commands.Count != 0 ||
+            scene.TakeRoomTransition() is not { Room: { Zone: 0, Map: 12, TileX: 5, TileZ: 8, Level: 2,
+                Facing: 3072, HalfStep: true, ContinueEvent: true }, Receipt: { } receipt } ||
+            scene.TakeRoomTransition() != null)
+            throw new InvalidOperationException("A continuing room load lost its arrival data or was issued twice.");
+
+        scene.BeginRoom(resume: false, continueEvent: true);
+        scene.Step();
+        if (!scene.MainActive || host.Commands.Count != 0)
+            throw new InvalidOperationException("The scene resumed before the host acknowledged the room load.");
+        scene.Complete(receipt);
+        scene.Step();
+        if (scene.MainActive || host.Commands.Count != 1 || host.Commands[0].Command.Type != "arrive")
+            throw new InvalidOperationException("The room-load receipt did not resume the original scene.");
+
+        scene.Load("transition", script);
+        scene.Start();
+        scene.Skip();
+        if (scene.MainActive || scene.TransitionPending || scene.TakeRoomTransition() != null || host.Cancelled.Count != 0)
+            throw new InvalidOperationException("Skipping the internal room load left a transition queued.");
+        Console.WriteLine("ROOM_TRANSITION_CONTRACTS_OK: typed arrival, one-shot load, acknowledgement and skip cancellation");
     }
 
     private sealed class Host : IFlowPresentation<EventCommand>

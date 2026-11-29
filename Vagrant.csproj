@@ -6,7 +6,6 @@
     <RootNamespace>Wol.Games.Vagrant</RootNamespace>
     <AssemblyName>Vagrant</AssemblyName>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <WolEngineSdkRoot>$(MSBuildProjectDirectory)/addons/wol_engine/platforms/$(WolEngineTarget)</WolEngineSdkRoot>
     <GodotApiConfiguration Condition="'$(Configuration)' == 'Release'">Release</GodotApiConfiguration>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release' or '$(Configuration)' == 'ExportRelease'">

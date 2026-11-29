@@ -62,16 +62,21 @@ Vagrant owns its pacing and lens rules and decides when to return the camera
 to gameplay or carry it across a chained event.
 
 `FieldView` implements the host interface and resolves camera actor and bone
-identifiers at presentation time. Screen and picture commands also bind at load. The interpreter computes each
-credits wipe's row boundaries when the script issues it. The renderer receives
-typed fades, echoes, filters, pictures and their timing. Actor and other field
-commands still use the Godot dictionary adapter.
+identifiers at presentation time. Screen and picture commands bind at load.
+The interpreter computes each credits wipe's row boundaries when the script
+issues it. The renderer receives typed fades, echoes, filters and pictures.
+
+Shared actor commands cover motion, animation, shaping, rim colour and waits.
+Vagrant supplies the authored actor selector, timing and floor-placement
+instruction. The host looks up the live actor, room floor and animation clip.
+For a scripted room change, the interpreter queues a typed destination and
+awaits the host's load acknowledgement when the event continues across it.
 
 The matching wol-engine source revision is
-`bace76dac5aed9ef0eaa325d12ddc33a5ebb57ec` on `refactor/portable-flow-runtime`.
-During development, use the SDK from that source with both properties below.
-The default build and preview CI need the qualified SDK vendored. The current
-vendored SDK predates the portable flow and field command contracts.
+`d589563a04ed885fa18f7fc15b856cdb6801d900` on `refactor/portable-flow-runtime`.
+Use a locally built SDK from that revision for development. The default build
+and preview CI use the checked-in SDK, which predates the portable flow and
+field command contracts.
 
 The current vendored SDK contains `IAssetBackend`, `RiggedModel`, `GodotAssetBackend`
 and `RiggedModel3D` on all three desktop targets. `addons/wol_engine/VENDOR.json` records the qualified upstream release
@@ -80,12 +85,12 @@ and archive checksums; ordinary builds use these binaries directly.
 For future contract changes, qualify and publish the engine change, then vendor
 its three desktop SDKs with the existing release tool before merging/releasing
 the consumer. Do not relabel old SDK binaries or edit their provenance manifests.
-During development, an unpacked new SDK can be selected with both
-`WolEngineSdkRoot` and `WolEngineCoreRoot`:
+During development, set `WolEngineSdkRoot` to the local SDK directory. Its
+`portable/` subdirectory supplies the matching Core assembly:
 
 ```sh
-dotnet build -m:1 -p:WolEngineSdkRoot=/path/to/sdk -p:WolEngineCoreRoot=/path/to/sdk/portable
-dotnet run --project tests/gameplay/GameplayContracts.csproj -p:WolEngineCoreRoot=/path/to/sdk/portable
+dotnet build -m:1 -p:WolEngineSdkRoot=/path/to/sdk
+dotnet run --project tests/gameplay/GameplayContracts.csproj -p:WolEngineSdkRoot=/path/to/sdk
 godot-dotnet --headless --path . res://tests/animation_script_contracts.tscn
 # Compile the scripts from the player's verified disc image.
 godot-dotnet --headless --path . res://tests/event_contracts.tscn -- --disc=/path/to/disc.cue
@@ -122,8 +127,7 @@ They do not need a universal game class or title-specific code inside wol-engine
    timing already live in the portable gameplay library.
 2. Separate authoritative actors, battle rules, movement and event state from
    `scenes/field` presentation. The field interpreter now owns the event control
-   path. Typed actor, dialogue and audio commands will let the renderer
-   consume game data directly.
+   path. Continue with actor lifecycle, dialogue and audio commands.
 3. Move reusable settings, audio output, camera/UI drawing and remaining Godot
    scene composition into engine owners. Keep the choices, layouts and other game
    information in Vagrant as typed data.
