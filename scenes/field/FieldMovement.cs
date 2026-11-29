@@ -937,27 +937,8 @@ public sealed partial class FieldBattle
     /// </summary>
     private void StepTwist(Combatant enemy)
     {
-        var m = enemy.Mind!;
-        if (!m.Twists) return;
-        int ty = 0, tp = 0;
-        if (m.TwistMode == -2 && m.Twist == 0 && m.Pitch == 0) { enemy.Actor.HeldYaw = null; return; }
-        if (m.TwistMode != -2)
-        {
-            int a = Pose(enemy);
-            if (a >= 100) a -= 100;
-            bool shown = m.Airborne ? a is >= 8 and <= 34 : a is 0 or 1 or 6 or 13 or 14 or 17 or 18;
-            if (shown)
-            {
-                (tp, ty) = m.TwistMode == -3 ? (m.PitchTarget, m.TwistTarget - ((int)MathF.Round(enemy.Actor.Facing) & 0xFFF)) : (m.PitchTarget, m.TwistTarget);
-                static int Within(int v) { v = (short)v; v = v >= 2048 ? v - 4096 : v < -2048 ? v + 4096 : v; return Math.Clamp(v, -800, 800); }
-                ty = Within(ty);
-                tp = Within(tp);
-            }
-        }
-        int r = m.TwistRate;
-        m.Twist += Math.Clamp(ty - m.Twist, -r, r);
-        m.Pitch += Math.Clamp(tp - m.Pitch, -r, r);
-        enemy.Actor.HeldYaw = m.Twist == 0 ? null : m.Twist;
+        var (update, heldYaw) = enemy.Mind!.StepTwist(Pose(enemy), enemy.Actor.Facing);
+        if (update) enemy.Actor.HeldYaw = heldYaw;
     }
 
     /// <summary>The animation an enemy's body plays now (body +0x5b8), -1 for none.</summary>

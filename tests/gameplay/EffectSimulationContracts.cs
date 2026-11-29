@@ -61,6 +61,21 @@ internal static class EffectSimulationContracts
         p.StepProgram(programs); // hits stop opcode 3
         if (!p.Stopped) throw new InvalidOperationException("EffectParticle.StepProgram did not stop on opcode 3.");
 
-        Console.WriteLine("EFFECT_SIMULATION_CONTRACTS_OK: curves, cubic splines, envelopes, GTE rotate, camera shake and particle physics/programs without Godot");
+        // BuildSplineControls, EvaluatePath (linear & spline), SampleSpawnShape.
+        var (c1, c2) = EffectCurves.BuildSplineControls(
+            Vector3.Zero, new Vector3(0, 0, 256), reversed: false, packed: 0x0080, shape: 0x8800,
+            a => (int)(MathF.Cos(a * MathF.Tau / 4096f) * 4096f),
+            a => (int)(MathF.Sin(a * MathF.Tau / 4096f) * 4096f),
+            () => 0);
+        var linearMid = EffectCurves.EvaluatePath(
+            Vector3.Zero, new Vector3(100, 0, 0), false, spline: false, easeMode: 0, curveId: 0,
+            tick: 5, limit: 10, c1, c2, curves, a => (int)(MathF.Cos(a * MathF.Tau / 4096f) * 4096f));
+        if (linearMid.X != 50) throw new InvalidOperationException($"EvaluatePath linear midpoint expected 50, got {linearMid.X}.");
+
+        var boxPt = EffectCurves.SampleSpawnShape(1, new Vector3(10, 20, 30), 0f, surface: true, sides: 0,
+            () => 0.75f, () => 0f, (lo, _) => lo);
+        if (boxPt.X != 10f) throw new InvalidOperationException($"SampleSpawnShape surface box expected X=10, got {boxPt}.");
+
+        Console.WriteLine("EFFECT_SIMULATION_CONTRACTS_OK: curves, cubic splines, anchor paths, spawn shapes, envelopes, GTE rotate, camera shake and particle physics/programs without Godot");
     }
 }

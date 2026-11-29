@@ -61,6 +61,117 @@ public static class EffectCurves
         var ry = Vector3.Transform(rz, Quaternion.CreateFromAxisAngle(Vector3.UnitY, Unit(angles.Y)));
         return Vector3.Transform(ry, Quaternion.CreateFromAxisAngle(Vector3.UnitX, Unit(angles.X)));
     }
+
+    /// <summary>Builds the two cubic spline control points for an effect anchor path (0x800D0548).</summary>
+    public static (Vector3 Control1, Vector3 Control2) BuildSplineControls(
+        Vector3 from, Vector3 to, bool reversed, int packed, int shape,
+        Func<int, int> cos, Func<int, int> sin, Func<int> rand15)
+    {
+        static Vector3 Trunc(Vector3 p) => new((int)p.X, (int)p.Y, (int)p.Z);
+        var start = Trunc(reversed ? to : from);
+        var end = Trunc(reversed ? from : to);
+        var span = end - start;
+        int distance = (int)Math.Sqrt((double)span.X * span.X + (double)span.Y * span.Y + (double)span.Z * span.Z);
+        int along1 = (short)((((shape >> 8) & 15) - 8) * distance / 8);
+        int along2 = (short)((distance & 0xFFFF) + (((shape >> 12) & 15) - 8) * distance / 8);
+        int radius1 = (packed >> 3) & 0x1E0, radius2 = radius1, radiusJitter = (packed >> 12) << 5;
+        if ((packed & 0xF000) != 0) { radius1 += rand15() % radiusJitter; radius2 += rand15() % radiusJitter; }
+        int angle1 = (shape & 15) << 8, angle2 = angle1, angleJitter = (shape << 4) & 0xF00;
+        if ((shape & 0xF0) != 0) { angle1 += rand15() % angleJitter; angle2 += rand15() % angleJitter; }
+        var z = span.LengthSquared() > 0 ? Vector3.Normalize(span) : Vector3.Zero;
+        var x = Vector3.Cross(z, new Vector3(0, -1, 0));
+        x = x.LengthSquared() > 0 ? Vector3.Normalize(x) : Vector3.Zero;
+        var y = Vector3.Cross(x, z);
+        y = y.LengthSquared() > 0 ? Vector3.Normalize(y) : Vector3.Zero;
+        Vector3 Placed(int angle, int radius, int along)
+        {
+            int across = (short)(cos(angle) * radius >> 12), up = (short)(sin(angle) * radius >> 12);
+            var point = start + x * across + y * up + z * along;
+            return new Vector3(MathF.Floor(point.X), MathF.Floor(point.Y), MathF.Floor(point.Z));
+        }
+        return (Placed(angle1, radius1, along1), Placed(angle2, radius2, along2));
+    }
+
+    /// <summary>Evaluates an anchor's linear or cubic spline path at <paramref name="tick"/> (0x800D0548).</summary>
+    public static Vector3 EvaluatePath(
+        Vector3 from, Vector3 to, bool reversed, bool spline, int easeMode, int curveId,
+        int tick, int limit, Vector3 control1, Vector3 control2,
+        IReadOnlyList<int[]> curves, Func<int, int> cos)
+    {
+        static Vector3 Trunc(Vector3 p) => new((int)p.X, (int)p.Y, (int)p.Z);
+        var start = Trunc(reversed ? to : from);
+        var end = Trunc(reversed ? from : to);
+        if (spline)
+        {
+            int u = easeMode switch
+            {
+                1 => -cos((tick << 11) / limit) * 3 / 2 + 2048,
+                2 => Sample(curves, curveId + 1, tick) * 96 - 4096,
+                _ => (3 * tick << 12) / limit - 4096,
+            };
+            return new Vector3(
+                Cubic((int)start.X, (int)control1.X, (int)control2.X, (int)end.X, u),
+                Cubic((int)start.Y, (int)control1.Y, (int)control2.Y, (int)end.Y, u),
+                Cubic((int)start.Z, (int)control1.Z, (int)control2.Z, (int)end.Z, u));
+        }
+        int w = easeMode switch
+        {
+            1 => 4096 - cos((tick << 11) / limit),
+            2 => Sample(curves, curveId + 1, tick) << 6,
+            3 => 0,
+            _ => (tick << 13) / limit,
+        };
+        return Ease(start, end, w);
+    }
+
+    /// <summary>Samples an emitter spawn shape: ellipsoid (0), box (1), cone (2), cylinder (3), disc (4), square (5), polygon (6).</summary>
+    public static Vector3 SampleSpawnShape(
+        int shape, Vector3 extent, float inner, bool surface, int sides,
+        Func<float> randUnit, Func<float> randNormal, Func<int, int, int> randIntRange)
+    {
+        float RandRange(float a, float b) => a == b ? a : Math.Min(a, b) + randUnit() * Math.Abs(b - a);
+        float Radius() => surface ? 1f : RandRange(inner, 1f);
+        switch (shape)
+        {
+            case 0:
+            {
+                var d = new Vector3(randNormal(), randNormal(), randNormal());
+                d = d.LengthSquared() > 0 ? Vector3.Normalize(d) : Vector3.UnitY;
+                return d * extent * Radius();
+            }
+            case 1:
+            {
+                float px = RandRange(-1, 1), py = RandRange(-1, 1), pz = RandRange(-1, 1);
+                if (surface)
+                {
+                    int axis = randIntRange(0, 2);
+                    float edge = randUnit() < 0.5f ? -1f : 1f;
+                    if (axis == 0) px = edge;
+                    else if (axis == 1) py = edge;
+                    else pz = edge;
+                }
+                return new Vector3(px, py, pz) * extent;
+            }
+            case 2:
+            {
+                float y = MathF.Sqrt(randUnit()), angle = randUnit() * MathF.Tau, r = y * Radius();
+                return new Vector3(MathF.Cos(angle) * r * extent.X, y * extent.Y, MathF.Sin(angle) * r * extent.Z);
+            }
+            case 3:
+            {
+                float angle = randUnit() * MathF.Tau, r = Radius();
+                return new Vector3(MathF.Cos(angle) * r * extent.X, randUnit() * extent.Y, MathF.Sin(angle) * r * extent.Z);
+            }
+            case 5:
+                return new Vector3(RandRange(-extent.X, extent.X), 0, RandRange(-extent.Z, extent.Z));
+            default:
+            {
+                float angle = shape == 6 && sides > 0 ? randIntRange(0, sides - 1) * MathF.Tau / sides : randUnit() * MathF.Tau;
+                float r = Radius();
+                return new Vector3(MathF.Cos(angle) * r * extent.X, 0, MathF.Sin(angle) * r * extent.Z);
+            }
+        }
+    }
 }
 
 /// <summary>

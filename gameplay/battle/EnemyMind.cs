@@ -351,6 +351,30 @@ public sealed class EnemyMind
         (TwistMode, PitchTarget, TwistTarget, TwistRate) = (mode, pitch, twist, rate);
     }
 
+    /// <summary>Advances upper-body twist/pitch by one frame; returns whether HeldYaw should be updated and its value.</summary>
+    public (bool Update, int? HeldYaw) StepTwist(int pose, float currentFacing)
+    {
+        if (!Twists) return (false, null);
+        int ty = 0, tp = 0;
+        if (TwistMode == -2 && Twist == 0 && Pitch == 0) return (true, null);
+        if (TwistMode != -2)
+        {
+            int a = pose >= 100 ? pose - 100 : pose;
+            bool shown = Airborne ? a is >= 8 and <= 34 : a is 0 or 1 or 6 or 13 or 14 or 17 or 18;
+            if (shown)
+            {
+                (tp, ty) = TwistMode == -3 ? (PitchTarget, TwistTarget - ((int)MathF.Round(currentFacing) & 0xFFF)) : (PitchTarget, TwistTarget);
+                static int Within(int v) { v = (short)v; v = v >= 2048 ? v - 4096 : v < -2048 ? v + 4096 : v; return Math.Clamp(v, -800, 800); }
+                ty = Within(ty);
+                tp = Within(tp);
+            }
+        }
+        int r = TwistRate;
+        Twist += Math.Clamp(ty - Twist, -r, r);
+        Pitch += Math.Clamp(tp - Pitch, -r, r);
+        return (true, Twist == 0 ? null : Twist);
+    }
+
     /// <summary>
     /// Arms a body turn (BATTLE.PRG 0x800aa984) and returns the new facing (changed immediately when frames == 0).
     /// </summary>

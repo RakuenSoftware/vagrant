@@ -745,69 +745,21 @@ public sealed partial class FieldEffect : Node3D
     /// </summary>
     private void Shape(Anchor anchor, int packed, int shape)
     {
-        Vector3 start = Truncated(anchor.Reversed ? anchor.To : anchor.From), end = Truncated(anchor.Reversed ? anchor.From : anchor.To);
-        var span = end - start;
-        int distance = (int)Math.Sqrt((double)span.X * span.X + (double)span.Y * span.Y + (double)span.Z * span.Z);
-        int along1 = (short)((((shape >> 8) & 15) - 8) * distance / 8), along2 = (short)((distance & 0xFFFF) + (((shape >> 12) & 15) - 8) * distance / 8);
-        int radius1 = (packed >> 3) & 0x1E0, radius2 = radius1, radiusJitter = (packed >> 12) << 5;
-        if ((packed & 0xF000) != 0) { radius1 += Rand() % radiusJitter; radius2 += Rand() % radiusJitter; }
-        int angle1 = (shape & 15) << 8, angle2 = angle1, angleJitter = (shape << 4) & 0xF00;
-        if ((shape & 0xF0) != 0) { angle1 += Rand() % angleJitter; angle2 += Rand() % angleJitter; }
-        var z = span.LengthSquared() > 0 ? span.Normalized() : Vector3.Zero;
-        var x = z.Cross(new Vector3(0, -1, 0));
-        x = x.LengthSquared() > 0 ? x.Normalized() : Vector3.Zero;
-        var y = x.Cross(z);
-        y = y.LengthSquared() > 0 ? y.Normalized() : Vector3.Zero;
-        Vector3 Placed(int angle, int radius, int along)
-        {
-            int across = (short)(Content.Cos(angle) * radius >> 12), up = (short)(Content.Sin(angle) * radius >> 12);
-            var point = start + x * across + y * up + z * along;
-            return new Vector3(Mathf.Floor(point.X), Mathf.Floor(point.Y), Mathf.Floor(point.Z));
-        }
-        anchor.Control1 = Placed(angle1, radius1, along1);
-        anchor.Control2 = Placed(angle2, radius2, along2);
+        var (c1, c2) = EffectCurves.BuildSplineControls(
+            ToNumerics(anchor.From), ToNumerics(anchor.To), anchor.Reversed, packed, shape,
+            Content.Cos, Content.Sin, Rand);
+        anchor.Control1 = ToGodot(c1);
+        anchor.Control2 = ToGodot(c2);
     }
 
     /// <summary>The executable's rand (0x80026EC4): 0 to 32767.</summary>
     private int Rand() => _random.RandiRange(0, 32767);
 
-    private static Vector3 Truncated(Vector3 point) => new((int)point.X, (int)point.Y, (int)point.Z);
-
-    /// <summary>
-    /// Where an anchor's path stands at its tick (0x800D0548), in whole map units. A line (0x800D01E4) eases from start
-    /// to end by a weight over 8192: the tick over the length (0), 4096 less the cosine of the tick over the length as
-    /// a half turn (1), or the anchor's curve (its byte 5 plus 1) at the tick times 64 (2). A spline (0x800D037C) runs
-    /// a cubic through start, the two control points and end at -4096, 0, 4096 and 8192 (0x800D1390), its parameter
-    /// three times the tick over the length less 4096 (0), 2048 less one and a half times the cosine (1), or the
-    /// curve times 96 less 4096 (2). No path on the disc uses mode 3, which leaves retail's weight unset.
-    /// </summary>
-    private Vector3 PathPoint(Anchor anchor)
-    {
-        Vector3 start = Truncated(anchor.Reversed ? anchor.To : anchor.From), end = Truncated(anchor.Reversed ? anchor.From : anchor.To);
-        if (anchor.Spline)
-        {
-            int u = anchor.Ease switch
-            {
-                1 => -Content.Cos((anchor.Tick << 11) / anchor.Limit) * 3 / 2 + 2048,
-                2 => Curve(anchor.Curve + 1, anchor.Tick) * 96 - 4096,
-                _ => (3 * anchor.Tick << 12) / anchor.Limit - 4096,
-            };
-            return new Vector3(Cubic((int)start.X, (int)anchor.Control1.X, (int)anchor.Control2.X, (int)end.X, u),
-                Cubic((int)start.Y, (int)anchor.Control1.Y, (int)anchor.Control2.Y, (int)end.Y, u),
-                Cubic((int)start.Z, (int)anchor.Control1.Z, (int)anchor.Control2.Z, (int)end.Z, u));
-        }
-        int w = anchor.Ease switch
-        {
-            1 => 4096 - Content.Cos((anchor.Tick << 11) / anchor.Limit),
-            2 => Curve(anchor.Curve + 1, anchor.Tick) << 6,
-            3 => 0,
-            _ => (anchor.Tick << 13) / anchor.Limit,
-        };
-        return Ease(start, end, w);
-    }
-
-    /// <summary>The cubic through four points at -4096, 0, 4096 and 8192 (0x800D1390), in retail's 32-bit integer steps.</summary>
-    private static int Cubic(int p0, int p1, int p2, int p3, int u) => EffectCurves.Cubic(p0, p1, p2, p3, u);
+    private Vector3 PathPoint(Anchor anchor) =>
+        ToGodot(EffectCurves.EvaluatePath(
+            ToNumerics(anchor.From), ToNumerics(anchor.To), anchor.Reversed, anchor.Spline,
+            anchor.Ease, anchor.Curve, anchor.Tick, anchor.Limit,
+            ToNumerics(anchor.Control1), ToNumerics(anchor.Control2), _curves, Content.Cos));
 
     private void UpdateAnchors(Instance instance)
     {
@@ -919,42 +871,9 @@ public sealed partial class FieldEffect : Node3D
     private static Vector3 Rotate(Vector3 v, Vector3 angles) => ToGodot(EffectCurves.Rotate(ToNumerics(v), ToNumerics(angles)));
 
     /// <summary>The spawn shapes (flags bits 3 to 5): an ellipsoid, a box, a cone along +y, a cylinder, a disc, a square, a polygon.</summary>
-    private Vector3 Shape(int shape, Vector3 extent, float inner, bool surface, int sides, int points)
-    {
-        float Radius() => surface ? 1 : Rand(inner, 1);
-        switch (shape)
-        {
-            case 0:
-            {
-                var d = new Vector3(_random.Randfn(), _random.Randfn(), _random.Randfn());
-                d = d.LengthSquared() > 0 ? d.Normalized() : Vector3.Up;
-                return d * extent * Radius();
-            }
-            case 1:
-            {
-                var p = new Vector3(Rand(-1, 1), Rand(-1, 1), Rand(-1, 1));
-                if (surface) { int axis = _random.RandiRange(0, 2); p[axis] = _random.Randf() < 0.5f ? -1 : 1; }
-                return p * extent;
-            }
-            case 2:
-            {
-                float y = Mathf.Sqrt(_random.Randf()), angle = _random.Randf() * Mathf.Tau, r = y * Radius();
-                return new Vector3(Mathf.Cos(angle) * r * extent.X, y * extent.Y, Mathf.Sin(angle) * r * extent.Z);
-            }
-            case 3:
-            {
-                float angle = _random.Randf() * Mathf.Tau, r = Radius();
-                return new Vector3(Mathf.Cos(angle) * r * extent.X, _random.Randf() * extent.Y, Mathf.Sin(angle) * r * extent.Z);
-            }
-            case 5:
-                return new Vector3(Rand(-extent.X, extent.X), 0, Rand(-extent.Z, extent.Z));
-            default:
-            {
-                float angle = shape == 6 && sides > 0 ? _random.RandiRange(0, sides - 1) * Mathf.Tau / sides : _random.Randf() * Mathf.Tau, r = Radius();
-                return new Vector3(Mathf.Cos(angle) * r * extent.X, 0, Mathf.Sin(angle) * r * extent.Z);
-            }
-        }
-    }
+    private Vector3 Shape(int shape, Vector3 extent, float inner, bool surface, int sides, int points) =>
+        ToGodot(EffectCurves.SampleSpawnShape(shape, ToNumerics(extent), inner, surface, sides,
+            _random.Randf, () => _random.Randfn(), _random.RandiRange));
 
     /// <summary>
     /// The particle tick (0x800D4C18): physics (velocity damped by drag over mass, plus force and gravity; force grows
