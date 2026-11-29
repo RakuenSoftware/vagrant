@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using Wol.Games.Vagrant.Battle;
 using Wol.Games.Vagrant.Installation;
 using Wol.Games.Vagrant.Runtime;
@@ -29,6 +30,11 @@ internal static class BattlePlannerContracts
         public int Cos(int angle) => (int)MathF.Round(MathF.Cos(angle * (MathF.PI * 2f) / 4096f) * 4096f);
         public int Root(long value) => value <= 0 ? 0 : (int)Math.Sqrt(value);
         public int Angle(int dx, int dz) => (int)MathF.Round(MathF.Atan2(dx, dz) * 4096f / (MathF.PI * 2f)) & 0xFFF;
+        public (int X, int Y, int Z) Normalise(int dx, int dy, int dz)
+        {
+            double len = Math.Sqrt((double)dx * dx + (double)dy * dy + (double)dz * dz);
+            return len == 0 ? (0, 0, 0) : ((int)Math.Round(dx * 4096 / len), (int)Math.Round(dy * 4096 / len), (int)Math.Round(dz * 4096 / len));
+        }
     }
 
     public static void Check()
@@ -183,6 +189,33 @@ internal static class BattlePlannerContracts
         if (bossAi.OnPlanned(boss, 4) != 5)
             throw new InvalidOperationException("FinalFormBoss.OnPlanned did not advance swoopVar 4 -> 5 after dive.");
 
-        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens, reactions and FinalFormBoss without Godot");
+        // Perception, 16-step nav.Clear, and NearestSpot.
+        var nav = new BattleNavGrid();
+        nav.Survey(8, 8, (_, _) => 0L, (_, _) => 0, (_, _) => 0, Array.Empty<(int, int, int, int, int)>(), false, null, null, 0);
+        if (!nav.Clear(new Vector3(64, 0, 64), 128, new Vector3(320, 0, 64), 128))
+            throw new InvalidOperationException("BattleNavGrid.Clear reported blocked across flat floor.");
+        enemy.Mind.Tile = (1, 1);
+        enemy.Mind.SightSquared = 0x100000;
+        enemy.Mind.ConeCosine = -4096;
+        enemy.Mind.Head = 128;
+        enemy.Mind.Height = -64;
+        var posMap = new Dictionary<BattleFighter, Vector3>
+        {
+            [enemy] = new Vector3(192, 0, 192),
+            [ashley] = new Vector3(320, 0, 192),
+        };
+        planner.Perceive(enemy, ashley, new[] { ashley, enemy }, nav,
+            f => posMap[f], f => posMap[f], _ => 0f, f => ((int)(posMap[f].X / 128), (int)(posMap[f].Z / 128)), (_, _) => false);
+        if ((enemy.Mind.Relations[0] & 1) == 0 || (enemy.Mind.Relations[0] >> 31 & 1) == 0)
+            throw new InvalidOperationException("Perceive did not mark visible target in sight/cone as seen and targetable.");
+
+        // NearestSpot picks closer active spot (bit 15 set).
+        int spotNear = 0x8000 | (2 << 5) | 2;
+        int spotFar = 0x8000 | (7 << 5) | 7;
+        BattlePlanner.NearestSpot(enemy.Mind, posMap[enemy], new[] { spotFar, spotNear }, nav);
+        if (enemy.Mind.Spot != (2, 2))
+            throw new InvalidOperationException($"NearestSpot picked {enemy.Mind.Spot} instead of (2, 2).");
+
+        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens, reactions, perception and FinalFormBoss without Godot");
     }
 }

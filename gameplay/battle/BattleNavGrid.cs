@@ -143,6 +143,24 @@ public sealed class BattleNavGrid
     /// <summary>Raw floor word at grid index (0..1023).</summary>
     public ushort FloorWordAtIndex(int index) => _floors[index & 1023];
 
+    /// <summary>
+    /// 16-step line-of-sight height test against the navigation floor grid (BATTLE.PRG 0x800e44e8 / 0x800e4478):
+    /// returns true if every step stays above the tile floor (filled pits treated as floor 0).
+    /// </summary>
+    public bool Clear(System.Numerics.Vector3 p, int hp, System.Numerics.Vector3 q, int hq)
+    {
+        int px = (int)p.X & 0xFFFF, py = (int)p.Y - hp, pz = (short)(int)p.Z;
+        int sx = (((int)q.X & 0xFFFF) - px) >> 4, sy = ((int)q.Y - hq - py) >> 4, sz = ((short)(int)q.Z - pz) >> 4;
+        for (int i = 0; i < 16; i++)
+        {
+            px += sx; py += sy; pz += sz;
+            int v = FloorWordAtIndex((pz >> 7) * 32 + (px >> 7));
+            int floor = (v & 0x2000) != 0 ? 0 : ((v << 22 >> 16) - ((v & 0x1C00) >> 3)) << 17 >> 17;
+            if (py >= floor) return false;
+        }
+        return true;
+    }
+
     /// <summary>A tile's floor before its sign is kept to 15 bits (BATTLE.PRG 0x800e4320): negative where it has none.</summary>
     public int RawFloor((int X, int Z) t)
     {

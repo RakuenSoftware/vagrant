@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using Wol.Games.Vagrant.Runtime;
 
 namespace Wol.Games.Vagrant.Battle;
@@ -18,6 +19,7 @@ public interface IBattlePlannerRules : IBattleRules
     int Cos(int angle);
     int Root(long value);
     int Angle(int dx, int dz);
+    (int X, int Y, int Z) Normalise(int dx, int dy, int dz);
 }
 
 /// <summary>
@@ -690,5 +692,125 @@ public sealed class BattlePlanner
             if (s.Mind != null) Heed(s, caster, action, target, targetHpBefore, fighters, ashley, onAshleyHurtTarget);
         foreach (var s in fighters)
             if (s.Mind != null) TakeSides(s, fighters, ashley);
+    }
+
+    /// <summary>Squared distance between two points with 16-bit signed deltas (BATTLE.PRG 0x800e4624).</summary>
+    public static uint Distance(Vector3 a, int ha, Vector3 b, int hb)
+    {
+        long dx = (short)((int)a.X - (int)b.X);
+        long dy = (short)((int)a.Y + ha - ((int)b.Y + hb));
+        long dz = (short)((int)a.Z - (int)b.Z);
+        return (uint)(dx * dx + dy * dy + dz * dz);
+    }
+
+    /// <summary>Cosine (-4096..4096) between an actor's facing+twist and the ground direction to <paramref name="point"/> (0x800e437c).</summary>
+    public int Cone(Vector3 selfPos, float selfFacing, int selfTwist, Vector3 point, uint d2)
+    {
+        if (d2 == 0) return 4096;
+        int a = (3072 - (short)((int)selfFacing + selfTwist)) & 0xFFF;
+        int along = _field.Cos(a), across = _field.Sin(a);
+        var (nx, _, nz) = _field.Normalise((short)(int)point.X - (short)(int)selfPos.X, 0, (short)(int)point.Z - (short)(int)selfPos.Z);
+        return Math.Clamp((nx * along + nz * across) >> 12, -4096, 4096);
+    }
+
+    /// <summary>Updates how <paramref name="self"/> perceives <paramref name="other"/> (BATTLE.PRG 0x800d87e8).</summary>
+    public void Perceive<T>(
+        T self,
+        T other,
+        IReadOnlyList<T> fighters,
+        BattleNavGrid nav,
+        Func<T, Vector3> position,
+        Func<T, Vector3> origin,
+        Func<T, float> facing,
+        Func<T, (int X, int Z)> tileOf,
+        Func<int, int, bool> tilePerceived) where T : BattleFighter
+    {
+        var m = self.Mind!;
+        var om = other.Mind;
+        int o = other.Index;
+        var me = position(self);
+        var them = origin(other);
+        uint d2 = Distance(me, m.Height, them, om?.Height ?? -64);
+        m.Distances[o] = d2;
+        uint rel = m.Relations[o];
+        var theirs = tileOf(other);
+        if (theirs == m.Tile || other.Cube) rel |= 0x40000004;
+        else
+        {
+            m.Sightings = (m.Sightings + 1) & 0xFF;
+            if ((m.Sightings & 1) != 0) rel = nav.Clear(them, om?.Head ?? 128, me, m.Head) ? rel | 1u << 30 : rel & ~(1u << 30);
+            else rel = nav.Clear(them, om != null ? Math.Abs(om.Height) : 64, me, Math.Abs(m.Height)) ? rel | 4 : rel & ~4u;
+            if ((rel & 4) != 0) rel |= 1u << 30;
+        }
+        rel = Cone(me, facing(self), m.Twist, them, d2) >= m.ConeCosine ? rel | 8 : rel & ~8u;
+        if (ReferenceEquals(other, self)) rel = (rel | 0x21) & ~2u;
+        else
+        {
+            bool sighted = d2 <= m.SightSquared && (rel & 8) != 0 && (m.BlindSight || (rel >> 30 & 1) != 0);
+            uint memory = rel >> 15 & 0x1F;
+            if (memory != 0) { rel = rel & ~(0x1Fu << 15) | (memory - 1) << 15; sighted = true; }
+            bool was = (m.Relations[o] & 1) != 0;
+            rel = sighted ? rel | 1 : rel & ~1u;
+            rel = !sighted && was ? rel | 2 : rel & ~2u;
+            rel = sighted || d2 < m.HearingSquared && (rel >> 30 & 1) != 0 ? rel | 0x20 : rel & ~0x20u;
+        }
+        rel = tilePerceived(theirs.X, theirs.Z) || (rel & 1) != 0 ? rel | 1u << 31 : rel & ~(1u << 31);
+        int toward = _field.Angle((int)(them.X - me.X), (int)(them.Z - me.Z)), girth = om?.Radius ?? 63;
+        bool occluded = false;
+        foreach (var k in fighters)
+        {
+            if (ReferenceEquals(k, self) || ReferenceEquals(k, other) || k.Index >= 16 || d2 < m.Distances[k.Index]) continue;
+            var at = position(k);
+            int off = _field.Angle((int)(at.X - me.X), (int)(at.Z - me.Z)) - toward;
+            if (_field.Cos(off) < 0) continue;
+            if (Math.Abs((long)_field.Root(m.Distances[k.Index]) * _field.Sin(off) >> 12) < girth) { occluded = true; break; }
+        }
+        rel = occluded ? rel | 1u << 27 : rel & ~(1u << 27);
+        m.Relations[o] = rel;
+        if (ReferenceEquals(other, self) || om == null) return;
+        uint timer = rel >> 20 & 0x7F;
+        if (timer != 0)
+        {
+            rel = rel & ~(0x7Fu << 20) | --timer << 20;
+            if (timer == 0) rel = rel & ~0xC0u | (rel >> 28 & 3) << 6;
+        }
+        if (m.Forgets && (rel >> 6 & 3) == 3)
+        {
+            if ((rel & 1) != 0) rel &= ~(0x7Fu << 8);
+            else
+            {
+                uint unseen = ((rel >> 8) + 1) & 0x7F;
+                rel = rel & ~(0x7Fu << 8) | unseen << 8;
+                if (unseen > 120) rel = rel & ~0xC0u | 1u << 6;
+            }
+        }
+        m.Relations[o] = rel;
+    }
+
+    /// <summary>Picks the nearest active special spot for an enemy (BATTLE.PRG 0x800dd7cc).</summary>
+    public static void NearestSpot(EnemyMind m, Vector3 selfPos, int[] spots, BattleNavGrid nav)
+    {
+        uint least = uint.MaxValue;
+        foreach (int spot in spots)
+        {
+            if ((spot & 0x8000) == 0) continue;
+            int x = (spot & 31) * 128 + 64, z = (spot >> 5 & 31) * 128 + 64;
+            uint d = Distance(selfPos, 0, new Vector3(x, nav.FloorOf((x >> 7, z >> 7)), z), 0);
+            if (d >= least) continue;
+            least = d;
+            m.Spot = (spot & 31, spot >> 5 & 31);
+        }
+    }
+
+    /// <summary>Chooses an enemy's state (1 approach, 2 special spot) for its first planned move (0x800d9dd8).</summary>
+    public void Choose(BattleFighter c, Vector3 selfPos, int[] spots, BattleNavGrid nav)
+    {
+        var m = c.Mind!;
+        if (m.Behaviour != EnemyBehaviour.Patroller && m.UsesSpots && c.Plans.Count > 0 && (Measure(c, c.Plans[0]).Flags & 1) != 0)
+        {
+            m.State = 2;
+            NearestSpot(m, selfPos, spots, nav);
+        }
+        else m.State = 1;
     }
 }

@@ -276,125 +276,15 @@ public sealed partial class FieldBattle
 
     private static bool Same(byte[] ring) => ring[0] == ring[4] && ring[1] == ring[5] && ring[2] == ring[6] && ring[3] == ring[7];
 
-    /// <summary>
-    /// How one actor perceives another (BATTLE.PRG 0x800d87e8), into its relation word and distance for it: the squared
-    /// distance between their reference heights; the line of sight, every other call at eye height (bit 30) or at the
-    /// centre (bit 2, which gives bit 30 too), clear on one tile; inside its view cone (bit 3); seen (bit 0) within sight
-    /// in the cone with a line of sight (unless it needs none), or while its memory of being struck runs (bits 15-19);
-    /// just lost (bit 1); aware (bit 5) seen or within hearing with a line of sight; perceived for targeting (bit 31)
-    /// seen or on a tile everyone is perceived on; another actor no farther standing within the target's girth of the
-    /// line (bit 27); the overridden relation's timer (bits 20-26); and a foe unseen over 120 frames forgotten.
-    /// </summary>
-    private void Perceive(Combatant self, Combatant other, List<Combatant> fighters)
-    {
-        var m = self.Mind!;
-        var om = other.Mind;
-        int o = other.Index;
-        var me = self.Actor.Position;
-        var them = other.Origin;
-        uint d2 = Distance(me, m.Height, them, om?.Height ?? -64);
-        m.Distances[o] = d2;
-        uint rel = m.Relations[o];
-        var theirs = TileOf(other);
-        // A crate (one of the objects at 0x800f45e0) or one on its tile is always in its line of sight.
-        if (theirs == m.Tile || other.Cube) rel |= 0x40000004;
-        else
-        {
-            m.Sightings = (m.Sightings + 1) & 0xFF;
-            if ((m.Sightings & 1) != 0) rel = Clear(them, om?.Head ?? 128, me, m.Head) ? rel | 1u << 30 : rel & ~(1u << 30);
-            else rel = Clear(them, om != null ? Math.Abs(om.Height) : 64, me, Math.Abs(m.Height)) ? rel | 4 : rel & ~4u;
-            if ((rel & 4) != 0) rel |= 1u << 30;
-        }
-        rel = Cone(self, them, d2) >= m.ConeCosine ? rel | 8 : rel & ~8u;
-        if (other == self) rel = (rel | 0x21) & ~2u;
-        else
-        {
-            bool sighted = d2 <= m.SightSquared && (rel & 8) != 0 && (m.BlindSight || (rel >> 30 & 1) != 0);
-            uint memory = rel >> 15 & 0x1F;
-            if (memory != 0) { rel = rel & ~(0x1Fu << 15) | (memory - 1) << 15; sighted = true; }
-            bool was = (m.Relations[o] & 1) != 0;
-            rel = sighted ? rel | 1 : rel & ~1u;
-            rel = !sighted && was ? rel | 2 : rel & ~2u;
-            rel = sighted || d2 < m.HearingSquared && (rel >> 30 & 1) != 0 ? rel | 0x20 : rel & ~0x20u;
-        }
-        rel = _view.Perceived(theirs.X, theirs.Z) || (rel & 1) != 0 ? rel | 1u << 31 : rel & ~(1u << 31);
-        // Another actor no farther than the target (by what it last measured, 0 for one never perceived) in front of
-        // the line to it and within the target's girth of it stands in the line of fire.
-        int toward = Angle(them.X - me.X, them.Z - me.Z), girth = om?.Radius ?? 63;
-        bool occluded = false;
-        foreach (var k in fighters)
-        {
-            if (k == self || k == other || k.Index >= 16 || d2 < m.Distances[k.Index]) continue;
-            var at = k.Actor.Position;
-            int off = Angle(at.X - me.X, at.Z - me.Z) - toward;
-            if (Cos(off) < 0) continue;
-            if (Math.Abs((long)Root(m.Distances[k.Index]) * Sin(off) >> 12) < girth) { occluded = true; break; }
-        }
-        rel = occluded ? rel | 1u << 27 : rel & ~(1u << 27);
-        m.Relations[o] = rel;
-        if (other == self || om == null) return;
-        uint timer = rel >> 20 & 0x7F;
-        if (timer != 0)
-        {
-            rel = rel & ~(0x7Fu << 20) | --timer << 20;
-            if (timer == 0) rel = rel & ~0xC0u | (rel >> 28 & 3) << 6;
-        }
-        if (m.Forgets && (rel >> 6 & 3) == 3)
-        {
-            if ((rel & 1) != 0) rel &= ~(0x7Fu << 8);
-            else
-            {
-                uint unseen = ((rel >> 8) + 1) & 0x7F;
-                rel = rel & ~(0x7Fu << 8) | unseen << 8;
-                if (unseen > 120) rel = rel & ~0xC0u | 1u << 6;
-            }
-        }
-        m.Relations[o] = rel;
-    }
+    private void Perceive(Combatant self, Combatant other, List<Combatant> fighters) =>
+        _planner.Perceive(self, other, fighters, _nav,
+            f => ToNumerics(f.Actor.Position), f => ToNumerics(f.Origin), f => f.Actor.Facing, TileOf, _view.Perceived);
 
-    /// <summary>
-    /// How squarely an actor looks at a point (BATTLE.PRG 0x800e437c), 4096 dead ahead to -4096 behind: the cosine
-    /// between the way it looks and the ground offset to the point (normalised, 0x80041af4), 4096 at no distance. The
-    /// way it looks is its body's facing (body +0x26, the port's <see cref="EventActor.Facing"/>: both run 4096 a turn
-    /// with the ground direction (-sin h, -cos h)) turned by its upper body's twist (body +0x14, <see cref="Mind.Twist"/>); the
-    /// executable takes the cosine and sine of 3072 less it, which are that direction.
-    /// </summary>
-    private int Cone(Combatant self, Vector3 point, uint d2)
-    {
-        if (d2 == 0) return 4096;
-        int a = (3072 - (short)((int)self.Actor.Facing + self.Mind!.Twist)) & 0xFFF, along = Cos(a), across = Sin(a);
-        var me = self.Actor.Position;
-        var (nx, _, nz) = Normalise((short)(int)point.X - (short)(int)me.X, 0, (short)(int)point.Z - (short)(int)me.Z);
-        return Math.Clamp((nx * along + nz * across) >> 12, -4096, 4096);
-    }
+    private static uint Distance(Vector3 a, int ha, Vector3 b, int hb) =>
+        BattlePlanner.Distance(ToNumerics(a), ha, ToNumerics(b), hb);
 
-
-    /// <summary>The squared distance between two points at heights raised by their offsets (BATTLE.PRG 0x800e4624), each difference as a 16-bit value.</summary>
-    private static uint Distance(Vector3 a, int ha, Vector3 b, int hb)
-    {
-        long dx = (short)((int)a.X - (int)b.X), dy = (short)((int)a.Y + ha - ((int)b.Y + hb)), dz = (short)((int)a.Z - (int)b.Z);
-        return (uint)(dx * dx + dy * dy + dz * dz);
-    }
-
-    /// <summary>
-    /// Whether the line from one point (raised by <paramref name="hp"/>) to another (raised by <paramref name="hq"/>)
-    /// stays above the floor at each of its sixteen steps (BATTLE.PRG 0x800e44e8 and 0x800e4478): x is taken unsigned,
-    /// and each step's tile is read from the enemies' floors grid (<see cref="Survey"/>), a filled pit as floor 0 and
-    /// any other tile as its floor with its crates. The two points stand in the room, so every step's tile is on the grid.
-    /// </summary>
-    private bool Clear(Vector3 p, int hp, Vector3 q, int hq)
-    {
-        int px = (int)p.X & 0xFFFF, py = (int)p.Y - hp, pz = (short)(int)p.Z;
-        int sx = (((int)q.X & 0xFFFF) - px) >> 4, sy = ((int)q.Y - hq - py) >> 4, sz = ((short)(int)q.Z - pz) >> 4;
-        for (int i = 0; i < 16; i++)
-        {
-            px += sx; py += sy; pz += sz;
-            int v = _nav.FloorWordAtIndex((pz >> 7) * 32 + (px >> 7));
-            int floor = (v & 0x2000) != 0 ? 0 : ((v << 22 >> 16) - ((v & 0x1C00) >> 3)) << 17 >> 17;
-            if (py >= floor) return false;
-        }
-        return true;
-    }
+    private bool Clear(Vector3 p, int hp, Vector3 q, int hq) =>
+        _nav.Clear(ToNumerics(p), hp, ToNumerics(q), hq);
 
     /// <summary>
     /// The decision pass for an enemy (BATTLE.PRG 0x800daed0): one that skipped its tick decides nothing, unless it
@@ -639,41 +529,8 @@ public sealed partial class FieldBattle
         m.MemoryTargetTile = TileOf((Combatant)c.Plans[0].Target);
     }
 
-    /// <summary>
-    /// Chooses an enemy's state for its first planned move (BATTLE.PRG 0x800d9dd8): a patroller's is 1, approach its
-    /// target; one that uses special spots takes 2 for a long-reaching harmful move (its flag 1, <see cref="Measure"/>)
-    /// and picks the nearest spot (<see cref="NearestSpot"/>); any other 1.
-    /// </summary>
-    private void Choose(Combatant c)
-    {
-        var m = c.Mind!;
-        if (m.Behaviour != Behaviour.Patroller && m.UsesSpots && c.Plans.Count > 0 && (Measure(c, c.Plans[0]).Flags & 1) != 0)
-        {
-            m.State = 2;
-            NearestSpot(c);
-        }
-        else m.State = 1;
-    }
-
-    /// <summary>
-    /// The room's special spot nearest an enemy (BATTLE.PRG 0x800dd7cc): of the eight in use (bit 15), the one at the
-    /// least squared distance from its position to the tile's centre at its floor (the enemies' floors grid, which
-    /// BATTLE.PRG puts in place for this, 0x800e42d4: a filled pit at its fill), the first of equals; with none in use the spot stays.
-    /// </summary>
-    private void NearestSpot(Combatant c)
-    {
-        var m = c.Mind!;
-        uint least = uint.MaxValue;
-        foreach (int spot in Spots)
-        {
-            if ((spot & 0x8000) == 0) continue;
-            int x = (spot & 31) * 128 + 64, z = (spot >> 5 & 31) * 128 + 64;
-            uint d = Distance(c.Actor.Position, 0, new Vector3(x, FloorOf((x >> 7, z >> 7)), z), 0);
-            if (d >= least) continue;
-            least = d;
-            m.Spot = (spot & 31, spot >> 5 & 31);
-        }
-    }
+    private void Choose(Combatant c) => _planner.Choose(c, ToNumerics(c.Actor.Position), Spots, _nav);
+    private void NearestSpot(Combatant c) => BattlePlanner.NearestSpot(c.Mind!, ToNumerics(c.Actor.Position), Spots, _nav);
 
     /// <summary>The room's eight special spots ([0x800f58c8], room sub-section 5 at 0x440): tile x bits 0-4, z bits 5-9, bit 15 in use.</summary>
     private int[] Spots => _spots ??= Halfwords(_view.Document.GetValueOrDefault("special_spots", new Godot.Collections.Array()).AsGodotArray());

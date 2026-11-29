@@ -130,8 +130,9 @@ scripted-walk cloning, body turning/twisting, flyer pacing and detour steering
 state machine, `gameplay/battle/FinalFormBoss.cs` owns Guildenstern's final form
 orbit/swoop/dive boss AI state machine, while `gameplay/battle/BattlePlanner.cs`
 owns the BATTLE.PRG 3-pass enemy AI planner, scoring, reach/measure evaluator,
-faction relation/reaction/conversion rules, bearing/restore packing and token-telegraph
-rules over `IBattlePlannerRules` (implemented by `FieldContent`). `gameplay/field/RetailText.cs`
+perception/view-cone/occlusion/spot selection, faction relation/reaction/conversion
+rules, bearing/restore packing and token-telegraph rules over `IBattlePlannerRules`
+(implemented by `FieldContent`). `gameplay/field/RetailText.cs`
 owns retail string/number token substitution.
 `gameplay/battle/BattleHudState.cs` owns the 30 Hz field battle HUD state machine
 and layout rules (HP/MP/RISK bar lengths, limb health tiers, BATTLE MODE slide/pulse,
