@@ -31,6 +31,7 @@ ConditionsAndPaletteContracts.Check();
 PlayRecordContracts.Check();
 BattleContracts.Check();
 RoomTrapsAndActorContracts.Check();
+WorkshopRulesContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

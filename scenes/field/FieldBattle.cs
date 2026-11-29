@@ -390,11 +390,8 @@ public sealed partial class FieldBattle
         if (limb < c.Limbs.Count) c.Limbs[limb].Armour = gear;
     }
 
-    /// <summary>
-    /// Whether Unseal breaks a seal (BATTLE.PRG 0x8007f434): a roll under 100 beats the caster's risk plus 150, times
-    /// 100 over 256 (100 at most), and 20 more.
-    /// </summary>
-    public bool Unseals(Combatant caster) => _random.RandiRange(0, 99) < Math.Min(100, (caster.Risk + 150) * 100 / 256) + 20;
+    /// <summary>Whether Unseal breaks a seal (BATTLE.PRG 0x8007f434).</summary>
+    public bool Unseals(Combatant caster) => _resolver.Unseals(caster);
 
     /// <summary>Hit points as a percentage of the most, as the retail condition reads them; 0 for anyone not in battle.</summary>
     public int HitPointPercent(string id) =>
@@ -848,7 +845,8 @@ public sealed partial class FieldBattle
         bool chain = _attacker == Ashley && hits && !_victim.Dead && _victim.Hp > 0 && Array.Exists(ChainSlots, slot => slot != 0);
         bool defense = _victim == Ashley && Array.Exists(DefenseSlots, slot => slot != 0);
         if (!chain && !defense) return false;
-        int margin = Math.Max(2, 10 - _chain / 3), ticks = (_landAt - _frames) * 2;
+        int ticks = (_landAt - _frames) * 2;
+        var (margin, grade) = BattleResolver.GradeAbilityTiming(ticks, _chain);
         if (ticks == -2) _hud?.Cue(Ashley.Actor.Position - new Vector3(0, Crown(Ashley), 0), margin, Project);
         if (!_attempted)
         {
@@ -857,7 +855,6 @@ public sealed partial class FieldBattle
             {
                 if (slots[i] == 0 || !_pressed(SlotButtons[i])) continue;
                 _attempted = true;
-                int grade = ticks <= -margin ? 0 : ticks <= 0 ? 1 : ticks <= margin ? 2 : ticks <= margin * 2 ? 3 : 4;
                 LastGrade = grade;
                 Grades++;
                 _hud?.Timing(grade, _random.RandiRange(0, 7));
@@ -1569,22 +1566,7 @@ public sealed partial class FieldBattle
     private void Project(List<Combatant> fighters, int frames, ref int clock)
     {
         clock += frames;
-        int seconds = frames / 32 + frames / 512;
-        foreach (var c in fighters)
-        {
-            if (clock >= 2881) foreach (var limb in c.Limbs) limb.Hp = Math.Min(limb.Hp + 2, limb.MaxHp);
-            if (c.SlowingLimbs is { } pair && (pair.A < c.Limbs.Count && c.Limbs[pair.A].Hp >= 2 || pair.B < c.Limbs.Count && c.Limbs[pair.B].Hp >= 2)) c.Status &= ~0x10u;
-            if (frames / 120 > 0) c.Hp = Math.Min(c.Hp - 1 + frames / 120, c.MaxHp);
-            if (frames / 180 > 0) c.Mp = Math.Min(c.Mp - 1 + frames / 180, c.MaxMp);
-            if (c.Has(Poison)) c.Hp = Math.Max(0, c.Hp - seconds / _view.Content.Field.Status(StatusBit(Poison)).Period * (c.MaxHp * 5) / 100);
-            if (c.Has(Regen)) c.Hp = Math.Max(0, c.Hp + seconds / _view.Content.Field.Status(StatusBit(Regen)).Period * (c.MaxHp * 5) / 100);
-            // A group's statuses end once its timer, a status tick every 30 frames, is past the clock (0x800de2f4).
-            for (int group = 0; group < 5; group++)
-            {
-                uint mask = _view.Content.Field.StatusGroup(group);
-                if ((c.Status & mask) != 0 && c.Timers[group] * 30 <= clock) c.Status &= ~mask;
-            }
-        }
+        foreach (var c in fighters) c.ProjectForward(frames, clock, _view.Content.Field);
     }
 
     /// <summary>
@@ -2541,76 +2523,13 @@ public sealed partial class FieldBattle
         foreach (var c in new List<Combatant>(Combatants.Values))
         {
             if (clock % 30 != 0) break;
-            if (c.Dead || c.Cube) continue;
-            if (c.Hp != 0)
-            {
-                var limb = mending < c.Limbs.Count ? c.Limbs[mending] : null;
-                bool drawn = c == Ashley ? Drawn : c.Drawn;
-                if (drawn)
-                {
-                    if (clock % 120 == 0) c.Risk = Math.Max(0, c.Risk - 1);
-                    if (clock % 180 == 0)
-                    {
-                        c.Restore(1);
-                        c.Blade.Lose(1);
-                        c.Shield.Lose(1);
-                    }
-                    if (clock % 240 == 0) { c.Heal(1); if (limb != null) limb.Hp = Math.Min(limb.MaxHp, limb.Hp + 1); }
-                }
-                else
-                {
-                    if ((c.Status & 8) == 0 || clock % 120 == 0) c.Risk = Math.Max(0, c.Risk - 1);
-                    if (clock % 60 == 0) c.Restore(1);
-                    if (clock % 120 == 0) { c.Heal(1); if (limb != null) limb.Hp = Math.Min(limb.MaxHp, limb.Hp + 1); }
-                }
-                if (clock % 60 == 0) Tick(c);
-            }
-            if (clock % 60 == 0 && c.Hp == 0) Die(c);
+            c.StepRecovery(clock, mending, c == Ashley ? Drawn : c.Drawn, c == Ashley, _view.Content.Field, _resolver.Random, _resolver.Bell, out int poisonHarm, out bool died);
+            if (poisonHarm > 0) Number(c, poisonHarm.ToString());
+            if (died) Die(c);
         }
         clock = (clock + step) % 720;
         if (clock % 240 == 0) _view.Mending = (mending + 1) % 6;
         _view.BattleClock = clock;
-    }
-
-    /// <summary>
-    /// The status tick (BATTLE.PRG 0x80087ef4): each running group timer counts down, and at 0 its group's statuses end.
-    /// Poison's or regeneration's turn counts down too: poison then takes a twentieth of the hit points and 0 to 5 more
-    /// (at least 1; it can fell), every 2 ticks; regeneration gives a twentieth of the most less 2 and a bunched 0 to 4
-    /// (no least), and each limb an eighth of that, every 5. Slow ends once a slowing limb is above 1 hit point, and
-    /// Ashley's crippled-limb bits once their limb is.
-    /// </summary>
-    private void Tick(Combatant c)
-    {
-        var rules = _view.Content.Field;
-        for (int group = 0; group < 5; group++)
-        {
-            if (c.Timers[group] == 0 || --c.Timers[group] != 0) continue;
-            uint mask = rules.StatusGroup(group);
-            for (int bit = 0; bit < 32; bit++) if ((mask >> bit & 1) != 0) c.ClearStatus(bit, rules);
-        }
-        if (c.Timers[5] != 0 && --c.Timers[5] == 0)
-        {
-            if ((c.Status & 0x4000) != 0)
-            {
-                c.Timers[5] = rules.Status(14).Period;
-                int harm = c.Hp / 20 + _resolver.Random(6);
-                if (harm <= 0) harm = 1;
-                c.Hp = c.Hp < harm ? 0 : c.Hp - harm;
-                Number(c, harm.ToString());
-            }
-            else if ((c.Status & 0x20000) != 0)
-            {
-                c.Timers[5] = rules.Status(17).Period;
-                int amount = c.MaxHp / 20 - 2 + _resolver.Bell(5);
-                c.Hp = Math.Clamp(c.Hp + amount, 0, c.MaxHp);
-                foreach (var limb in c.Limbs) if (limb.MaxHp != 0) limb.Hp = Math.Clamp(limb.Hp + amount / 8, 0, limb.MaxHp);
-            }
-        }
-        int Hp(int limb) => limb >= 0 && limb < c.Limbs.Count ? c.Limbs[limb].Hp : 0;
-        if ((c.Status & 0x10) != 0 && c.SlowingLimbs is { } slowing && (Hp(slowing.A) >= 2 || Hp(slowing.B) >= 2)) c.ClearStatus(4, rules);
-        if (c != Ashley || c.SlowingLimbs is not { A: not 0 }) return;
-        for (int limb = 0; limb < 4; limb++)
-            if (Hp(limb) >= 2) c.ClearStatus(rules.CrippledBit(limb), rules);
     }
 
     private void ShowStatus()

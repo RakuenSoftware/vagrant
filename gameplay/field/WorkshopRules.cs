@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Collections.Generic;
+
+namespace Wol.Games.Vagrant.Field;
+
+/// <summary>
+/// Portable retail workshop and gadget-bag rules: bag categories/limits, Repair DP/PP cost, MENUC combining
+/// attribute/type mixing, and MAINMENU equipment class/affinity ranking.
+/// </summary>
+public static class WorkshopRules
+{
+    /// <summary>Retail bag limits per category: WEAPON, BLADE, GRIP, SHIELD, ARMOR, GEM, MISC.</summary>
+    public static readonly int[] BagLimits = { 8, 16, 16, 8, 16, 48, 64 };
+
+    /// <summary>Maps an inventory entry kind string to its bag category index (0..6).</summary>
+    public static int BagCategory(string kind) => kind switch
+    {
+        "weapon" or "weapons" => 0,
+        "blade" or "blades" => 1,
+        "grip" or "grips" => 2,
+        "shield" => 3,
+        "armour" => 4,
+        "gem" => 5,
+        _ => 6,
+    };
+
+    /// <summary>
+    /// Retail Repair (MENUC.PRG): restores DP to <paramref name="maxDp"/> at a cost of 1 PP per 100 DP restored
+    /// (clamped to 0). Returns whether any repair was needed.
+    /// </summary>
+    public static (int NewDp, int NewPp, bool Repaired) Repair(int dp, int maxDp, int pp)
+    {
+        if (dp >= maxDp) return (dp, pp, false);
+        return (maxDp, Math.Max(0, pp - (maxDp - dp) / 100), true);
+    }
+
+    /// <summary>
+    /// Mixes two pieces' type values (MENUC 0x8010b150): types 1..3 are the sum times a weight in tenths (the second
+    /// weight when both pieces' strongest type matches), clamped to [-100, 100]; type 0 stays the first piece's.
+    /// </summary>
+    public static int[] MixTypes(IReadOnlyList<int> a, IReadOnlyList<int> b, IReadOnlyList<int> weights)
+    {
+        int At(IReadOnlyList<int> list, int i) => i < list.Count ? list[i] : 0;
+        int topA = 1, topB = 1, bestA = -128, bestB = -128;
+        for (int i = 1; i < 4; i++)
+        {
+            if (At(a, i) > bestA) { bestA = At(a, i); topA = i; }
+            if (At(b, i) > bestB) { bestB = At(b, i); topB = i; }
+        }
+        int weight = weights[topA == topB ? 1 : 0];
+        var mixed = new int[4];
+        mixed[0] = At(a, 0);
+        for (int i = 1; i < 4; i++) mixed[i] = Math.Clamp((At(a, i) + At(b, i)) * weight / 10, -100, 100);
+        return mixed;
+    }
+
+    /// <summary>
+    /// Mixes two pieces' class or affinity values (MENUC 0x8010ae38): any value matching the pair's highest (or else
+    /// lowest) stays; the rest are their sum times the positional weight in tenths, clamped to [-100, 100].
+    /// </summary>
+    public static int[] MixAttributes(
+        IReadOnlyList<int> a,
+        IReadOnlyList<int> b,
+        int count,
+        IReadOnlyList<int> positions,
+        IReadOnlyList<int> weights)
+    {
+        int At(IReadOnlyList<int> list, int i) => i < list.Count ? list[i] : 0;
+        int highest = -128, lowest = 127, topA = 0, topB = 0, bestA = -128, bestB = -128;
+        for (int i = 0; i < count; i++)
+        {
+            if (At(a, i) > bestA) { bestA = At(a, i); topA = i; }
+            highest = Math.Max(highest, At(a, i));
+            lowest = Math.Min(lowest, At(a, i));
+        }
+        for (int i = 0; i < count; i++)
+        {
+            if (At(b, i) > bestB) { bestB = At(b, i); topB = i; }
+            highest = Math.Max(highest, At(b, i));
+            lowest = Math.Min(lowest, At(b, i));
+        }
+        int weight = weights[positions[topA * count + topB]];
+        int length = Math.Max(a.Count, count);
+        var mixed = new int[length];
+        for (int i = 0; i < length; i++)
+        {
+            if (i >= count) { mixed[i] = At(a, i); continue; }
+            int p = At(a, i), q = At(b, i);
+            if (p == highest || q == highest) mixed[i] = highest;
+            else if (p == lowest || q == lowest) mixed[i] = lowest;
+            else mixed[i] = Math.Clamp((p + q) * weight / 10, -100, 100);
+        }
+        return mixed;
+    }
+
+    /// <summary>
+    /// Ranks an equipment piece's 13 combined totals (6 classes + 7 affinities; MAINMENU 0x800fa598):
+    /// Rank is runner-up / 10 clamped to 0..10; Tier is 0 (&lt;50), 1 (50..94), or 2 (&gt;=95); Dominant is the highest index.
+    /// </summary>
+    public static (int Rank, int Tier, int Dominant) RankEquipment(ReadOnlySpan<int> totals)
+    {
+        int highest = int.MinValue, runnerUp = int.MinValue, which = 0;
+        for (int i = 0; i < totals.Length; i++)
+        {
+            if (totals[i] > highest) { runnerUp = highest; highest = totals[i]; which = i; }
+            else if (totals[i] > runnerUp) runnerUp = totals[i];
+        }
+        int rank = Math.Clamp(runnerUp / 10, 0, 10);
+        int tier = highest < 50 ? 0 : highest < 95 ? 1 : 2;
+        return (rank, tier, which);
+    }
+}

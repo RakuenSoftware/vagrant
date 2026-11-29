@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using Wol.Games.Vagrant.Field;
+
+internal static class WorkshopRulesContracts
+{
+    public static void Check()
+    {
+        // Bag categories and limits.
+        if (WorkshopRules.BagCategory("weapons") != 0 || WorkshopRules.BagCategory("blade") != 1
+            || WorkshopRules.BagCategory("grip") != 2 || WorkshopRules.BagCategory("shield") != 3
+            || WorkshopRules.BagCategory("armour") != 4 || WorkshopRules.BagCategory("gem") != 5
+            || WorkshopRules.BagCategory("item") != 6 || WorkshopRules.BagLimits[6] != 64)
+            throw new InvalidOperationException("Unexpected bag category mapping or limits.");
+
+        // Repair restores DP to max at 1 PP per 100 DP restored.
+        var (newDp, newPp, repaired) = WorkshopRules.Repair(1300, 2000, 70);
+        if (!repaired || newDp != 2000 || newPp != 63)
+            throw new InvalidOperationException($"Repair mismatch: dp={newDp}, pp={newPp}, repaired={repaired}.");
+        var (_, _, noop) = WorkshopRules.Repair(2000, 2000, 50);
+        if (noop) throw new InvalidOperationException("Full-DP piece should not report repaired.");
+
+        // MixTypes uses weight[1] when strongest type matches, weight[0] otherwise.
+        var sameTop = WorkshopRules.MixTypes(new[] { 5, 10, 20, 5 }, new[] { 9, 4, 30, 5 }, new[] { 6, 8 });
+        if (sameTop[0] != 5 || sameTop[1] != 11 || sameTop[2] != 40 || sameTop[3] != 8)
+            throw new InvalidOperationException($"MixTypes (same top) mismatch: [{string.Join(",", sameTop)}].");
+        var diffTop = WorkshopRules.MixTypes(new[] { 5, 30, 10, 5 }, new[] { 9, 4, 30, 5 }, new[] { 6, 8 });
+        if (diffTop[0] != 5 || diffTop[1] != 20 || diffTop[2] != 24 || diffTop[3] != 6)
+            throw new InvalidOperationException($"MixTypes (diff top) mismatch: [{string.Join(",", diffTop)}].");
+
+        // MixAttributes preserves highest/lowest and scales intermediate sums.
+        var positions = new int[36];
+        positions[0 * 6 + 1] = 1;
+        var mixed = WorkshopRules.MixAttributes(
+            new[] { 40, 10, 0, -20, 5, 5, 99 },
+            new[] { 10, 30, 0, 5, 5, 5, 77 },
+            count: 6,
+            positions: positions,
+            weights: new[] { 5, 6 });
+        if (mixed[0] != 40 || mixed[3] != -20 || mixed[1] != 24 || mixed[6] != 99)
+            throw new InvalidOperationException($"MixAttributes mismatch: [{string.Join(",", mixed)}].");
+
+        // Equipment class/affinity ranking.
+        var (rank, tier, dominant) = WorkshopRules.RankEquipment(new[] { 10, 65, 25, 0, 0, 0, 98, 0, 0, 0, 0, 0, 0 });
+        if (rank != 6 || tier != 2 || dominant != 6)
+            throw new InvalidOperationException($"RankEquipment mismatch: rank={rank}, tier={tier}, dominant={dominant}.");
+
+        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC mixing and MAINMENU ranking without Godot");
+    }
+}

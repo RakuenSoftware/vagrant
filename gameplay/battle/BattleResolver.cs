@@ -702,6 +702,23 @@ public sealed class BattleResolver
         }
     }
 
+    /// <summary>
+    /// Grades a chain or defense ability button press (BATTLE.PRG 0x80078AB4) in 60 Hz ticks relative to the hit:
+    /// 0 too fast, 1 fast, 2 in time, 3 slow, 4 too slow, against a margin of max(2, 10 - chain / 3).
+    /// </summary>
+    public static (int Margin, int Grade) GradeAbilityTiming(int ticks, int chain)
+    {
+        int margin = Math.Max(2, 10 - chain / 3);
+        int grade = ticks <= -margin ? 0 : ticks <= 0 ? 1 : ticks <= margin ? 2 : ticks <= margin * 2 ? 3 : 4;
+        return (margin, grade);
+    }
+
+    /// <summary>
+    /// Whether Unseal breaks a seal (BATTLE.PRG 0x8007f434): a roll under 100 beats the caster's risk plus 150,
+    /// times 100 over 256 (100 at most), and 20 more.
+    /// </summary>
+    public bool Unseals(BattleFighter caster) => Random(100) < Math.Min(100, (caster.Risk + 150) * 100 / 256) + 20;
+
     /// <summary>Pays an action's cost (BATTLE.PRG 0x8008574c). <paramref name="apply"/> charges it.</summary>
     public bool Pay(ActionRecord record, BattleFighter c, bool apply)
     {

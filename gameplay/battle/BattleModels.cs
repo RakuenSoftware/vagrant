@@ -307,6 +307,117 @@ public class BattleFighter
     public int EffectiveAgility => Changed(Agility, 9, 10);
 
     /// <summary>
+    /// Runs one recovery &amp; status tick at <paramref name="clock"/> (0..719, every 30 frames, BATTLE.PRG 0x800889d4):
+    /// RISK, MP, blade/shield PP, HP/limb mending, and every 60 frames <see cref="TickStatus"/> plus death check.
+    /// </summary>
+    public void StepRecovery(
+        int clock,
+        int mending,
+        bool drawn,
+        bool isAshley,
+        IBattleRules rules,
+        Func<int, int> random,
+        Func<int, int> bell,
+        out int poisonHarm,
+        out bool died)
+    {
+        poisonHarm = 0;
+        died = false;
+        if (clock % 30 != 0 || Dead || Cube) return;
+        if (Hp != 0)
+        {
+            var limb = mending >= 0 && mending < Limbs.Count ? Limbs[mending] : null;
+            if (drawn)
+            {
+                if (clock % 120 == 0) Risk = Math.Max(0, Risk - 1);
+                if (clock % 180 == 0)
+                {
+                    Restore(1);
+                    Blade.Lose(1);
+                    Shield.Lose(1);
+                }
+                if (clock % 240 == 0)
+                {
+                    Heal(1);
+                    if (limb != null) limb.Hp = Math.Min(limb.MaxHp, limb.Hp + 1);
+                }
+            }
+            else
+            {
+                if ((Status & 8) == 0 || clock % 120 == 0) Risk = Math.Max(0, Risk - 1);
+                if (clock % 60 == 0) Restore(1);
+                if (clock % 120 == 0)
+                {
+                    Heal(1);
+                    if (limb != null) limb.Hp = Math.Min(limb.MaxHp, limb.Hp + 1);
+                }
+            }
+            if (clock % 60 == 0) poisonHarm = TickStatus(isAshley, rules, random, bell);
+        }
+        if (clock % 60 == 0 && Hp == 0) died = true;
+    }
+
+    /// <summary>
+    /// The status tick (BATTLE.PRG 0x80087ef4): decrements group timers, runs poison/regeneration periods,
+    /// clears Slow when a slowing limb recovers above 1 HP, and clears Ashley's crippled-limb bits.
+    /// Returns poison damage dealt this tick (0 if none).
+    /// </summary>
+    public int TickStatus(bool isAshley, IBattleRules rules, Func<int, int> random, Func<int, int> bell)
+    {
+        int poisonHarm = 0;
+        for (int group = 0; group < 5; group++)
+        {
+            if (Timers[group] == 0 || --Timers[group] != 0) continue;
+            uint mask = rules.StatusGroup(group);
+            for (int bit = 0; bit < 32; bit++) if ((mask >> bit & 1) != 0) ClearStatus(bit, rules);
+        }
+        if (Timers[5] != 0 && --Timers[5] == 0)
+        {
+            if ((Status & 0x4000) != 0)
+            {
+                Timers[5] = rules.Status(14).Period;
+                int harm = Hp / 20 + random(6);
+                if (harm <= 0) harm = 1;
+                Hp = Hp < harm ? 0 : Hp - harm;
+                poisonHarm = harm;
+            }
+            else if ((Status & 0x20000) != 0)
+            {
+                Timers[5] = rules.Status(17).Period;
+                int amount = MaxHp / 20 - 2 + bell(5);
+                Hp = Math.Clamp(Hp + amount, 0, MaxHp);
+                foreach (var limb in Limbs) if (limb.MaxHp != 0) limb.Hp = Math.Clamp(limb.Hp + amount / 8, 0, limb.MaxHp);
+            }
+        }
+        int LimbHp(int limb) => limb >= 0 && limb < Limbs.Count ? Limbs[limb].Hp : 0;
+        if ((Status & 0x10) != 0 && SlowingLimbs is { } slowing && (LimbHp(slowing.A) >= 2 || LimbHp(slowing.B) >= 2)) ClearStatus(4, rules);
+        if (!isAshley || SlowingLimbs is not { A: not 0 }) return poisonHarm;
+        for (int limb = 0; limb < 4; limb++)
+            if (LimbHp(limb) >= 2) ClearStatus(rules.CrippledBit(limb), rules);
+        return poisonHarm;
+    }
+
+    /// <summary>
+    /// Projects this fighter's HP, MP, limbs, poison/regen and status timers forward by <paramref name="frames"/>
+    /// at total elapsed <paramref name="clock"/> frames, as the enemy AI planner does (BATTLE.PRG 0x800de2f4).
+    /// </summary>
+    public void ProjectForward(int frames, int clock, IBattleRules rules)
+    {
+        int seconds = frames / 32 + frames / 512;
+        if (clock >= 2881) foreach (var limb in Limbs) limb.Hp = Math.Min(limb.Hp + 2, limb.MaxHp);
+        if (SlowingLimbs is { } pair && (pair.A < Limbs.Count && Limbs[pair.A].Hp >= 2 || pair.B < Limbs.Count && Limbs[pair.B].Hp >= 2)) Status &= ~0x10u;
+        if (frames / 120 > 0) Hp = Math.Min(Hp - 1 + frames / 120, MaxHp);
+        if (frames / 180 > 0) Mp = Math.Min(Mp - 1 + frames / 180, MaxMp);
+        if (Has(BattleStatus.Poison)) Hp = Math.Max(0, Hp - seconds / rules.Status(BattleStatus.Bit(BattleStatus.Poison)).Period * (MaxHp * 5) / 100);
+        if (Has(BattleStatus.Regen)) Hp = Math.Max(0, Hp + seconds / rules.Status(BattleStatus.Bit(BattleStatus.Regen)).Period * (MaxHp * 5) / 100);
+        for (int group = 0; group < 5; group++)
+        {
+            uint mask = rules.StatusGroup(group);
+            if ((Status & mask) != 0 && Timers[group] * 30 <= clock) Status &= ~mask;
+        }
+    }
+
+    /// <summary>
     /// Native body boxes must already overlap and the proposed move must bring their centres closer (BATTLE.PRG 0x800a8fd4).
     /// </summary>
     public static bool IsCrowded(

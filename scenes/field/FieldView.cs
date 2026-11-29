@@ -3631,60 +3631,35 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return $"The {ItemName(Int(a, "id"))} and the {ItemName(Int(b, "id"))} made a {ItemName(id)}.";
     }
 
-    /// <summary>
-    /// Mixes two pieces' type values (MENUC 0x8010b150): types 1 to 3 are the sum times a weight in tenths, the second
-    /// when both pieces' strongest type is the same, clamped to 100 either way; type 0 is the first piece's.
-    /// </summary>
-    private static GArray MixTypes(GDictionary a, GDictionary b, GArray weights)
+    private static int[] ToInts(GArray list)
     {
-        var x = a.GetValueOrDefault("types", new GArray()).AsGodotArray();
-        var y = b.GetValueOrDefault("types", new GArray()).AsGodotArray();
-        int At(GArray list, int i) => i < list.Count ? list[i].AsInt32() : 0;
-        int topA = 1, topB = 1, bestA = -128, bestB = -128;
-        for (int i = 1; i < 4; i++)
-        {
-            if (At(x, i) > bestA) { bestA = At(x, i); topA = i; }
-            if (At(y, i) > bestB) { bestB = At(y, i); topB = i; }
-        }
-        int weight = weights[topA == topB ? 1 : 0].AsInt32();
-        var mixed = new GArray { At(x, 0) };
-        for (int i = 1; i < 4; i++) mixed.Add(Math.Clamp((At(x, i) + At(y, i)) * weight / 10, -100, 100));
-        return mixed;
+        var values = new int[list.Count];
+        for (int i = 0; i < list.Count; i++) values[i] = list[i].AsInt32();
+        return values;
     }
 
-    /// <summary>
-    /// Mixes two blades' values (MENUC 0x8010ae38): a value either holds that is the pair's highest (or else lowest)
-    /// stays; the rest are their sum, times the weight (tenths) for where each blade's own highest lies, clamped to
-    /// 100 either way. The first <paramref name="count"/> are mixed; the rest are the first blade's.
-    /// </summary>
-    private static GArray Mix(GDictionary a, GDictionary b, string key, int count, GArray positions, GArray weights)
+    private static GArray FromInts(int[] values)
     {
-        var x = a.GetValueOrDefault(key, new GArray()).AsGodotArray();
-        var y = b.GetValueOrDefault(key, new GArray()).AsGodotArray();
-        int At(GArray list, int i) => i < list.Count ? list[i].AsInt32() : 0;
-        int highest = -128, lowest = 127, topA = 0, topB = 0, bestA = -128, bestB = -128;
-        for (int i = 0; i < count; i++)
-        {
-            if (At(x, i) > bestA) { bestA = At(x, i); topA = i; }
-            highest = Math.Max(highest, At(x, i)); lowest = Math.Min(lowest, At(x, i));
-        }
-        for (int i = 0; i < count; i++)
-        {
-            if (At(y, i) > bestB) { bestB = At(y, i); topB = i; }
-            highest = Math.Max(highest, At(y, i)); lowest = Math.Min(lowest, At(y, i));
-        }
-        int weight = weights[positions[topA * count + topB].AsInt32()].AsInt32();
-        var mixed = new GArray();
-        for (int i = 0; i < Math.Max(x.Count, count); i++)
-        {
-            if (i >= count) { mixed.Add(At(x, i)); continue; }
-            int p = At(x, i), q = At(y, i);
-            if (p == highest || q == highest) mixed.Add(highest);
-            else if (p == lowest || q == lowest) mixed.Add(lowest);
-            else mixed.Add(Math.Clamp((p + q) * weight / 10, -100, 100));
-        }
-        return mixed;
+        var array = new GArray();
+        foreach (int v in values) array.Add(v);
+        return array;
     }
+
+    /// <summary>Mixes two pieces' type values (MENUC 0x8010b150).</summary>
+    private static GArray MixTypes(GDictionary a, GDictionary b, GArray weights) =>
+        FromInts(WorkshopRules.MixTypes(
+            ToInts(a.GetValueOrDefault("types", new GArray()).AsGodotArray()),
+            ToInts(b.GetValueOrDefault("types", new GArray()).AsGodotArray()),
+            ToInts(weights)));
+
+    /// <summary>Mixes two pieces' class or affinity values (MENUC 0x8010ae38).</summary>
+    private static GArray Mix(GDictionary a, GDictionary b, string key, int count, GArray positions, GArray weights) =>
+        FromInts(WorkshopRules.MixAttributes(
+            ToInts(a.GetValueOrDefault(key, new GArray()).AsGodotArray()),
+            ToInts(b.GetValueOrDefault(key, new GArray()).AsGodotArray()),
+            count,
+            ToInts(positions),
+            ToInts(weights)));
 
     /// <summary>The workshop's Rename: twenty character cells (MENU8 0x80105394), with trailing blanks trimmed.</summary>
     public string Rename(GDictionary weapon, string name)
@@ -3862,10 +3837,13 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// </summary>
     public string Repair(GDictionary record, string name)
     {
-        int dp = record.GetValueOrDefault("dp", 0).AsInt32(), most = record.GetValueOrDefault("max_dp", 0).AsInt32();
-        if (dp >= most) return $"The {name} needs no repair.";
-        record["pp"] = Math.Max(0, record.GetValueOrDefault("pp", 0).AsInt32() - (most - dp) / 100);
-        record["dp"] = most;
+        var (newDp, newPp, repaired) = WorkshopRules.Repair(
+            record.GetValueOrDefault("dp", 0).AsInt32(),
+            record.GetValueOrDefault("max_dp", 0).AsInt32(),
+            record.GetValueOrDefault("pp", 0).AsInt32());
+        if (!repaired) return $"The {name} needs no repair.";
+        record["pp"] = newPp;
+        record["dp"] = newDp;
         if (Battle?.Ashley is { } ashley)
         {
             if (EquippedWeapon is { } held && held["blade"].AsGodotDictionary().RecursiveEqual(record))
@@ -4718,7 +4696,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     // The bag's categories: WEAPON, BLADE, GRIP, SHIELD, ARMOR, GEM, MISC.
-    public static int BagCategory(string kind) => kind switch { "weapon" or "weapons" => 0, "blade" or "blades" => 1, "grip" or "grips" => 2, "shield" => 3, "armour" => 4, "gem" => 5, _ => 6 };
+    public static int BagCategory(string kind) => WorkshopRules.BagCategory(kind);
 
     /// <summary>What the bag carries in each of its categories.</summary>
     public int[] BagCounts()
@@ -4779,13 +4757,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             }
             Add(kind == "weapon" ? record.GetValueOrDefault("blade", new GDictionary()).AsGodotDictionary() : record);
             foreach (var gem in record.GetValueOrDefault("gems", new GArray()).AsGodotArray()) Add(gem.AsGodotDictionary());
-            int highest = int.MinValue, runnerUp = int.MinValue, which = 0;
-            for (int i = 0; i < 13; i++)
-            {
-                if (totals[i] > highest) { runnerUp = highest; highest = totals[i]; which = i; }
-                else if (totals[i] > runnerUp) runnerUp = totals[i];
-            }
-            int rank = Math.Clamp(runnerUp / 10, 0, 10), tier = highest < 50 ? 0 : highest < 95 ? 1 : 2;
+            var (rank, tier, which) = WorkshopRules.RankEquipment(totals);
             string noun = tier > 0 ? Help((armour ? 583 : 557) + tier + 2 * which) : armour ? Help(392) : Help(category is >= 1 and <= 9 ? 382 + category : 383);
             word = Help(372 + rank) + noun;
         }

@@ -263,5 +263,28 @@ internal static class BattleContracts
         int uncapped = resolver.Trapped(trapEffect, trapVictim, -1, live: false, cap: false);
         if (capped != 9 || uncapped <= 9)
             throw new InvalidOperationException($"Trap damage cap failed: capped={capped}, uncapped={uncapped}.");
+
+        // Ability timing grading narrows with chain count (min margin 2).
+        var (m0, g0) = BattleResolver.GradeAbilityTiming(5, 0);
+        var (m30, g30) = BattleResolver.GradeAbilityTiming(5, 30);
+        if (m0 != 10 || g0 != 2 || m30 != 2 || g30 != 4)
+            throw new InvalidOperationException($"Unexpected ability timing grade: ({m0},{g0}) / ({m30},{g30}).");
+
+        // Recovery tick: sheathed lowers RISK every 30 frames, restores MP every 60, heals HP/limb every 120, ticks poison/regen every 60.
+        var recRules = new SyntheticBattleRules();
+        recRules.Statuses[14] = (0, 0u, 0u, 1, 1u << 14, 0);
+        var rec = new BattleFighter
+        {
+            Hp = 5, MaxHp = 100, Mp = 10, MaxMp = 50, Risk = 10,
+            Limbs = { new BattleLimb { Hp = 10, MaxHp = 20 } },
+        };
+        rec.SetStatus(14, recRules); // Poison, period 1
+        rec.StepRecovery(clock: 120, mending: 0, drawn: false, isAshley: true, recRules, _ => 5, _ => 0, out int poisonHarm, out bool died);
+        // Heal(+1) -> 6, then poison takes 6/20 + 5 = 5 -> HP=1; RISK 10->9; MP 10->11; limb 10->11
+        if (rec.Risk != 9 || rec.Mp != 11 || rec.Limbs[0].Hp != 11 || poisonHarm != 5 || rec.Hp != 1 || died)
+            throw new InvalidOperationException($"Unexpected recovery state: HP={rec.Hp}, MP={rec.Mp}, RISK={rec.Risk}, poison={poisonHarm}, died={died}.");
+
+        // Unseal succeeds when roll=0.
+        if (!resolver.Unseals(ashley)) throw new InvalidOperationException("Unseal should succeed on roll 0.");
     }
 }
