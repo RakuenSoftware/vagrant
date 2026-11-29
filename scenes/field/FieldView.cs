@@ -86,6 +86,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public readonly GameplayCamera Gameplay = new();
     private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
     private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
+    public float? FloorAt(System.Numerics.Vector3 point) => FloorAt(ToGodot(point));
+    public bool Stairs(System.Numerics.Vector3 point) => Stairs(ToGodot(point));
     /// <summary>Whether Ashley is under the player's control: no event runs and the camera is back on her.</summary>
     public bool Controlled { get; private set; }
     /// <summary>The player's actor, Ashley, in slot 0.</summary>
@@ -3980,7 +3982,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             // An event's clip scripts show and hide held weapons only while it plays; in play the draw state does.
             foreach (var actor in Actors.Values) actor.WeaponOut = null;
             Battle?.EndSphere();
-            _control = new FieldPlayer(ashley, FloorAt, Stairs) { Set = Battle?.Drawn == true && Battle.Ashley != null ? Battle.Ashley.BattleSet : "base", Crowded = (mover, next) => Battle?.Crowded(mover, next) == true, Ceiling = CeilingAt };
+            _control = new FieldPlayer(ashley, FloorAt, Stairs) { Set = Battle?.Drawn == true && Battle.Ashley != null ? Battle.Ashley.BattleSet : "base", Crowded = (mover, next) => Battle?.Crowded((EventActor)mover, ToGodot(next)) == true, Ceiling = CeilingAt };
             Gameplay.Place(ToNumeric(ashley.Position));
             if (_eventCamera) Gameplay.LookAt = ToNumeric(EventLookAt);
         }

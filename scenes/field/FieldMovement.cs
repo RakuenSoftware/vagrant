@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 

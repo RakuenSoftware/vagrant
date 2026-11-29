@@ -21,6 +21,7 @@ TitleFlowContracts.Check();
 EventInterpreterContracts.Check();
 SoundDriverContracts.Check();
 GameplayCameraContracts.Check();
+FieldPlayerContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

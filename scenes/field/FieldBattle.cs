@@ -783,6 +783,8 @@ public sealed partial class FieldBattle
     private readonly HashSet<Combatant> _walking = new();
 
     /// <summary>Native body boxes must already overlap and the proposed move must bring their centres closer (BATTLE.PRG 0x800a8fd4).</summary>
+    public bool Crowded(IFieldActorBody mover, System.Numerics.Vector3 next) => Crowded((EventActor)mover, new Vector3(next.X, next.Y, next.Z));
+
     public bool Crowded(EventActor mover, Vector3 next)
     {
         if (!Combatants.TryGetValue(mover.Id, out var moving) || moving.PassingThrough) return false;

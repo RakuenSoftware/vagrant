@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
-using Godot;
+using System.Numerics;
 
-namespace Wol.Games.Vagrant.Scenes.Field;
+namespace Wol.Games.Vagrant.Field;
+
+/// <summary>Engine-agnostic actor body driven by <see cref="FieldPlayer"/> in retail map units (y down, 4096 units per turn).</summary>
+public interface IFieldActorBody
+{
+    Vector3 Position { get; set; }
+    float Facing { get; }
+    void TurnOver(float heading, int frames);
+    bool Animate(string clip, int blendFrames, int skipFrames = 0, bool once = false);
+    void Queue(string clip, int blendFrames);
+}
 
 /// <summary>
 /// A character on foot, on the retail 30 Hz clock in map units (y down, 4096 units per turn): Ashley under the
@@ -32,7 +42,7 @@ public sealed class FieldPlayer
 
     private enum State { Ground, Crouch, Air, Climb }
 
-    private readonly EventActor _actor;
+    private readonly IFieldActorBody _actor;
     private readonly Func<Vector3, float?> _floor;
     private readonly Func<Vector3, bool> _stairs;
     private float _heading = -1;
@@ -44,7 +54,7 @@ public sealed class FieldPlayer
 
     /// <param name="floor">The floor height under a map position, or null where nothing can stand.</param>
     /// <param name="stairs">Whether a position is on a stair tile, where rises are never walls.</param>
-    public FieldPlayer(EventActor actor, Func<Vector3, float?> floor, Func<Vector3, bool>? stairs = null)
+    public FieldPlayer(IFieldActorBody actor, Func<Vector3, float?> floor, Func<Vector3, bool>? stairs = null)
     {
         _actor = actor;
         _floor = floor;
@@ -52,7 +62,7 @@ public sealed class FieldPlayer
     }
 
     /// <summary>Whether a step of an actor to a position would push into another character's body; null for none.</summary>
-    public Func<EventActor, Vector3, bool>? Crowded;
+    public Func<IFieldActorBody, Vector3, bool>? Crowded;
 
     /// <summary>Her pace: 1, or less with crippled legs or slowing, more quickened.</summary>
     public float Pace = 1;
@@ -66,7 +76,7 @@ public sealed class FieldPlayer
     /// </summary>
     public bool Climbs = true;
 
-    /// <summary>The ceiling over a map position (y down; <see cref="FieldView.CeilingAt"/>), or none.</summary>
+    /// <summary>The ceiling over a map position (y down), or none.</summary>
     public Func<int, int, int>? Ceiling;
 
     /// <summary>Whether it plays its own walking, running, climbing and falling animations; a fighter's are the battle's.</summary>
@@ -109,10 +119,10 @@ public sealed class FieldPlayer
     {
         Moving = heading != null;
         float speed = (walk ? WalkSpeed : RunSpeed) * Pace;
-        Vector3 Motion(float direction, float pace)
+        static Vector3 Motion(float direction, float pace)
         {
-            float angle = direction * Mathf.Tau / 4096f;
-            return new Vector3(-Mathf.Sin(angle), 0, -Mathf.Cos(angle)) * pace;
+            float angle = direction * MathF.Tau / 4096f;
+            return new Vector3(-MathF.Sin(angle), 0, -MathF.Cos(angle)) * pace;
         }
         switch (_state)
         {
@@ -138,7 +148,7 @@ public sealed class FieldPlayer
             _animation = -1;
             return;
         }
-        if (heading is { } direction) Move(Motion(direction, speed), direction);
+        if (heading is { } direction) Move(Motion(direction, speed));
         else _push = _edge = 0;
         if (_state != State.Ground) return;
         Settle();
@@ -163,6 +173,12 @@ public sealed class FieldPlayer
     /// <summary>The floor last found under her in the air: where she left the ground, until she passes over another.</summary>
     private float _airFloor;
 
+    private static Vector3 Normalize(Vector3 v)
+    {
+        float length = v.Length();
+        return length > 0 ? v / length : Vector3.Zero;
+    }
+
     /// <summary>
     /// A frame in the air: gravity, steering, a ledge met in flight (climbed at once if no more than 255 above), and
     /// landing when she reaches the floor below her. Retail's air floor (BATTLE.PRG 0x800a6ee8) is the collision map's
@@ -181,10 +197,11 @@ public sealed class FieldPlayer
         var next = position + _velocity;
         if (_velocity != Vector3.Zero)
         {
-            float? ahead = _floor(next + _velocity.Normalized() * Radius);
+            var direction = Normalize(_velocity);
+            float? ahead = _floor(next + direction * Radius);
             if (ahead is not { } floorAhead || position.Y - floorAhead > 32 && !_stairs(next))
             {
-                if (ahead is { } ledge && position.Y - ledge is > 32 and <= 255 && Climb(next, ledge, _velocity.Normalized())) return;
+                if (ahead is { } ledge && position.Y - ledge is > 32 and <= 255 && Climb(next, ledge, direction)) return;
                 next = position;
             }
         }
@@ -239,8 +256,8 @@ public sealed class FieldPlayer
         _climbFrames--;
         float t = 1 - _climbFrames / (float)_climbTotal;
         // She rises first, then moves onto the ledge.
-        var position = _climbFrom.Lerp(_climbTo, Math.Clamp(t * 2 - 1, 0, 1));
-        position.Y = Mathf.Lerp(_climbFrom.Y, _climbTo.Y, Math.Min(1, t * 2));
+        var position = Vector3.Lerp(_climbFrom, _climbTo, Math.Clamp(t * 2 - 1, 0, 1));
+        position.Y = _climbFrom.Y + (_climbTo.Y - _climbFrom.Y) * Math.Min(1, t * 2);
         _actor.Position = position;
         if (_climbFrames > 0) return;
         _actor.Position = _climbTo;
@@ -263,18 +280,19 @@ public sealed class FieldPlayer
     /// toward any sample that is a wall is dropped on that axis. Pushing into a rise she can climb, for 8 frames,
     /// climbs it; pushing at the edge of a deep drop, for 8 frames, steps off it.
     /// </summary>
-    private void Move(Vector3 motion, float heading)
+    private void Move(Vector3 motion)
     {
         var position = _actor.Position;
         // The ground solver probes the proposed position (0x800a7818), as the air solver below does. Probing only
         // the old position can leave the body blocked by a ledge before the climbing probe ever reaches it.
-        var front = position + motion + motion.Normalized() * (Radius + 4);
+        var direction = Normalize(motion);
+        var front = position + motion + direction * (Radius + 4);
         if (_floor(front) is { } ahead)
         {
             float rise = position.Y - ahead;
             if (rise is > StepHeight and <= 256 && !_stairs(front))
             {
-                if (++_push >= 8 && Climb(position, ahead, motion.Normalized())) return;
+                if (++_push >= 8 && Climb(position, ahead, direction)) return;
             }
             else _push = 0;
             float drop = ahead - position.Y;
@@ -287,8 +305,8 @@ public sealed class FieldPlayer
             bool blockedX = false, blockedZ = false;
             for (int i = 0; i < 8; i++)
             {
-                float angle = i * Mathf.Pi / 4;
-                var offset = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * Radius;
+                float angle = i * MathF.PI / 4;
+                var offset = new Vector3(MathF.Cos(angle), 0, MathF.Sin(angle)) * Radius;
                 if (!Wall(next + offset, next)) continue;
                 if (Math.Abs(offset.X) > 1 && Math.Sign(offset.X) == Math.Sign(motion.X)) blockedX = true;
                 if (Math.Abs(offset.Z) > 1 && Math.Sign(offset.Z) == Math.Sign(motion.Z)) blockedZ = true;

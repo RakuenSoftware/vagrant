@@ -82,7 +82,10 @@ GDExtension and streamed PCM device.
 
 `gameplay/field/GameplayCamera.cs` owns the 30 Hz gameplay camera's octant
 turning, near/far zoom, room-bounds clamping, action views and stick heading
-in portable `System.Numerics` coordinates.
+in portable `System.Numerics` coordinates. `gameplay/field/FieldPlayer.cs`
+owns 30 Hz on-foot locomotion (walking, running, wall sliding, climbing,
+ledge grabs, jumping, ceiling bounces and falling) over the engine-agnostic
+`IFieldActorBody` port.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable

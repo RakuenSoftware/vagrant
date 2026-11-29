@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using Godot;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -9,8 +10,13 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// teleport, walk, glide and turn motions with their retail speed rules, animation by bank and number, and attachment
 /// to another actor's bone. It steps on the 30 Hz event clock and writes its node's transform for the field view.
 /// </summary>
-public sealed class EventActor
+public sealed class EventActor : IFieldActorBody
 {
+    System.Numerics.Vector3 IFieldActorBody.Position
+    {
+        get { var p = Position; return new(p.X, p.Y, p.Z); }
+        set => Position = new(value.X, value.Y, value.Z);
+    }
     /// <summary>Waiting bits, as the retail actor wait tests them: walking a route, moving, turning, scaling, animation not finished.</summary>
     public const int Routing = 0x01, Moving = 0x08, Turning = 0x10, Scaling = 0x20, Animating = 0x80;
     /// <summary>Default walk speed (frames per 128 units) and turn speed (frames per full turn) when a script leaves them unset.</summary>
