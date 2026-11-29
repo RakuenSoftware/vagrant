@@ -106,7 +106,10 @@ the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
 `BattleFighter`, `BattleShape`, `BattleOutcome`, `BattleResolution`) and action
 resolver (hit rolls, physical/magic/healing/trap formulas, limb splits, gear
 wear/drift, status timers/settling, body collision and cost payment) over the
-read-only `IBattleRules` contract implemented by `FieldContent`.
+read-only `IBattleRules` contract implemented by `FieldContent`, while
+`gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI navigation map
+(tile attributes, pit flood-fill, crate stacks, trap/reserve marks, walls,
+bounds and flyer ceiling).
 `gameplay/field/RoomTraps.cs` owns room trap reveal/clear state, 30 Hz floor
 panel fade/animation timing and trap/save-circle step triggers.
 `gameplay/field/ActorSoundMix.cs` owns retail actor sound-mix slides and head-turn

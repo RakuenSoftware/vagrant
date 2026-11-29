@@ -637,7 +637,7 @@ public sealed partial class FieldBattle
         for (int i = 0; i < 16; i++)
         {
             px += sx; py += sy; pz += sz;
-            int v = _floors[((pz >> 7) * 32 + (px >> 7)) & 1023];
+            int v = _nav.FloorWordAtIndex((pz >> 7) * 32 + (px >> 7));
             int floor = (v & 0x2000) != 0 ? 0 : ((v << 22 >> 16) - ((v & 0x1C00) >> 3)) << 17 >> 17;
             if (py >= floor) return false;
         }
@@ -1577,7 +1577,7 @@ public sealed partial class FieldBattle
         {
             dir = (dir + 2 * i) & 7;
             int x = (m.Tile.X + Directions[dir].X) & 0xFF, z = (m.Tile.Z + Directions[dir].Z) & 0xFF;
-            if (x >= _width || z >= _depth) continue;
+            if (x >= _nav.Width || z >= _nav.Depth) continue;
             int floor = FloorOf((x, z));
             if (floor > best) { best = floor; chosen = dir; }
         }

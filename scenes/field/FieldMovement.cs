@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using Wol.Games.Vagrant.Battle;
 using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
@@ -144,15 +145,8 @@ public sealed partial class FieldBattle
         }
     }
 
-    /// <summary>The tile attribute grid the movement reads (0x800f58b8, 32 a row): zone 0-3, 0x10, 0x20 pit, 0x40, 0x80 taken, traps 0x100 and 0x200, 0x800, 0x1000, 0x2000 seen everywhere, 0x8000 none.</summary>
-    private ushort[]? _cells;
-    /// <summary>The floors (0x800f58d0): a tile's floor over 64 in ten bits (bit 9 none), 0x2000 a pit given its edge's floor.</summary>
-    private readonly ushort[] _floors = new ushort[1024];
-    /// <summary>The walled steps out of each tile (the room's AI block at 0x498), null for a room without.</summary>
-    private byte[]? _walls;
-    /// <summary>The map's width and depth in tiles (the battle's +4), the bounds the enemies keep within (+0 to +3), the flyers' ceiling (+0x14, 0 none) and the platforms claimed (+0x0e).</summary>
-    private int _width, _depth, _ceiling, _claimed;
-    private (int MaxX, int MaxZ, int MinX, int MinZ) _bounds;
+    private readonly BattleNavGrid _nav = new();
+    private int _claimed;
     /// <summary>The direction tests made this frame (0x1f8003d0: tested, free) and the actors found in each direction (0x1f8003d2, 0x1f8003d4), and whose.</summary>
     private int _tested, _free, _looked;
     private readonly int[] _found = new int[8];
@@ -160,126 +154,59 @@ public sealed partial class FieldBattle
     /// <summary>The height a flyer cruises above the floor (+0xbe) and its clearance over a straight route (+0xbc).</summary>
     private const int Cruise = -128, Clearance = -256;
 
-    /// <summary>
-    /// Reads the room for the enemies' movement as the room loads (BATTLE.PRG 0x800e6f9c, by 0x80089888): each tile's
-    /// attribute word folded into the grid (its zone, bit 27 as 0x10, the pit bit 17 as 0x20, 28 as 0x40, 31 as 0x800,
-    /// 30 as 0x1000, 29 as 0x2000, the first trap on the tile at level 0, of a type under 16 and kind 0 or 1, as 0x100
-    /// or 0x200, unless scenario variable 32 or 64 has cleared the traps, 0x8008d438); a tile off the room keeps the
-    /// value worked out for the tile before it with 0x8000 added (retail's register, never reset) and floor 0; each
-    /// tile's floor (<see cref="FieldView.TileFloor"/>) in 64-unit steps with its "no floor" flag as bit 9; then the
-    /// pits are filled (0x800e6098); then the walled steps, bounds and ceiling.
-    /// </summary>
+    /// <summary>Reads the room for the enemies' movement as the room loads (BATTLE.PRG 0x800e6f9c).</summary>
     private void Survey()
     {
-        _cells = new ushort[1024];
-        Array.Clear(_floors);
-        (_width, _depth) = _view.Tiles;
-        var traps = _view.Document.GetValueOrDefault("traps", new Godot.Collections.Array()).AsGodotArray();
-        int cell = 0;
-        for (int i = 0; i < 1024; i++)
+        var (width, depth) = _view.Tiles;
+        var rawTraps = _view.Document.GetValueOrDefault("traps", new Godot.Collections.Array()).AsGodotArray();
+        var traps = new List<(int X, int Z, int Level, int Type, int Value)>(rawTraps.Count);
+        foreach (var entry in rawTraps)
         {
-            int x = i & 31, z = i >> 5;
-            if ((uint)x >= (uint)_width || (uint)z >= (uint)_depth) { cell |= 0x8000; _cells[i] = (ushort)cell; continue; }
-            long t = _view.TileAttributes(x, z);
-            cell = (int)(t >> 23 & 15) | (int)(t >> 27 & 1) << 4 | (int)(t >> 17 & 1) << 5 | (int)(t >> 28 & 1) << 6
-                | (int)(t >> 31 & 1) << 11 | (int)(t >> 30 & 1) << 12 | (int)(t >> 29 & 1) << 13;
-            _floors[i] = (ushort)(_view.TileFloor(x, z) >> 6 & 0x3FF);
-            if (!_view.TrapsCleared)
-                foreach (var entry in traps)
-                {
-                    var trap = entry.AsGodotDictionary();
-                    var at = trap["tile"].AsGodotArray();
-                    if (at[0].AsInt32() != x || at[1].AsInt32() != z || trap["level"].AsInt32() != 0) continue;
-                    int type = trap["type"].AsInt32() & 0xFFFF, kind = trap["value"].AsInt32() & 0xFFFF;
-                    if (type < 16 && kind < 2) cell |= 1 << (8 + kind);
-                    break;
-                }
-            _cells[i] = (ushort)cell;
+            var trap = entry.AsGodotDictionary();
+            var at = trap["tile"].AsGodotArray();
+            traps.Add((at[0].AsInt32(), at[1].AsInt32(), trap["level"].AsInt32(), trap["type"].AsInt32(), trap["value"].AsInt32()));
         }
-        // 0x800e6098: z rows outer, x inner; a pit not yet filled takes the floor of the first of its cardinal
-        // neighbours (0, 2, 4, 6) on the grid not marked 0x10, 0x20 or 0x40: that tile's centre sample in 64-unit steps,
-        // none (and no more looking) where it is below 0; and gives it to every pit it joins (0x800e5ec0).
-        for (int z = 0; z < 32; z++)
-            for (int x = 0; x < 32; x++)
-            {
-                if ((_cells[z * 32 + x] & 0x20) == 0 || (_floors[z * 32 + x] & 0x2000) != 0) continue;
-                int level = -1;
-                for (int d = 0; d < 8; d += 2)
-                {
-                    int nx = x + Directions[d].X, nz = z + Directions[d].Z;
-                    if ((uint)nx >= 32 || (uint)nz >= 32 || (_cells[nz * 32 + nx] & 0x70) != 0) continue;
-                    level = _view.Sample(nx * 128 | 64, nz * 128 | 64) >> 6;
-                    break;
-                }
-                if (level >= 0) Fill(x, z, level);
-            }
         var map = _view.Document.GetValueOrDefault("enemy_map", new Godot.Collections.Dictionary()).AsGodotDictionary();
-        var bounds = map.GetValueOrDefault("bounds", new Godot.Collections.Array()).AsGodotArray();
-        _bounds = bounds.Count == 4 ? (bounds[0].AsInt32(), bounds[1].AsInt32(), bounds[2].AsInt32(), bounds[3].AsInt32()) : (_width, _depth, 0, 0);
-        var walls = map.GetValueOrDefault("walls", new Godot.Collections.Array()).AsGodotArray();
-        _walls = null;
-        if (bounds.Count == 4)
+        var boundsArray = map.GetValueOrDefault("bounds", new Godot.Collections.Array()).AsGodotArray();
+        (int MaxX, int MaxZ, int MinX, int MinZ)? bounds = boundsArray.Count == 4
+            ? (boundsArray[0].AsInt32(), boundsArray[1].AsInt32(), boundsArray[2].AsInt32(), boundsArray[3].AsInt32())
+            : null;
+        var wallsArray = map.GetValueOrDefault("walls", new Godot.Collections.Array()).AsGodotArray();
+        byte[]? walls = null;
+        if (bounds.HasValue)
         {
-            _walls = new byte[Math.Max(walls.Count, _width * _depth)];
-            for (int i = 0; i < walls.Count; i++) _walls[i] = (byte)walls[i].AsInt32();
+            walls = new byte[wallsArray.Count];
+            for (int i = 0; i < wallsArray.Count; i++) walls[i] = (byte)wallsArray[i].AsInt32();
         }
-        _ceiling = -map.GetValueOrDefault("ceiling", 0).AsInt32() * 64;
+        _nav.Survey(width, depth, (x, z) => _view.TileAttributes(x, z), (x, z) => _view.TileFloor(x, z), (x, z) => _view.Sample(x, z), traps, _view.TrapsCleared, bounds, walls, map.GetValueOrDefault("ceiling", 0).AsInt32());
         _claimed = 0;
     }
 
-    /// <summary>Fills a pit and the pits it joins with a floor (BATTLE.PRG 0x800e5ec0, depth first by the cardinals 0, 2, 4, 6).</summary>
-    private void Fill(int x, int z, int level)
-    {
-        _floors[z * 32 + x] = (ushort)(_floors[z * 32 + x] & 0xFC00 | level & 0x3FF | 0x2000);
-        for (int d = 0; d < 8; d += 2)
-        {
-            int nx = x + Directions[d].X, nz = z + Directions[d].Z;
-            if ((uint)nx < 32 && (uint)nz < 32 && (_cells![nz * 32 + nx] & 0x20) != 0 && (_floors[nz * 32 + nx] & 0x2000) == 0) Fill(nx, nz, level);
-        }
-    }
-
-    /// <summary>
-    /// The crates' count on each tile (bits 10 to 12 of the floors, BATTLE.PRG 0x800e6898 and 0x800e68a0): a crate
-    /// adds one to its tile as it comes to rest there and takes it away as it is lifted, pushed, breaks or goes, so
-    /// the count is the room's resting crates on the tile, and each raises the tile's floor by 128.
-    /// </summary>
+    /// <summary>Updates resting crate counts on each tile (bits 10..12 of floors).</summary>
     private void CountCrates()
     {
-        if (_cells == null) return;
-        for (int i = 0; i < 1024; i++) _floors[i] &= 0xE3FF;
-        foreach (var (_, _, x, z, _, resting) in _view.CrateObjects)
-            if (resting && (uint)x < 32 && (uint)z < 32) _floors[z * 32 + x] = (ushort)(_floors[z * 32 + x] + 0x400);
+        var list = new List<(int X, int Z, bool Resting)>();
+        foreach (var (_, _, x, z, _, resting) in _view.CrateObjects) list.Add((x, z, resting));
+        _nav.CountCrates(list);
     }
 
     /// <summary>A tile's attribute in the grid (0x1f8003c0), 0x8000 off it.</summary>
-    private int Cell((int X, int Z) t) => (uint)t.X < 32 && (uint)t.Z < 32 ? _cells![t.Z * 32 + t.X] : 0x8000;
+    private int Cell((int X, int Z) t) => _nav.Cell(t);
 
     /// <summary>A tile's floor before its sign is kept to 15 bits (BATTLE.PRG 0x800e4320): below 0 where it has none.</summary>
-    private int RawFloor((int X, int Z) t)
-    {
-        int v = _floors[(t.Z & 31) * 32 + (t.X & 31)];
-        return (v << 22 >> 16) - ((v & 0x1C00) >> 3);
-    }
+    private int RawFloor((int X, int Z) t) => _nav.RawFloor(t);
 
     /// <summary>A tile's floor (BATTLE.PRG 0x800e42e0 and 0x800e42ec), y down.</summary>
-    internal int FloorOf((int X, int Z) t) => RawFloor(t) << 17 >> 17;
+    internal int FloorOf((int X, int Z) t) => _nav.FloorOf(t);
 
     /// <summary>The steps walled out of a tile (the room's bitmap), bit d the step in direction d.</summary>
-    private int WallsOf((int X, int Z) t) => _walls == null || t.Z * _width + t.X is var i && (uint)i >= (uint)_walls.Length ? 0xFF : _walls[i];
+    private int WallsOf((int X, int Z) t) => _nav.WallsOf(t);
 
-    /// <summary>
-    /// Whether a step out of a tile is walled (the bitmap; or, in a room without, 0x800e4690: where the next tile has
-    /// no floor, or a floor 64 or more above or below).
-    /// </summary>
-    internal bool Walled((int X, int Z) t, int d)
-    {
-        if (_walls != null) return (WallsOf(t) >> d & 1) != 0;
-        var n = Step(t, d);
-        return RawFloor(n) < 0 || Math.Abs(FloorOf(t) - FloorOf(n)) >= 64;
-    }
+    /// <summary>Whether a step out of a tile is walled.</summary>
+    internal bool Walled((int X, int Z) t, int d) => _nav.Walled(t, d);
 
     /// <summary>The direction of a step of a tile (0x1f8003e0), -1 for none, -1 for one past a neighbour too.</summary>
-    internal static int Toward(int dx, int dz) => dx is < -1 or > 1 || dz is < -1 or > 1 ? -1 : new[] { 1, 0, 7, 2, -1, 6, 3, 4, 5 }[(dz + 1) * 3 + dx + 1];
+    internal static int Toward(int dx, int dz) => BattleNavGrid.Toward(dx, dz);
 
     /// <summary>Where another stands for the tile tests (BATTLE.PRG 0x800d954c, 0x800d98e8): bound for a tile mid-leap or warp, else where it is.</summary>
     private static Vector3 Placed(Combatant k) => k.Index != 0 && k.BodyBusy && k.Mind != null ? k.Mind.Bound : k.Actor.Position;
@@ -299,7 +226,7 @@ public sealed partial class FieldBattle
     private int TileFree(Combatant c, (int X, int Z) t)
     {
         var m = c.Mind!;
-        if (t == m.Memory || (uint)t.X >= (uint)_width || (uint)t.Z >= (uint)_depth || (Cell(t) & (m.Shuns << 8 | 0x80B0)) != 0) return 0;
+        if (t == m.Memory || (uint)t.X >= (uint)_nav.Width || (uint)t.Z >= (uint)_nav.Depth || (Cell(t) & (m.Shuns << 8 | 0x80B0)) != 0) return 0;
         int cx = t.X * 128 + 64, cz = t.Z * 128 + 64, cy = FloorOf(t);
         foreach (var k in Combatants.Values)
         {
@@ -365,14 +292,14 @@ public sealed partial class FieldBattle
             if (n != m.Tile)
             {
                 if ((d & 1) != 0) key = Toward(n.Item1 - m.Tile.X, n.Item2 - m.Tile.Z) & 7;
-                if (_walls == null) blocked = Walled(m.Tile, key);
+                if (_nav.Walls == null) blocked = Walled(m.Tile, key);
                 else blocked = m.Memory == n || (WallsOf(m.Tile) >> key & 1) != 0;
                 if (!blocked)
                 {
                     int a = Cell(n);
                     blocked = (a & 0x10) != 0 && !m.Wades || (a & 0xA0) != 0 || (m.Shuns & a >> 8) != 0;
                     if (!blocked && m.Routes && !m.CrossesZones && (Cell(m.Tile) & 15) != (a & 15)) blocked = (m.Passage & 15) != (a & 15);
-                    if (!blocked) blocked = (_floors[(m.Tile.Z & 31) * 32 + (m.Tile.X & 31)] & 0x1C00) < (_floors[(n.Item2 & 31) * 32 + (n.Item1 & 31)] & 0x1C00);
+                    if (!blocked) blocked = _nav.CrateCount(m.Tile) < _nav.CrateCount(n);
                 }
             }
         }
@@ -392,9 +319,9 @@ public sealed partial class FieldBattle
         if (_testing != m) Afresh(m);
         if ((_tested >> d & 1) != 0) return (_free >> d & 1) != 0;
         var n = Step(m.Tile, d);
-        bool blocked = Occupied(c, d, 1) != 0 || n.Z > _bounds.MaxZ || n.Z < _bounds.MinZ || n.X > _bounds.MaxX || n.X < _bounds.MinX
+        bool blocked = Occupied(c, d, 1) != 0 || !_nav.InBounds(n)
             || (Cell(n) & 0x40) != 0 || n == m.Memory;
-        if (!blocked && _ceiling != 0 && FloorOf(n) + Cruise < _ceiling) return false;
+        if (!blocked && _nav.Ceiling != 0 && FloorOf(n) + Cruise < _nav.Ceiling) return false;
         _tested |= 1 << d;
         _free = blocked ? _free & ~(1 << d) : _free | 1 << d;
         return !blocked;
@@ -448,7 +375,7 @@ public sealed partial class FieldBattle
     private int Legal(Combatant c, (int X, int Z) from, (int X, int Z) to, int d)
     {
         var m = c.Mind!;
-        if (m.Grounded || (uint)to.X >= (uint)_width || (uint)to.Z >= (uint)_depth) return 0;
+        if (m.Grounded || (uint)to.X >= (uint)_nav.Width || (uint)to.Z >= (uint)_nav.Depth) return 0;
         int a = Cell(to);
         if ((a & 0x30) != 0 || !m.CrossesZones && (a & 15) != m.Zone) return 0;
         int dx = to.X - from.X, dz = Math.Abs(to.Z - from.Z), dy = FloorOf(to) - FloorOf(from);
@@ -485,7 +412,7 @@ public sealed partial class FieldBattle
     private (int X, int Z)? Across(Combatant c, (int X, int Z) ahead, int d, int n)
     {
         var m = c.Mind!;
-        if (_walls == null) return null;
+        if (_nav.Walls == null) return null;
         int low = RawFloor(ahead);
         if (low < 0) return null;
         low = low << 17 >> 17;
@@ -845,7 +772,7 @@ public sealed partial class FieldBattle
         if (!m.Away)
         {
             var side = Step(m.Tile, wall);
-            if ((Cell(side) >> k & 1) != 0 || side.X > _bounds.MaxX || side.Z > _bounds.MaxZ || side.X < _bounds.MinX || side.Z < _bounds.MinZ)
+            if ((Cell(side) >> k & 1) != 0 || !_nav.InBounds(side))
             {
                 m.FaceLatch = false;
                 m.Searching = false;
@@ -991,19 +918,19 @@ public sealed partial class FieldBattle
     private void RaisedEdges(Combatant c)
     {
         var m = c.Mind!;
-        int index = m.Tile.Z * _width + m.Tile.X;
-        bool walled = _walls != null && (uint)index < (uint)_walls.Length;
-        byte saved = walled ? _walls![index] : (byte)0;
+        int index = m.Tile.Z * _nav.Width + m.Tile.X;
+        bool walled = _nav.Walls != null && (uint)index < (uint)_nav.Walls.Length;
+        byte saved = walled ? _nav.Walls![index] : (byte)0;
         if (walled)
         {
             int bits = saved, y = (int)c.Actor.Position.Y;
             for (int d = 0; d < 8; d++)
                 if ((bits >> d & 1) != 0 && y < FloorOf((m.Tile.X + Directions[d].X, m.Tile.Z + Directions[d].Z))) bits &= ~(1 << d);
-            _walls![index] = (byte)bits;
+            _nav.Walls![index] = (byte)bits;
         }
         var (gx, gz) = m.GoalPoint;
         Steer(c, Angle((short)(int)c.Actor.Position.X - gx, (short)(int)c.Actor.Position.Z - gz) & 0xFFF, 0);
-        if (walled) _walls![index] = saved;
+        if (walled) _nav.Walls![index] = saved;
         if (_issued is 5 or 7) { m.Run = false; m.Plain = true; }
     }
 
@@ -1069,7 +996,7 @@ public sealed partial class FieldBattle
             Walker();
             return true;
         }
-        if (_ceiling == 0 || FloorOf(m.Tile) + Cruise >= _ceiling) return false;
+        if (_nav.Ceiling == 0 || FloorOf(m.Tile) + Cruise >= _nav.Ceiling) return false;
         if (m.Airborne)
         {
             if (TileFree(c, m.Tile) <= 0) return false;
@@ -1085,37 +1012,26 @@ public sealed partial class FieldBattle
     private void Unclaim(Combatant c)
     {
         var m = c.Mind!;
-        if (m.LeapTile.X <= _bounds.MaxX && m.LeapTile.X >= _bounds.MinX && m.LeapTile.Z <= _bounds.MaxZ && m.LeapTile.Z >= _bounds.MinZ) Reserve(m.LeapTile, false);
+        if (_nav.InBounds(m.LeapTile)) Reserve(m.LeapTile, false);
         if (m.Riding != 0) _claimed &= -(1 << (_claimed & 31));
         m.Raised = false;
     }
 
-    /// <summary>
-    /// Marks the tile of a trap an effect has shown (0x400, BATTLE.PRG 0x800e68ec from 0x8006cdd8). The grid's high
-    /// byte is tested against the marks an enemy shuns (its AI +0x32: 4, 5, 5 or 7 by AI word bits 30 and 31, table
-    /// 0x80069C18, left unset when its moves (+0x15e) have 0xC0; 0x800d954c and 0x800d9b6c), all four have 4, so a walker
-    /// with them keeps off it.
-    /// </summary>
     public void MarkTrap(int x, int z)
     {
-        if (_cells == null) Survey();
-        if ((uint)x >= 32 || (uint)z >= 32) return;
-        _cells![z * 32 + x] |= 0x400;
+        if (!_nav.IsSurveyed) Survey();
+        _nav.MarkTrap(x, z);
     }
 
     /// <summary>Whether a tile carries a mark (its grid word, BATTLE.PRG [0x800F58B8]).</summary>
     public bool Marked((int X, int Z) tile, int mark)
     {
-        if (_cells == null) Survey();
-        return (Cell(tile) & mark) != 0;
+        if (!_nav.IsSurveyed) Survey();
+        return _nav.IsMarked(tile, mark);
     }
 
     /// <summary>Marks a tile taken (0x80, BATTLE.PRG 0x800e4c1c) or frees it (0x800e4c28).</summary>
-    private void Reserve((int X, int Z) t, bool taken)
-    {
-        if (_cells == null || (uint)t.X >= 32 || (uint)t.Z >= 32) return;
-        _cells[t.Z * 32 + t.X] = (ushort)(taken ? _cells[t.Z * 32 + t.X] | 0x80 : _cells[t.Z * 32 + t.X] & 0xFF7F);
-    }
+    private void Reserve((int X, int Z) t, bool taken) => _nav.Reserve(t, taken);
 
     /// <summary>
     /// A flyer along a heading (BATTLE.PRG 0x800e1238): on foot if it should be; with no pace it faces; else it keeps
@@ -1166,7 +1082,7 @@ public sealed partial class FieldBattle
         if (m.Descends && Apart(m.Tile, m.Goal) < 2 && (Cell(m.Goal) & 0x40) != 0 && At(m.ChaseTarget) is { } target)
         {
             int ty = (int)target.Actor.Position.Y, fl = FloorOf(m.Tile);
-            int t = ty >= fl ? fl + Cruise : _ceiling != 0 && _ceiling >= ty ? _ceiling : ty;
+            int t = ty >= fl ? fl + Cruise : _nav.Ceiling != 0 && _nav.Ceiling >= ty ? _nav.Ceiling : ty;
             if (Math.Abs(t - y) < spd)
             {
                 int ox = m.Tile.X * 128 + 64, oz = m.Tile.Z * 128 + 64, b = (3072 - Angle(x - ox, z - oz)) & 0xFFF;
@@ -1201,7 +1117,7 @@ public sealed partial class FieldBattle
         }
         if (_issued != 7) return;
         int end = FloorOf(m.Goal) + Cruise, top = RouteFloor(x, z, gx, gz) + Clearance;
-        if (_ceiling != 0) top = Math.Max(top, _ceiling);
+        if (_nav.Ceiling != 0) top = Math.Max(top, _nav.Ceiling);
         int step = StepFloor(c, toward) + Cruise;
         top = Math.Min(top, step);
         int dist = Root((long)(gx - x) * (gx - x) + (long)(gz - z) * (gz - z));
@@ -1277,8 +1193,7 @@ public sealed partial class FieldBattle
             tile = (((from.X * 128 + 64 + (reach * Cos(a) >> 12)) >> 7) & 0xFF, ((from.Z * 128 + 64 + (reach * Sin(a) >> 12)) >> 7) & 0xFF);
             if (TileFree(c, tile) > 0) break;
         }
-        int x = tile.X < _bounds.MinX ? _bounds.MinX : _bounds.MaxX < tile.X ? _bounds.MaxX : tile.X;
-        int z = tile.Z < _bounds.MinZ ? _bounds.MinZ : _bounds.MaxZ < tile.Z ? _bounds.MaxZ : tile.Z;
+        var (x, z) = _nav.ClampToBounds(tile);
         m.Goal = (x, z);
     }
 
@@ -1811,7 +1726,7 @@ public sealed partial class FieldBattle
         {
             int d = Toward(col, row);
             if (d < 0) continue;
-            if (_walls != null) walled |= (WallsOf(m.Tile) >> d & 1) != 0 || (_floors[((tz + row) & 31) * 32 + ((tx + col) & 31)] >> 10 & 7) > (_floors[(tz & 31) * 32 + (tx & 31)] >> 10 & 7);
+            if (_nav.Walls != null) walled |= (WallsOf(m.Tile) >> d & 1) != 0 || _nav.CrateCount((tx + col, tz + row)) > _nav.CrateCount((tx, tz));
             else walled |= Walled(m.Tile, d);
         }
         if (walled && !m.Plain)
