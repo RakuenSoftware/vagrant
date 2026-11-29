@@ -151,7 +151,8 @@ Yes/No/Cancel confirmation), `gameplay/field/StatusScreenState.cs` owns the
 MENU4 STATUS screen cursor table, limb defence pages, equipment inspection stages,
 fighter cycling and L2 model-rotation state machine, and
 `gameplay/field/ReclaimState.cs` owns the MENU2 Break Art and Battle Ability
-reclaim progression state machine.
+reclaim progression state machine, and `gameplay/field/MagicAndArtsState.cs`
+owns the MENU0 Magic/Teleport and MENU1 Break Arts selection state machines.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable

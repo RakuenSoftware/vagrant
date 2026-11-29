@@ -199,11 +199,10 @@ public sealed partial class FieldMenu : PanelContainer
 
     // A reclaim (MENU2.PRG's actionUnlock).
     private readonly ReclaimState _reclaim = new();
-    // The Break Arts page (MENU1.PRG): the weapon category shown, and whether View Arts' list of categories is up.
-    private int _artsCategory;
-    private bool _artsCategories;
-    // The Magic page (MENU0.PRG): the class open (-1 while the classes are listed).
-    private int _magicClass = -1;
+    // The Break Arts page (MENU1.PRG).
+    private readonly BreakArtsMenuState _arts = new();
+    // The Magic page (MENU0.PRG).
+    private readonly MagicMenuState _magic = new();
 
     /// <summary>
     /// Reclaims what Ashley's action has earned (MENU2.PRG's actionUnlock): a Break Art first, its line under CHECK
@@ -289,53 +288,42 @@ public sealed partial class FieldMenu : PanelContainer
     /// The Magic page (MENU0.PRG): the four classes (greyed with no spell learned), then a class's known spells under
     /// its bar, each greyed when it cannot be cast (MP short, silenced), with its MP in the cost box. Circle casts.
     /// </summary>
+    private void PlaySound(MenuSound sound)
+    {
+        if (sound == MenuSound.Change) _view.MenuSound(FieldView.MenuChange);
+        else if (sound == MenuSound.Select) _view.MenuSound(FieldView.MenuSelect);
+        else if (sound == MenuSound.Leave) _view.MenuSound(FieldView.MenuLeave);
+        else if (sound == MenuSound.Invalid) _view.MenuSound(FieldView.MenuInvalid);
+    }
+
     private bool StepMagic(Func<string, bool> pressed, int step)
     {
-        if (_magicClass < 0)
+        _magic.Cursor = _cursor;
+        var result = _magic.Step(
+            pressed, step,
+            _view.Flags[0xB5] != 0,
+            _view.TeleportAvailable,
+            _view.SavePoint,
+            _view.TeleportChoices,
+            ClassSpells,
+            SpellCastable);
+        _cursor = _magic.Cursor;
+        PlaySound(result.Sound);
+        switch (result.Action)
         {
-            int count = _view.Flags[0xB5] != 0 ? 5 : 4;
-            if (step != 0) { _cursor = (_cursor + step + count) % count; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_circle"))
-            {
-                if (_cursor == 4)
-                {
-                    if (!_view.TeleportAvailable) _view.MenuSound(FieldView.MenuInvalid);
-                    else { _view.MenuSound(FieldView.MenuSelect); _magicClass = 4; _cursor = Math.Max(0, _view.TeleportChoices.IndexOf(_view.SavePoint - 1)); }
-                }
-                else if (ClassSpells(_cursor).Count == 0) _view.MenuSound(FieldView.MenuInvalid);
-                else { _view.MenuSound(FieldView.MenuSelect); _magicClass = _cursor; _cursor = 0; }
-            }
-            else if (pressed("ps_triangle") || pressed("ps_cross")) { _view.MenuSound(FieldView.MenuLeave); _page = -1; _view.Battle?.CoverHud(true); }
-            RefreshPage();
-            return true;
-        }
-        if (_magicClass == 4)
-        {
-            var destinations = _view.TeleportChoices;
-            if (step != 0 && destinations.Count > 1) { _cursor = (_cursor + step + destinations.Count) % destinations.Count; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_circle") && destinations.Count > 0)
-            {
-                if (!_view.Teleport(destinations[_cursor])) _view.MenuSound(FieldView.MenuInvalid);
+            case MagicAction.LeavePage:
+                _page = -1;
+                _view.Battle?.CoverHud(true);
+                break;
+            case MagicAction.Teleport:
+                if (!_view.Teleport(result.TargetId)) _view.MenuSound(FieldView.MenuInvalid);
                 else { _view.MenuSound(FieldView.MenuSelect); Show(false); return false; }
-            }
-            else if (pressed("ps_triangle") || pressed("ps_cross")) { _view.MenuSound(FieldView.MenuLeave); _magicClass = -1; _cursor = 4; }
-            RefreshPage();
-            return true;
-        }
-        var spells = ClassSpells(_magicClass);
-        if (step != 0 && spells.Count > 1) { _cursor = (_cursor + step + spells.Count) % spells.Count; _view.MenuSound(FieldView.MenuChange); }
-        if (pressed("ps_circle") && spells.Count > 0)
-        {
-            if (!SpellCastable(spells[_cursor])) _view.MenuSound(FieldView.MenuInvalid);
-            else
-            {
-                _view.MenuSound(FieldView.MenuSelect);
-                // Casting leaves the menu, and the spell plays out in the field.
-                _note = _view.Cast(spells[_cursor]);
+                break;
+            case MagicAction.CastSpell:
+                _note = _view.Cast(result.TargetId);
                 if (_note.Length == 0) { Show(false); return false; }
-            }
+                break;
         }
-        else if (pressed("ps_triangle") || pressed("ps_cross")) { _view.MenuSound(FieldView.MenuLeave); _cursor = _magicClass; _magicClass = -1; }
         RefreshPage();
         return true;
     }
@@ -346,52 +334,32 @@ public sealed partial class FieldMenu : PanelContainer
     private bool SpellCastable(int spell) => _view.Battle?.Ashley is { } ashley && ashley.Mp >= SpellCost(spell) && !ashley.Has(FieldBattle.Silence);
 
     /// <summary>The arts of a weapon category Ashley has reclaimed, in order.</summary>
-    private List<int> CategoryArts(int category)
-    {
-        var list = new List<int>();
-        for (int i = 0; i < 4; i++) if (_view.Arts.Contains(184 + (category - 1) * 4 + i)) list.Add(184 + (category - 1) * 4 + i);
-        return list;
-    }
+    private List<int> CategoryArts(int category) => BreakArtsMenuState.CategoryArts(category, _view.Arts);
 
-    /// <summary>
-    /// The Break Arts page (MENU1.PRG): the equipped category's reclaimed arts, then View Arts. An art of another
-    /// category, or any out of battle mode, is greyed and refused. View Arts lists the ten categories (greyed with no art
-    /// yet); Circle shows one's arts.
-    /// </summary>
     private bool StepArts(Func<string, bool> pressed, int step)
     {
-        if (_artsCategories)
+        _arts.Cursor = _cursor;
+        var result = _arts.Step(pressed, step, _view.Arts, ArtUsable);
+        _cursor = _arts.Cursor;
+        PlaySound(result.Sound);
+        if (result.Action == ArtsAction.UseArt)
         {
-            if (step != 0) { _cursor = (_cursor + step + 10) % 10; _view.MenuSound(FieldView.MenuChange); }
-            // Back on the page, the pointer stands on View Arts (Ep. 3 7:16).
-            if (pressed("ps_circle")) { _view.MenuSound(FieldView.MenuSelect); _artsCategory = _cursor + 1; _artsCategories = false; _cursor = CategoryArts(_artsCategory).Count; }
-            else if (pressed("ps_triangle") || pressed("ps_cross")) { _view.MenuSound(FieldView.MenuLeave); _artsCategories = false; _cursor = CategoryArts(_artsCategory).Count; }
-            RefreshPage();
-            return true;
+            _note = _view.UseArt(result.ArtId);
+            if (_note.Length == 0) { Show(false); return false; }
         }
-        var arts = CategoryArts(_artsCategory);
-        int rows = arts.Count + 1;
-        if (step != 0) { _cursor = (_cursor + step + rows) % rows; _view.MenuSound(FieldView.MenuChange); }
-        if (pressed("ps_circle"))
+        else if (result.Action == ArtsAction.LeavePage)
         {
-            // View Arts opens on the first category, DAGGER (Ep. 3 7:14).
-            if (_cursor == arts.Count) { _view.MenuSound(FieldView.MenuSelect); _artsCategories = true; _cursor = 0; }
-            else if (!ArtUsable(arts[_cursor])) _view.MenuSound(FieldView.MenuInvalid);
-            else
-            {
-                _view.MenuSound(FieldView.MenuSelect);
-                _note = _view.UseArt(arts[_cursor]);
-                if (_note.Length == 0) { Show(false); return false; }
-            }
+            _page = -1;
+            _view.Battle?.CoverHud(true);
         }
-        else if (pressed("ps_triangle") || pressed("ps_cross")) { _view.MenuSound(FieldView.MenuLeave); _page = -1; _view.Battle?.CoverHud(true); }
         RefreshPage();
         return true;
     }
 
     private bool ArtUsable(int art) =>
-        _view.Battle?.Ashley is { } ashley && _view.Battle.Drawn && (art - 184) / 4 + 1 == ashley.Category &&
-        ashley.Hp > _view.Content.Data("spells")["actions"].AsGodotDictionary().GetValueOrDefault(art.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("cost", 0).AsInt32();
+        _view.Battle?.Ashley is { } ashley && BreakArtsMenuState.IsUsable(
+            art, _view.Battle.Drawn, ashley.Category, ashley.Hp,
+            _view.Content.Data("spells")["actions"].AsGodotDictionary().GetValueOrDefault(art.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("cost", 0).AsInt32());
 
     /// <summary>Opens on a container: what Ashley carries and what is stored, L1 and R1 between them, Circle moving one across.</summary>
     public void OpenContainer()
@@ -824,8 +792,8 @@ public sealed partial class FieldMenu : PanelContainer
         else
         {
             if (command is 1 or 2) { _page = Abilities; _cursor = command == 1 ? 1 : 0; }
-            else if (command == 3) { _page = Arts; _artsCategory = Math.Max(1, _view.Battle?.Ashley?.Category ?? 1); _artsCategories = false; }
-            else { _page = Magic; _magicClass = ShortcutClasses[command - 4]; }
+            else if (command == 3) { _page = Arts; _arts.Category = Math.Max(1, _view.Battle?.Ashley?.Category ?? 1); _arts.ViewingCategories = false; }
+            else { _page = Magic; _magic.MagicClass = ShortcutClasses[command - 4]; }
             _view.Battle?.CoverHud(true, window: true, banner: true);
             // The field stays as dark under the page as under the shortcut menu (Episode 4 at 3:16).
             _view.DimField(FieldView.ShortcutDim);
@@ -1506,8 +1474,8 @@ public sealed partial class FieldMenu : PanelContainer
                 return true;
             }
             if (pressed("ps_circle") && _row == Arts && _artsRefused) { _view.SystemBox.Text = ""; _artsRefused = false; }
-            if (pressed("ps_circle") && _row == Magic) { _magicClass = -1; _view.Battle?.CoverHud(true, window: true); }
-            if (pressed("ps_circle") && _row == Arts) { _artsCategory = Math.Max(1, _view.Battle?.Ashley?.Category ?? 1); _artsCategories = false; _view.Battle?.CoverHud(true, window: true); }
+            if (pressed("ps_circle") && _row == Magic) { _magic.MagicClass = -1; _view.Battle?.CoverHud(true, window: true); }
+            if (pressed("ps_circle") && _row == Arts) { _arts.Category = Math.Max(1, _view.Battle?.Ashley?.Category ?? 1); _arts.ViewingCategories = false; _view.Battle?.CoverHud(true, window: true); }
             if (pressed("ps_circle")) { _page = _row; _cursor = 0; _note = ""; _topic = -1; _area = 0; _abilityKind = -1; if (_page == Abilities) _view.Battle?.CoverHud(true, window: true); if (_page == Data) { _cursor = 0; _items.Enter(); _items.ShowAshley(null, ""); } if (_page == Options) _settings.Open(_view); if (_page == Items) { _category = ItemMenu.Options; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } if (_page == Map && _view.Content.Has("map_menu")) _map.Open(_view, 0, _view.Gameplay.Yaw); if (_page == Status && _view.Content.Has("status_menu")) { _status.Open(); _statusWho = null; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } }
             else if (pressed("ps_triangle") || pressed("ps_cross")) { Show(false); return false; }
         }
@@ -2086,7 +2054,7 @@ public sealed partial class FieldMenu : PanelContainer
             var strings = page["strings"].AsGodotArray();
             var menuNames = _view.Content.Has("battle_text") ? _view.Content.Data("battle_text")["menu"].AsGodotArray() : new Godot.Collections.Array();
             string header = menuNames.Count > Magic ? menuNames[Magic].AsGodotDictionary()["text"].AsString() : "MAGIC";
-            if (_magicClass < 0)
+            if (_magic.MagicClass < 0)
             {
                 var names = new List<string>();
                 var kinds = new List<int>();
@@ -2097,7 +2065,7 @@ public sealed partial class FieldMenu : PanelContainer
                     : SystemBox.Entry(strings, _cursor * 3 + (ClassSpells(_cursor).Count == 0 ? 2 : 1));
                 _list.Set(names, _cursor, header, help, kinds: kinds, titled: !_shortcut);
             }
-            else if (_magicClass == 4)
+            else if (_magic.MagicClass == 4)
             {
                 var teleport = page["teleport_strings"].AsGodotArray();
                 var destinations = _view.TeleportChoices;
@@ -2111,9 +2079,9 @@ public sealed partial class FieldMenu : PanelContainer
             }
             else
             {
-                var spells = ClassSpells(_magicClass);
-                var all = page["classes"].AsGodotArray()[_magicClass].AsGodotArray();
-                int first = new[] { 12, 30, 36, 54 }[_magicClass];
+                var spells = ClassSpells(_magic.MagicClass);
+                var all = page["classes"].AsGodotArray()[_magic.MagicClass].AsGodotArray();
+                int first = new[] { 12, 30, 36, 54 }[_magic.MagicClass];
                 var actions = _view.Content.Data("spells")["actions"].AsGodotDictionary();
                 // Eight rows at most, the window following the cursor.
                 int top = Math.Clamp(_cursor - 7, 0, Math.Max(0, spells.Count - 8));
@@ -2122,7 +2090,7 @@ public sealed partial class FieldMenu : PanelContainer
                 var kinds = shown.ConvertAll(id => SpellCastable(id) ? 0 : 1);
                 int chosen = spells.Count > 0 ? spells[_cursor] : 0, index = 0;
                 for (int i = 0; i < all.Count; i++) if (all[i].AsInt32() == chosen) index = i;
-                _list.Set(names, _cursor - top, header, spells.Count > 0 ? SystemBox.Entry(strings, first + index) : "", sub: (SystemBox.Entry(strings, _magicClass * 3), -1), kinds: kinds,
+                _list.Set(names, _cursor - top, header, spells.Count > 0 ? SystemBox.Entry(strings, first + index) : "", sub: (SystemBox.Entry(strings, _magic.MagicClass * 3), -1), kinds: kinds,
                     cost: spells.Count > 0 ? ("MP", SpellCost(chosen).ToString()) : null, titled: !_shortcut);
             }
         }
@@ -2131,7 +2099,7 @@ public sealed partial class FieldMenu : PanelContainer
             var strings = _view.Content.Data("break_arts")["strings"].AsGodotArray();
             var menuNames = _view.Content.Has("battle_text") ? _view.Content.Data("battle_text")["menu"].AsGodotArray() : new Godot.Collections.Array();
             string header = menuNames.Count > Arts ? menuNames[Arts].AsGodotDictionary()["text"].AsString() : "BREAK ARTS";
-            if (_artsCategories)
+            if (_arts.ViewingCategories)
             {
                 // Eight rows at most, the window following the cursor, so the list keeps clear of the help.
                 var names = new List<string>();
@@ -2146,7 +2114,7 @@ public sealed partial class FieldMenu : PanelContainer
             }
             else
             {
-                var arts = CategoryArts(_artsCategory);
+                var arts = CategoryArts(_arts.Category);
                 var actions = _view.Content.Data("spells")["actions"].AsGodotDictionary();
                 var names = arts.ConvertAll(a => actions.GetValueOrDefault(a.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("name", "").AsString());
                 var kinds = arts.ConvertAll(a => ArtUsable(a) ? 0 : 1);
@@ -2156,7 +2124,7 @@ public sealed partial class FieldMenu : PanelContainer
                 string help = onArt ? SystemBox.Entry(strings, 32 + arts[_cursor] - 184) : SystemBox.Entry(strings, 31);
                 // NEXT: the kills still wanted for the category's next art (none once all four are back).
                 (string, string)? next = null;
-                int row = _artsCategory % 10, learned = arts.Count;
+                int row = _arts.Category % 10, learned = arts.Count;
                 if (learned < 4)
                 {
                     var thresholds = _view.Content.Data("spells")["art_kills"].AsGodotArray()[row].AsGodotArray();
@@ -2164,7 +2132,7 @@ public sealed partial class FieldMenu : PanelContainer
                 }
                 (string, string)? cost = onArt ? ("HP", actions.GetValueOrDefault(arts[_cursor].ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("cost", 0).AsInt32().ToString()) : null;
                 // BREAK ARTS is dimmed over the page out of battle mode only (Ep. 3 7:01 against 7:09).
-                _list.Set(names, _cursor, header, help, next, sub: (SystemBox.Entry(strings, (_artsCategory - 1) * 3), 3 + _artsCategory), kinds: kinds, cost: cost, headerDimmed: _view.Battle?.Drawn != true, titled: !_shortcut);
+                _list.Set(names, _cursor, header, help, next, sub: (SystemBox.Entry(strings, (_arts.Category - 1) * 3), 3 + _arts.Category), kinds: kinds, cost: cost, headerDimmed: _view.Battle?.Drawn != true, titled: !_shortcut);
             }
         }
         else if (reclaimList)

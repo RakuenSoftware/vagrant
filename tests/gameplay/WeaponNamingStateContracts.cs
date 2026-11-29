@@ -178,6 +178,38 @@ internal static class WeaponNamingStateContracts
         if (rClose.Event != ReclaimEvent.Close || !rClose.ClearMessage)
             throw new InvalidOperationException("ReclaimState stage 3 dismiss did not close.");
 
-        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU8 keyboard, MENU4 status, MENU2 reclaim and BattleFighter status icons/limbs without Godot");
+        // MagicMenuState (MENU0) & BreakArtsMenuState (MENU1).
+        var magic = new MagicMenuState();
+        var mOpen = magic.Step(a => a == "ps_circle", 0, true, true, 2, new[] { 0, 1, 2 }, c => c == 0 ? new[] { 10, 11 } : Array.Empty<int>(), s => s == 10);
+        if (magic.MagicClass != 0 || mOpen.Sound != MenuSound.Select)
+            throw new InvalidOperationException("MagicMenuState did not open class 0.");
+        var mCast = magic.Step(a => a == "ps_circle", 0, true, true, 2, new[] { 0, 1, 2 }, _ => new[] { 10, 11 }, s => s == 10);
+        if (mCast.Action != MagicAction.CastSpell || mCast.TargetId != 10)
+            throw new InvalidOperationException("MagicMenuState did not cast castable spell 10.");
+        magic.Step(a => a == "ps_cross", 0, true, true, 2, new[] { 0, 1, 2 }, _ => new[] { 10, 11 }, _ => true);
+        magic.Cursor = 4; // Teleport
+        magic.Step(a => a == "ps_circle", 0, true, true, 2, new[] { 0, 1, 2 }, _ => Array.Empty<int>(), _ => true);
+        if (magic.MagicClass != 4 || magic.Cursor != 1)
+            throw new InvalidOperationException("MagicMenuState Teleport did not preselect current savePoint-1.");
+        var mTele = magic.Step(a => a == "ps_circle", 1, true, true, 2, new[] { 0, 1, 2 }, _ => Array.Empty<int>(), _ => true);
+        if (mTele.Action != MagicAction.Teleport || mTele.TargetId != 2)
+            throw new InvalidOperationException("MagicMenuState Teleport did not return destination 2.");
+
+        var arts = new BreakArtsMenuState { Category = 1 };
+        var reclaimed = new List<int> { 184, 185, 188 };
+        if (BreakArtsMenuState.CategoryArts(1, reclaimed).Count != 2 || !BreakArtsMenuState.IsUsable(184, true, 1, 100, 25) || BreakArtsMenuState.IsUsable(184, false, 1, 100, 25))
+            throw new InvalidOperationException("BreakArtsMenuState CategoryArts/IsUsable mismatch.");
+        var aUse = arts.Step(a => a == "ps_circle", 0, reclaimed, _ => true);
+        if (aUse.Action != ArtsAction.UseArt || aUse.ArtId != 184)
+            throw new InvalidOperationException("BreakArtsMenuState did not use art 184.");
+        arts.Cursor = 2; // View Arts
+        arts.Step(a => a == "ps_circle", 0, reclaimed, _ => true);
+        if (!arts.ViewingCategories || arts.Cursor != 0)
+            throw new InvalidOperationException("BreakArtsMenuState did not open View Arts category picker.");
+        arts.Step(a => a == "ps_circle", 1, reclaimed, _ => true); // category 2 (index 1)
+        if (arts.ViewingCategories || arts.Category != 2 || arts.Cursor != 1)
+            throw new InvalidOperationException("BreakArtsMenuState did not select category 2 and place cursor on View Arts.");
+
+        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU0 magic, MENU1 arts, MENU2 reclaim, MENU4 status, MENU8 keyboard and BattleFighter status icons/limbs without Godot");
     }
 }
