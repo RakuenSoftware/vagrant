@@ -84,10 +84,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
     /// <summary>The field camera around Ashley once the events hand control back.</summary>
     public readonly GameplayCamera Gameplay = new();
+    private readonly RoomCollision _collision = new();
     private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
     private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
-    public float? FloorAt(System.Numerics.Vector3 point) => FloorAt(ToGodot(point));
-    public bool Stairs(System.Numerics.Vector3 point) => Stairs(ToGodot(point));
+    public float? FloorAt(System.Numerics.Vector3 point) => _collision.FloorAt(point, p => PlatformTop(ToGodot(p)), p => CrateTop(ToGodot(p)));
+    public bool Stairs(System.Numerics.Vector3 point) => _collision.Stairs(point);
     /// <summary>Whether Ashley is under the player's control: no event runs and the camera is back on her.</summary>
     public bool Controlled { get; private set; }
     /// <summary>The player's actor, Ashley, in slot 0.</summary>
@@ -1686,12 +1687,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 return Error.Ok;
             }
             case TileBlock block:
-            {
-                // A blocked tile has blocking class 5 (bits 10 to 12 of its attributes); unblocking makes it plain floor.
-                int width = _columns / 4, index = block.TileZ * width + block.TileX;
-                if (index >= 0 && index < _attributes.Length) _attributes[index] = (_attributes[index] & ~(7L << 10)) | (block.Blocked ? 5L << 10 : 0);
+                _collision.BlockTile(block.TileX, block.TileZ, block.Blocked);
                 return Error.Ok;
-            }
             case WeatherDrift drift:
                 _rain.Drifting = drift.On;
                 return Error.Ok;
@@ -2797,12 +2794,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>The room's floor height (retail y) under a map position, from the collision map's 32-unit sub-cells.</summary>
-    public float FloorHeight(Vector3 position)
-    {
-        int x = (int)Mathf.Floor(position.X / 32), z = (int)Mathf.Floor(position.Z / 32);
-        if (x < 0 || z < 0 || x >= _columns || z >= _rows) return position.Y;
-        return PlatformTop(position) ?? CrateTop(position) ?? _heights[z * _columns + x];
-    }
+    public float FloorHeight(Vector3 position) =>
+        _collision.FloorHeight(ToNumeric(position), p => PlatformTop(ToGodot(p)), p => CrateTop(ToGodot(p)));
 
     /// <summary>
     /// A scripted group animation (see MapConversion.GroupScripts): its commands, where it is in them, and the moving
@@ -3175,7 +3168,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>The room's collision map in tiles: its width and depth.</summary>
-    public (int Width, int Depth) Tiles => (_columns / 4, _rows / 4);
+    public (int Width, int Depth) Tiles => (_collision.TileColumns, _collision.TileRows);
 
     /// <summary>How many platforms the room has (its 184-byte records at 0x800f1ca0).</summary>
     public int PlatformCount => _platforms.Count;
@@ -3436,7 +3429,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 Orientation = record.GetValueOrDefault("orientation", -1).AsInt32(), Node = node,
             };
             int x = tile[0].AsInt32(), z = tile[1].AsInt32();
-            float ground = _heights.Length == 0 ? 0 : _heights[Math.Clamp(z * 4 + 2, 0, _rows - 1) * _columns + Math.Clamp(x * 4 + 2, 0, _columns - 1)];
+            float ground = _collision.TileCentreHeight(x, z);
             crate.Bottom = ground - record["stack"].AsInt32() * 128;
             // 0x80099c78: an initial matching magnetic support raises this block by another cube.
             if (crate.Kind >= 5 && _crates.Exists(lower => lower.Kind == crate.Kind && lower.X == x && lower.Z == z && lower.Bottom == crate.Bottom + 128))
@@ -3542,212 +3535,46 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return true;
     }
 
-    /// <summary>The room's floor heights by 32-unit sub-cell and its tile attribute words, read once as it loads.</summary>
-    private float[] _heights = Array.Empty<float>();
-    private long[] _attributes = Array.Empty<long>();
-    private int _columns, _rows;
-
     private void ReadFloor()
     {
         var floor = Document.GetValueOrDefault("floor", new GDictionary()).AsGodotDictionary();
-        _columns = floor.Count == 0 ? 0 : floor["columns"].AsInt32();
-        _rows = floor.Count == 0 ? 0 : floor["rows"].AsInt32();
-        var heights = floor.Count == 0 ? new GArray() : floor["heights"].AsGodotArray();
-        _heights = new float[heights.Count];
-        for (int i = 0; i < heights.Count; i++) _heights[i] = heights[i].AsSingle();
+        int columns = floor.Count == 0 ? 0 : floor["columns"].AsInt32();
+        int rows = floor.Count == 0 ? 0 : floor["rows"].AsInt32();
+        var rawHeights = floor.Count == 0 ? new GArray() : floor["heights"].AsGodotArray();
+        var heights = new float[rawHeights.Count];
+        for (int i = 0; i < rawHeights.Count; i++) heights[i] = rawHeights[i].AsSingle();
         var words = Document.GetValueOrDefault("tile_attributes", new GArray()).AsGodotArray();
-        _attributes = new long[words.Count];
-        for (int i = 0; i < words.Count; i++) _attributes[i] = words[i].AsInt64();
-        var marks = floor.Count == 0 ? new GArray() : floor.GetValueOrDefault("marks", new GArray()).AsGodotArray();
-        _marks = new bool[marks.Count];
-        for (int i = 0; i < marks.Count; i++) _marks[i] = marks[i].AsInt32() != 0;
-        var ceilings = floor.Count == 0 ? new GArray() : floor.GetValueOrDefault("ceilings", new GArray()).AsGodotArray();
-        _ceilings = new int[ceilings.Count];
-        for (int i = 0; i < ceilings.Count; i++) _ceilings[i] = ceilings[i].AsInt32();
+        var attributes = new long[words.Count];
+        for (int i = 0; i < words.Count; i++) attributes[i] = words[i].AsInt64();
+        var rawMarks = floor.Count == 0 ? new GArray() : floor.GetValueOrDefault("marks", new GArray()).AsGodotArray();
+        var marks = new bool[rawMarks.Count];
+        for (int i = 0; i < rawMarks.Count; i++) marks[i] = rawMarks[i].AsInt32() != 0;
+        var rawCeilings = floor.Count == 0 ? new GArray() : floor.GetValueOrDefault("ceilings", new GArray()).AsGodotArray();
+        var ceilings = new int[rawCeilings.Count];
+        for (int i = 0; i < rawCeilings.Count; i++) ceilings[i] = rawCeilings[i].AsInt32();
+        var rawLinks = Document.GetValueOrDefault("zone_links", new GArray()).AsGodotArray();
+        var links = new uint[rawLinks.Count];
+        for (int i = 0; i < rawLinks.Count; i++) links[i] = (uint)rawLinks[i].AsInt64();
+        _collision.Load(columns, rows, heights, attributes, marks, ceilings, links);
     }
 
-    /// <summary>By 32-unit sub-cell, the collision map's ceiling layer (y down).</summary>
-    private int[] _ceilings = Array.Empty<int>();
-
-    /// <summary>
-    /// The ceiling over a map position (BATTLE.PRG 0x8008dd0c, its 15 bits taken signed), 0 off the collision map. A
-    /// ceiling layer height below the map's zero plane marks no ceiling, which reads as 0xF810: 2032 above the plane.
-    /// </summary>
-    public int CeilingAt(int x, int z)
-    {
-        if (_ceilings.Length == 0 || (uint)(x >> 7) >= (uint)(_columns / 4) || (uint)(z >> 7) >= (uint)(_rows / 4)) return 0;
-        int ceiling = _ceilings[(z >> 5) * _columns + (x >> 5)];
-        return ceiling > 0 ? -2032 : ceiling << 17 >> 17;
-    }
-
-    /// <summary>By 32-unit sub-cell, whether its floor byte has its flag (bit 7 of the collision block byte).</summary>
-    private bool[] _marks = Array.Empty<bool>();
-
-    /// <summary>
-    /// A sub-cell's floor as BATTLE.PRG's enemies read it (0x8008dc7c, at a map position): the height (y down) kept to
-    /// 15 bits, with bit 15 the floor byte's flag, which reads as none; -32768 off the collision map.
-    /// </summary>
-    public short Sample(int x, int z)
-    {
-        if (_heights.Length == 0 || (uint)(x >> 7) >= (uint)(_columns / 4) || (uint)(z >> 7) >= (uint)(_rows / 4)) return -32768;
-        int i = (z >> 5) * _columns + (x >> 5);
-        return (short)((int)_heights[i] & 0x7FFF | (i < _marks.Length && _marks[i] ? 0x8000 : 0));
-    }
-
-    /// <summary>
-    /// A tile's floor as the enemies' map takes it (BATTLE.PRG 0x800e71dc, in <see cref="Sample"/>'s form): of its centre and the
-    /// sixteen 32-unit points at its sub-cells' corners, the lowest by their 15-bit heights (those marked "no floor"
-    /// as well), which keeps that sample's flag; but where any point reads none and no two-by-two block of them (all
-    /// but the block of points (2, 2) to (3, 3)) is whole, the point (2, 2) alone.
-    /// </summary>
-    public short TileFloor(int x, int z)
-    {
-        int bx = x * 128, bz = z * 128;
-        short best = Sample(bx + 64, bz + 64), centre = 0;
-        int missing = 0;
-        for (int i = 0; i < 16; i++)
-        {
-            short v = Sample(bx + (i >> 2) * 32, bz + (i & 3) * 32);
-            if (i == 10) centre = v;
-            if (v < 0) missing |= 1 << i;
-            if (best << 17 >> 17 < v << 17 >> 17) best = v;
-        }
-        if (missing == 0) return best;
-        int whole = ~missing;
-        foreach (int k in new[] { 0, 1, 2, 4, 5, 6, 8, 9 }) if ((whole & 0x33 << k) == 0x33 << k) return best;
-        return centre;
-    }
-
-    /// <summary>Whether whoever stands on a tile is perceived wherever it is (its attribute bit 29, the grid's 0x2000 at 0x800f58b8).</summary>
-    public bool Perceived(int x, int z) => (TileAttributes(x, z) >> 29 & 1) != 0;
-
-    /// <summary>The floor height under a map position, or null outside the room's collision map.</summary>
-    public float? FloorAt(Vector3 position)
-    {
-        int x = (int)Mathf.Floor(position.X / 32), z = (int)Mathf.Floor(position.Z / 32);
-        if (x < 0 || z < 0 || x >= _columns || z >= _rows) return null;
-        // A tile whose blocking class is 5 has no floor to stand on.
-        // A platform is floor even over the shaft or pit it rides in.
-        if (PlatformTop(position) is { } platform) return platform;
-        if (Solid(position)) return null;
-        if (CrateTop(position) is { } crate) return crate;
-        // A pit has no landing at its encoded zero plane. Let the body pass retail's Y > 16
-        // fall threshold (0x80074f44..0x80074f58); StepControl returns Ashley to her arrival.
-        return (TileAttributes(x / 4, z / 4) & 1 << 17) != 0 ? 32 : _heights[z * _columns + x];
-    }
+    public int CeilingAt(int x, int z) => _collision.CeilingAt(x, z);
+    public short Sample(int x, int z) => _collision.Sample(x, z);
+    public short TileFloor(int x, int z) => _collision.TileFloor(x, z);
+    public bool Perceived(int x, int z) => _collision.Perceived(x, z);
+    public float? FloorAt(Vector3 position) => FloorAt(ToNumeric(position));
 
     private bool _jumpPressed;
 
-    /// <summary>Whether a position is on a stair tile (attribute bit 5), where rises are not walls.</summary>
-    public bool Stairs(Vector3 position) => (TileAttributes((int)Mathf.Floor(position.X / 128), (int)Mathf.Floor(position.Z / 128)) & 1 << 5) != 0;
+    public bool Stairs(Vector3 position) => _collision.Stairs(ToNumeric(position));
 
-    /// <summary>
-    /// A walking route across the room's collision map from one map position to another, as the centres of the
-    /// 16-unit route cells it passes, ending at the destination; empty when there is none. A step may climb at most
-    /// maximumRise units (96 by default). Each cell clears Ashley's radius against the room's full and diagonal
-    /// walls; the finer route grid fits her body into a 128-unit corridor. The search is A* over the eight neighbours,
-    /// and the route keeps only its turning points. Not retail's: no retail actor walks by it; the field contracts steer their stand-in player by it.
-    /// </summary>
-    public List<Vector3> Path(Vector3 from, Vector3 to, float maximumRise = FieldPlayer.StepHeight)
-    {
-        var route = new List<Vector3>();
-        if (_heights.Length == 0) return route;
-        int nativeColumns = _columns, columns = _columns * 2, rows = _rows * 2, cell = 16;
-        var heights = _heights;
-        float Height(int x, int z) => heights[(z / 2) * nativeColumns + x / 2];
-        bool Inside(int x, int z) => x >= 0 && z >= 0 && x < columns && z < rows;
-        var offsets = new Vector3[8];
-        for (int i = 0; i < offsets.Length; i++) offsets[i] = new Vector3(Mathf.Cos(i * Mathf.Pi / 4), 0, Mathf.Sin(i * Mathf.Pi / 4)) * FieldPlayer.Radius;
-        var clearance = new sbyte[columns * rows];
-        bool Clear(int x, int z)
-        {
-            int index = z * columns + x;
-            if (clearance[index] != 0) return clearance[index] > 0;
-            clearance[index] = -1;
-            var centre = new Vector3((x + 0.5f) * cell, Height(x, z), (z + 0.5f) * cell);
-            if (Solid(centre)) return false;
-            foreach (var offset in offsets)
-            {
-                var sample = centre + offset;
-                int sx = (int)Mathf.Floor(sample.X / cell), sz = (int)Mathf.Floor(sample.Z / cell);
-                if (!Inside(sx, sz) || Solid(sample) || centre.Y - Height(sx, sz) > maximumRise) return false;
-            }
-            clearance[index] = 1;
-            return true;
-        }
-        (int, int) Cell(Vector3 p) => (Math.Clamp((int)Mathf.Floor(p.X / cell), 0, columns - 1), Math.Clamp((int)Mathf.Floor(p.Z / cell), 0, rows - 1));
-        var start = Cell(from);
-        var goal = Cell(to);
-        var cost = new Dictionary<(int, int), float> { [start] = 0 };
-        var came = new Dictionary<(int, int), (int, int)>();
-        var open = new PriorityQueue<(int, int), float>();
-        open.Enqueue(start, 0);
-        bool found = false;
-        var visited = new HashSet<(int, int)>();
-        while (open.Count > 0)
-        {
-            var current = open.Dequeue();
-            if (!visited.Add(current)) continue;
-            if (current == goal) { found = true; break; }
-            var (cx, cz) = current;
-            for (int dz = -1; dz <= 1; dz++)
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    if (dx == 0 && dz == 0) continue;
-                    int nx = cx + dx, nz = cz + dz;
-                    if (!Inside(nx, nz) || Height(cx, cz) - Height(nx, nz) > maximumRise || Blocked(nx / 8, nz / 8) && (nx / 8, nz / 8) != (goal.Item1 / 8, goal.Item2 / 8)) continue;
-                    if ((nx, nz) != goal && !Clear(nx, nz)) continue;
-                    // A diagonal may not cut a corner.
-                    if (dx != 0 && dz != 0 && (!Clear(cx + dx, cz) || !Clear(cx, cz + dz))) continue;
-                    float next = cost[current] + (dx != 0 && dz != 0 ? 1.4142f : 1);
-                    if (cost.TryGetValue((nx, nz), out var known) && known <= next) continue;
-                    cost[(nx, nz)] = next;
-                    came[(nx, nz)] = current;
-                    open.Enqueue((nx, nz), next + new Vector2(goal.Item1 - nx, goal.Item2 - nz).Length());
-                }
-        }
-        if (!found) return route;
-        var cells = new List<(int, int)>();
-        for (var c = goal; c != start; c = came[c]) cells.Add(c);
-        cells.Reverse();
-        (int, int)? direction = null;
-        for (int i = 0; i < cells.Count - 1; i++)
-        {
-            var step = (cells[i + 1].Item1 - cells[i].Item1, cells[i + 1].Item2 - cells[i].Item2);
-            if (step != direction && i > 0) route.Add(new Vector3((cells[i].Item1 + 0.5f) * cell, Height(cells[i].Item1, cells[i].Item2), (cells[i].Item2 + 0.5f) * cell));
-            direction = step;
-        }
-        route.Add(to);
-        return route;
-    }
-    /// <summary>
-    /// Whether a position is solid by its tile's blocking class (bits 10 to 12): 5 the whole tile, and 1 to 4 the
-    /// half beyond a diagonal or an edge, by the position within the tile (fx, fz from 0 to 127): 1 where fx + fz is
-    /// over 128, 2 where fx is over fz, 3 where fx + fz is under 128, 4 where fx is under fz.
-    /// </summary>
-    public bool Solid(Vector3 position)
-    {
-        int x = (int)Mathf.Floor(position.X / 128), z = (int)Mathf.Floor(position.Z / 128);
-        float fx = position.X - x * 128, fz = position.Z - z * 128;
-        return (TileAttributes(x, z) >> 10 & 7) switch
-        {
-            5 => true, 1 => fx + fz > 128, 2 => fx > fz, 3 => fx + fz < 128, 4 => fx < fz, _ => false,
-        };
-    }
+    public List<Vector3> Path(Vector3 from, Vector3 to, float maximumRise = FieldPlayer.StepHeight) =>
+        _collision.Path(ToNumeric(from), ToNumeric(to), maximumRise).ConvertAll(ToGodot);
 
-    /// <summary>Whether a collision tile's blocking class (bits 10 to 12 of its attributes) is 5.</summary>
-    public bool Blocked(int x, int z) => (TileAttributes(x, z) >> 10 & 7) == 5;
-
-    /// <summary>The zone a tile is in (its attribute bits 23 to 26), which enemies route between.</summary>
-    public int TileZone(int x, int z) => (int)(TileAttributes(x, z) >> 23 & 15);
-
-    /// <summary>The room's link from one zone to another (<see cref="Installation.MapConversion"/>'s "zone_links"), 0 for none.</summary>
-    public uint ZoneLink(int to, int from)
-    {
-        var links = Document.GetValueOrDefault("zone_links", new GArray()).AsGodotArray();
-        int index = to * 16 + from;
-        return index < links.Count ? (uint)links[index].AsInt64() : 0;
-    }
+    public bool Solid(Vector3 position) => _collision.Solid(ToNumeric(position));
+    public bool Blocked(int x, int z) => _collision.Blocked(x, z);
+    public int TileZone(int x, int z) => _collision.TileZone(x, z);
+    public uint ZoneLink(int to, int from) => _collision.ZoneLink(to, from);
 
 
     private Dictionary<(int, int), List<(int Y, Vector3 Color)>>? _floorLight;
@@ -5435,13 +5262,12 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 {
                     opened["opened"] = true;
                     var at = opened["tile"].AsGodotArray();
-                    int kind = opened["kind"].AsInt32(), width = _columns / 4;
+                    int kind = opened["kind"].AsInt32();
                     for (int part = 0; part < (kind is >= 4 and <= 7 ? 2 : 1); part++)
                     {
                         int dx = part == 0 ? 0 : kind == 5 ? 1 : kind == 7 ? -1 : 0;
                         int dz = part == 0 ? 0 : kind == 4 ? -1 : kind == 6 ? 1 : 0;
-                        int index = (at[1].AsInt32() + dz) * width + at[0].AsInt32() + dx;
-                        if (index >= 0 && index < _attributes.Length) _attributes[index] ^= 5L << 10;
+                        _collision.ToggleTileBlock(at[0].AsInt32() + dx, at[1].AsInt32() + dz);
                     }
                 }
             }, paired);
@@ -5678,13 +5504,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>A collision tile's attribute word, or 0 outside the room.</summary>
-    public long TileAttributes(int x, int z, int level = 0)
-    {
-        if (level >= 2) return level - 2 < _platforms.Count ? _platforms[level - 2].Attributes : 0;
-        int width = _columns / 4, depth = _rows / 4;
-        if (x < 0 || z < 0 || x >= width || z >= depth || z * width + x >= _attributes.Length) return 0;
-        return _attributes[z * width + x];
-    }
+    public long TileAttributes(int x, int z, int level = 0) =>
+        level >= 2 ? (level - 2 < _platforms.Count ? _platforms[level - 2].Attributes : 0) : _collision.TileAttributes(x, z);
 
     /// <summary>
     /// Takes the first door on Ashley's tile whose flag test passes (a door needing a flag value skips while the flag

@@ -90,6 +90,9 @@ score reckoning, rank thresholds, bonus reel selection and 30 Hz timing.
 `gameplay/field/WeatherState.cs` owns 30 Hz rain and ember simulation, while
 `WolEngine.Core`'s `Ps1GpuCanvas` owns the reusable PlayStation 1 2D GPU
 VRAM/ordering-table rasterizer behind `RetailScreen`.
+`gameplay/field/RoomCollision.cs` owns the room's floor/ceiling heightmaps,
+tile attributes (stairs, pits, diagonal/full blocking), enemy tile sampling
+and A* pathfinding in portable `System.Numerics` coordinates.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
