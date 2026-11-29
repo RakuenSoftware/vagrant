@@ -109,7 +109,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     public FieldView() => _events = new(this);
 
-    private readonly Dictionary<int, GDictionary> _boxes = new();
     private GDictionary? _balloonShapes;
     private Texture2D? _paper;
     private bool _oddFrame;
@@ -161,8 +160,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// </summary>
     private bool _hideFirstPerson;
     private float _roomNear = -1;
-    /// <summary>Pad buttons newly pressed since a button wait began, in the retail bit order.</summary>
-    private int _pressedButtons;
     private Tween? _musicFade;
     private readonly HashSet<int> _hiddenGroups = new();
 
@@ -274,7 +271,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>Whether she walks on into the room she arrives in while the screen fades in.</summary>
     private bool _walkIn;
     /// <summary>The numbers messages print (1b), ten slots.</summary>
-    private readonly int[] _integers = new int[10];
     /// <summary>The fade the next room change uses (6c): 0, 4 and 5 black, 1 white, 2 a wipe, 3 none, and levels a frame.</summary>
     private (int Effect, int Speed) _transitionFade = (0, 8);
     /// <summary>Where Ashley enters the next room: tile, facing and floor level. Levels 2 and up identify platforms.</summary>
@@ -677,7 +673,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             // belong to that completed battle and survive those presentations; loading a save discards them.
             if (resume) _dropped.Clear();
             _sounds.Clear();
-            _boxes.Clear();
             _events.ResetRoomWaits();
             _afterLid = null;
             _floorLight = null;
@@ -1218,6 +1213,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             error = PresentActor(receipt, actor, command.PlaceActorOnFloor);
         else if (command.Field is EventAudioCommand audio)
             error = PresentAudio(receipt, audio);
+        else if (command.Field is EventDialogueCommand dialogue)
+            error = PresentDialogue(receipt, dialogue);
         else if (command.Field is { } field)
             error = PresentField(receipt, field, command.Pace);
         else
@@ -1285,6 +1282,72 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             default:
                 return Field.Present(receipt, command, _events.Complete);
         }
+    }
+
+    private Error PresentDialogue(in PresentationReceipt receipt, EventDialogueCommand command)
+    {
+        switch (command)
+        {
+            case DialogueOpen show:
+            {
+                string name = "box" + show.Box;
+                if (show.Text == null)
+                {
+                    Field.CloseDialogue(name);
+                    return Error.Ok;
+                }
+
+                var geometry = show.Layout;
+                if (geometry.Anchor is { } anchor && Actor(anchor) is { } speaker)
+                {
+                    geometry = Anchor(geometry, speaker);
+                    _events.PositionDialogueBox(show.Box, geometry.X, geometry.Y);
+                }
+                geometry = show.Fit(geometry);
+                int flags = geometry.Flags;
+                if ((flags & 15) == 4)
+                {
+                    _messageFrames = 0;
+                    _scriptBox = show.Box;
+                    SystemBox.Open((geometry.Height - 4) / Installation.DialogueConversion.LineHeight, (flags >> 8) & 15);
+                    SystemBox.Text = show.Text.Text;
+                    if (show.Awaited)
+                    {
+                        _events.ClearButtons();
+                        _events.WaitFor(receipt, () => _scriptBox != show.Box || _events.IsButtonPressed(EventButtons.Circle | EventButtons.Cross));
+                    }
+                    return Error.Ok;
+                }
+
+                bool balloon = (flags & 15) is 1 or 5 or 7;
+                var (shape, shapeFrames) = balloon ? Balloon(geometry) : (null, 0);
+                var style = new DialogueStyle(new Vector2(geometry.X, geometry.Y), new Vector2(geometry.Width, geometry.Height),
+                    new Vector2(5, show.TopPadding(geometry.Height)), Frameless: balloon, ShowPortrait: false, Wrap: false,
+                    Alignment: show.Centered ? HorizontalAlignment.Center : HorizontalAlignment.Left,
+                    Shape: shape, ShapeTicks: EventTicks(shapeFrames));
+                var result = Field.OpenDialogue(name, new DialogueMessage(show.Text), style);
+                if (result != Error.Ok || !show.Awaited) return result;
+                return Field.WaitForDialogue(name, receipt, (in PresentationReceipt completed, in DialogueAnswer _) => _events.Complete(completed));
+            }
+            case DialogueClose close:
+                if (_scriptBox >= 0 && (close.Box < 0 || close.Box == _scriptBox)) { SystemBox.Text = ""; _scriptBox = -1; }
+                for (int i = 0; i < 8; i++)
+                    if (close.Box < 0 || close.Box == i) Field.CloseDialogue("box" + i);
+                break;
+            case DialogueDuration duration:
+                Field.RetimeDialogueShape("box" + duration.Box, EventTicks(duration.Frames));
+                break;
+            case DialogueChoose choice:
+                BeginChoice(receipt, choice);
+                break;
+            case DialogueSkipped skipped:
+                for (int i = 0; i < 8; i++) Field.CloseDialogue("box" + i);
+                if (skipped.StopMusic && MusicPlaying) { _musicFade?.Kill(); _driver.Stop(); }
+                break;
+            default:
+                return Error.Unavailable;
+        }
+        return Error.Ok;
     }
 
     private Error PresentAudio(PresentationReceipt receipt, EventAudioCommand command)
@@ -1407,6 +1470,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>A flow let go of what it waited on (a skip, or the flow ending): the wait is dropped.</summary>
     void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt)
     {
+        if (_choice is { } choice && choice.Id == receipt)
+        {
+            foreach (int box in choice.Boxes) Field.SetDialogueShade("box" + box, Colors.White);
+            _choice = null;
+        }
         Field.CancelDialogueWait(receipt);
         Field.CancelCommand(receipt);
     }
@@ -1539,21 +1607,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     if (removed != Error.Ok) return removed;
                 }
                 return Error.Ok;
-            case "text.duration":
-                if (_boxes.TryGetValue(args["box"].AsInt32(), out var opened)) opened["open_frames"] = args["frames"];
-                // A balloon already up (or closing) takes the new time too.
-                Field.RetimeDialogueShape("box" + args["box"].AsInt32(), EventTicks(args["frames"].AsInt32()));
-                return Error.Ok;
-            case "wait.button":
-            {
-                // Ends on a newly pressed button in the mask (L2, R2, L1, R1, triangle, circle, cross, square from bit 0)
-                // or when the frames run out; 0 frames waits only for a button.
-                int mask = args["mask"].AsInt32(), remaining = args["ticks"].AsInt32();
-                bool timed = remaining > 0;
-                _pressedButtons = 0;
-                _events.WaitFor(id, () => (_pressedButtons & mask) != 0 || timed && --remaining <= 0);
-                return Error.Ok;
-            }
             case "actor.attach":
             {
                 if (Actor(args) is not { } actor) return Error.Ok;
@@ -1569,94 +1622,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             case "actor.tint":
                 if (Actor(args) is { } tinted) Tint(tinted, Retail(args["color"].AsGodotArray()));
                 return Error.Ok;
-            case "text.box":
-                _boxes[args["box"].AsInt32()] = args;
-                return Error.Ok;
-            case "text.show":
-            {
-                int box = args["box"].AsInt32();
-                // An empty message the script does not wait on only times a shot (the US text left blank, as in the
-                // vision of EVT 0082): retail shows no box for it.
-                var empty = args["message"].AsGodotDictionary();
-                if (!awaited && empty["text"].AsString().Length == 0 && empty.GetValueOrDefault("tokens", new GArray()).AsGodotArray().Count == 0)
-                {
-                    Field.CloseDialogue("box" + box);
-                    return Error.Ok;
-                }
-                var geometry = _boxes.GetValueOrDefault(box, new GDictionary { ["x"] = 16, ["y"] = 136, ["width"] = 288, ["height"] = 56, ["flags"] = 0 });
-                if (geometry.ContainsKey("anchor")) Anchor(geometry);
-                // A box of no columns or lines takes the size of its message.
-                if (geometry["width"].AsInt32() <= 10 || geometry["height"].AsInt32() <= 4)
-                {
-                    var lines = args["message"].AsGodotDictionary()["text"].AsString().Split('\n');
-                    int longest = 1;
-                    foreach (string line in lines) longest = Math.Max(longest, line.Length);
-                    geometry = geometry.Duplicate();
-                    geometry["width"] = Math.Min(304, longest * 12 + 10);
-                    geometry["height"] = lines.Length * Installation.DialogueConversion.LineHeight + 4;
-                    geometry["x"] = Math.Clamp(geometry["x"].AsInt32(), 4, 316 - geometry["width"].AsInt32());
-                }
-                int flags = geometry.GetValueOrDefault("flags", 0).AsInt32();
-                if ((flags & 15) == 4)
-                {
-                    // A type-4 box is the system box (0x800CCF08 lays it out whatever the script's place): its lines
-                    // from the script's line count, its header from the flags' second byte. It waits for a button.
-                    _messageFrames = 0;
-                    _scriptBox = box;
-                    SystemBox.Open((geometry["height"].AsInt32() - 4) / Installation.DialogueConversion.LineHeight, (flags >> 8) & 15);
-                    SystemBox.Text = SystemBox.Fill(WithNumbers(args["message"].AsGodotDictionary()));
-                    if (awaited)
-                    {
-                        // Button edges are sampled every display frame; the event wait runs every other frame.
-                        _pressedButtons = 0;
-                        _events.WaitFor(id, () => _scriptBox != box || (_pressedButtons & 0x60) != 0);
-                    }
-                    return Error.Ok;
-                }
-                bool balloon = (flags & 15) is 1 or 5 or 7;
-                // The text sits centred down its box, its tallest page's lines (13 pixels each) in the middle; a centre
-                // token (fb 04) centres each line across it too. Lines break only where the message does, as retail's do.
-                var message = WithNumbers(args["message"].AsGodotDictionary());
-                var tokens = message.GetValueOrDefault("tokens", new GArray()).AsGodotArray();
-                bool centred = false;
-                var kept = new GArray();
-                var pageStarts = new List<int> { 0 };
-                foreach (var value in tokens)
-                {
-                    var token = value.AsGodotDictionary();
-                    string kind = token["type"].AsString();
-                    if (kind == "centre") { centred = true; continue; }
-                    if (kind == "page") pageStarts.Add(token["offset"].AsInt32());
-                    kept.Add(token);
-                }
-                string text = message["text"].AsString();
-                pageStarts.Add(text.Length);
-                int tallest = 1;
-                for (int page = 0; page + 1 < pageStarts.Count; page++)
-                {
-                    int start = Math.Min(pageStarts[page], text.Length), end = Math.Clamp(pageStarts[page + 1], start, text.Length);
-                    tallest = Math.Max(tallest, text[start..end].TrimEnd('\n').Split('\n').Length);
-                }
-                int padding = Math.Max(2, (geometry["height"].AsInt32() - tallest * Installation.DialogueConversion.LineHeight) / 2);
-                var (shape, shapeFrames) = balloon ? Balloon(geometry, flags) : (null, 0);
-                var style = new DialogueStyle(new Vector2(geometry["x"].AsInt32(), geometry["y"].AsInt32()), new Vector2(geometry["width"].AsInt32(), geometry["height"].AsInt32()),
-                    new Vector2(5, padding), Frameless: balloon, ShowPortrait: false, Wrap: false, Alignment: centred ? HorizontalAlignment.Center : HorizontalAlignment.Left,
-                    Shape: shape, ShapeTicks: EventTicks(shapeFrames));
-                var loaded = DialogueMessage.Load(new GDictionary { ["text"] = text, ["tokens"] = kept }, out var dialogue);
-                if (loaded != Error.Ok) return loaded;
-                var result = Field.OpenDialogue("box" + box, dialogue!, style);
-                if (result != Error.Ok) return result;
-                if (!awaited) return Error.Ok;
-                return Field.WaitForDialogue("box" + box, id, (in PresentationReceipt receipt, in DialogueAnswer _) => _events.Complete(receipt));
-            }
-            case "text.close":
-            {
-                int box = args["box"].AsInt32();
-                if (_scriptBox >= 0 && (box < 0 || box == _scriptBox)) { SystemBox.Text = ""; _scriptBox = -1; }
-                for (int i = 0; i < 8; i++)
-                    if (box < 0 || box == i) Field.CloseDialogue("box" + i);
-                return Error.Ok;
-            }
             case "actor.trail":
                 SetTrail(Actor(args), args["part"].AsInt32(), 0, args["on"].AsBool());
                 return Error.Ok;
@@ -1679,14 +1644,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     for (int i = 0; i < envelope.Length; i++) envelope[i] = (byte)values[i].AsInt32();
                     Vibration.Start(envelope, 2);
                 }
-                return Error.Ok;
-            }
-            case "event.skipped":
-            {
-                // As retail's skip: the text boxes close, what the flows waited on is dropped, and the music stops
-                // unless the section kept it.
-                for (int i = 0; i < 8; i++) Field.CloseDialogue("box" + i);
-                if (args["stop_music"].AsBool() && MusicPlaying) { _musicFade?.Kill(); _driver.Stop(); }
                 return Error.Ok;
             }
             case "effect.play":
@@ -1747,7 +1704,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     if (TimeTrials.Count < 8) TimeTrials.Add(Zone * 256 + Map);
                 }
                 // A press from before the screen opened is not one it takes.
-                _pressedButtons &= ~0x20;
+                _events.ClearButtons(EventButtons.Circle);
                 bool results = op is not (13 or 15) && FlagValue(0xAB) >= 3 && FlagValue(0xB6) == 0 && OpenResults();
                 int dim = 0;
                 _events.WaitFor(id, () =>
@@ -1755,8 +1712,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     if (results && _results!.Showing)
                     {
                         _dim.Color = new Color(0, 0, 0, ResultsDim * Math.Min(1, ++dim / 8f));
-                        bool circle = (_pressedButtons & 0x20) != 0;
-                        _pressedButtons &= ~0x20;
+                        bool circle = _events.IsButtonPressed(EventButtons.Circle);
+                        _events.ClearButtons(EventButtons.Circle);
                         if (_results.Step(circle)) return false;
                         Gain(_results.Result);
                     }
@@ -1784,15 +1741,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 var values = Actor(args) is { } placed ? new[] { (int)Mathf.Floor(placed.Position.X / 128), 0, (int)Mathf.Floor(placed.Position.Z / 128) } : new[] { 0xFF };
                 for (int i = 0; i < values.Length; i++) SetFlag(flag + i, values[i]);
                 _events.Complete(id);
-                return Error.Ok;
-            }
-            case "text.integer":
-            {
-                int flag = args["flag"].AsInt32(), low = FlagValue(flag), high = FlagValue(flag + 1);
-                _integers[args["slot"].AsInt32() % 10] = args["mode"].AsInt32() switch
-                {
-                    1 => (sbyte)low, 2 => low | high << 8, 3 => (short)(low | high << 8), _ => low,
-                };
                 return Error.Ok;
             }
             case "actor.measure":
@@ -1916,9 +1864,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             case "battle.suspend":
                 if (Battle != null)
                     foreach (var fighter in Battle.Combatants.Values) if (fighter != Battle.Ashley) fighter.Suspended = args["suspended"].AsBool();
-                return Error.Ok;
-            case "text.choose":
-                BeginChoice(id, args["mask"].AsInt32());
                 return Error.Ok;
             case "actor.face_actor":
             {
@@ -2056,8 +2001,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The running script's own balloon shapes (9 to 15), by number.</summary>
     private GDictionary _scriptBalloons = new();
 
-    private (Wol.Engine.World.DialogueShape?, int) Balloon(GDictionary geometry, int flags)
+    private (DialogueShape?, int) Balloon(DialogueBoxLayout geometry)
     {
+        int flags = geometry.Flags;
         try
         {
             _balloonShapes ??= _content.Data("dialogue_balloons");
@@ -2074,8 +2020,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         var shape = number < shapes.Count ? shapes[number].AsGodotDictionary() : _scriptBalloons.GetValueOrDefault(number.ToString()).AsGodotDictionary();
         if (shape == null || shape.Count == 0) return (null, 0);
         // Open times in frames: {10, 20, 10, 8} by the flags' speed field, unless the script set one (1d).
-        int frames = geometry.ContainsKey("open_frames") ? geometry["open_frames"].AsInt32() : ((0x45A5 >> (((flags >> 4) & 3) * 4)) & 0xF) * 2;
-        var size = new Vector2(geometry["width"].AsSingle(), geometry["height"].AsSingle());
+        int frames = geometry.OpenFrames ?? ((0x45A5 >> (((flags >> 4) & 3) * 4)) & 0xF) * 2;
+        var size = new Vector2(geometry.Width, geometry.Height);
         // The field engine's balloon table: an outline scaled across the box (its 0-255 space), one tail part chosen
         // by the flags (bits 12-15, offsets from the attach vertex), flipped by bits 6-7; filled with the paper tile
         // (repeating every 64 screen pixels), a grey outline and a black shadow two pixels down and right.
@@ -3952,8 +3898,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         if (_events.Loaded && _events.Skippable && !Controlled && (_events.SkipRequested || Input.IsActionJustPressed("ps_start"))) Skip();
         else if (_choice != null) StepChoice();
         else if (_events.Loaded && (Input.IsActionJustPressed("ps_circle") || Input.IsActionJustPressed("ps_start"))) Field.AdvanceDialogue();
-        if (Input.IsActionJustPressed("ps_circle")) _pressedButtons |= 0x20;
-        if (Input.IsActionJustPressed("ps_cross")) _pressedButtons |= 0x40;
+        if (Input.IsActionJustPressed("ps_circle")) _events.PressButtons(EventButtons.Circle);
+        if (Input.IsActionJustPressed("ps_cross")) _events.PressButtons(EventButtons.Cross);
         // The retail event clock runs at 30 Hz: one event frame for every two display frames.
         _oddFrame = !_oddFrame;
         if (Input.IsActionJustPressed("ps_select")) _zoomPressed = true;
@@ -5955,48 +5901,22 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// Places a box anchored to an actor (13) on the 320 by 240 screen: centred above the actor's head, or below it
     /// where there is no room above, kept 4 pixels inside the screen.
     /// </summary>
-    private void Anchor(GDictionary geometry)
+    private DialogueBoxLayout Anchor(DialogueBoxLayout geometry, EventActor speaker)
     {
-        if (Actor(geometry, "anchor") is not { } speaker) return;
         var head = EventActor.RetailSpace * (speaker.Position + new Vector3(0, -210, 0));
         var feet = EventActor.RetailSpace * speaker.Position;
         // Into the 320 by 240 screen, which stands centred in the window at the window's height (or width).
         var (scale, origin) = Pin(GetViewport().GetVisibleRect().Size, 1);
         Vector2 Screen(Vector3 point) => (Field.Camera.UnprojectPosition(point) - origin) / scale;
-        int width = geometry["width"].AsInt32(), height = geometry["height"].AsInt32();
+        int width = geometry.Width, height = geometry.Height;
         var top = Screen(head);
         float x = top.X - width / 2f, y = top.Y - height - 8;
         if (y < 4) y = Screen(feet).Y + 8;
-        geometry["x"] = (int)Math.Clamp(x, 4, 320 - width - 4);
-        geometry["y"] = (int)Math.Clamp(y, 4, 236 - height);
-    }
-
-    /// <summary>A message with the numbers its tokens name written in, the later tokens moved along to match.</summary>
-    private GDictionary WithNumbers(GDictionary message)
-    {
-        var tokens = message.GetValueOrDefault("tokens", new GArray()).AsGodotArray();
-        bool any = false;
-        foreach (var token in tokens) any |= token.AsGodotDictionary()["type"].AsString() == "number";
-        if (!any) return message;
-        string text = message["text"].AsString();
-        var kept = new GArray();
-        int shift = 0;
-        foreach (var value in tokens)
+        return geometry with
         {
-            var token = value.AsGodotDictionary().Duplicate();
-            int offset = token["offset"].AsInt32() + shift;
-            if (token["type"].AsString() == "number")
-            {
-                int number = _integers[token["slot"].AsInt32()];
-                string written = token["hex"].AsBool() ? number.ToString("X") : number.ToString();
-                text = text.Insert(Math.Min(offset, text.Length), written);
-                shift += written.Length;
-                continue;
-            }
-            token["offset"] = offset;
-            kept.Add(token);
-        }
-        return new GDictionary { ["text"] = text, ["tokens"] = kept };
+            X = (int)Math.Clamp(x, 4, 320 - width - 4),
+            Y = (int)Math.Clamp(y, 4, 236 - height),
+        };
     }
 
     /// <summary>A retail state flag, as the view holds it.</summary>
@@ -6009,16 +5929,16 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private (PresentationReceipt Id, List<int> Boxes, int Cursor)? _choice;
 
     /// <summary>
-    /// Starts a choice among the boxes in <paramref name="mask"/>, ordered from the top of the screen; the cursor
+    /// Starts a choice among the boxes in <paramref name="choice"/>, ordered from the top of the screen; the cursor
     /// starts on the place flag 17 names (from 1), or the first.
     /// </summary>
-    private void BeginChoice(PresentationReceipt id, int mask)
+    private void BeginChoice(PresentationReceipt id, DialogueChoose choice)
     {
         var boxes = new List<int>();
-        for (int box = 0; box < 8; box++) if ((mask >> box & 1) != 0 && Field.Dialogues.ContainsKey("box" + box)) boxes.Add(box);
-        if (boxes.Count == 0) { _events.Complete(id); return; }
-        boxes.Sort((a, b) => _boxes.GetValueOrDefault(a, new GDictionary()).GetValueOrDefault("y", 0).AsInt32().CompareTo(_boxes.GetValueOrDefault(b, new GDictionary()).GetValueOrDefault("y", 0).AsInt32()));
-        int cursor = FlagValue(17) - 1;
+        for (int box = 0; box < 8; box++) if ((choice.Mask >> box & 1) != 0 && Field.Dialogues.ContainsKey("box" + box)) boxes.Add(box);
+        if (boxes.Count == 0) { _events.CompleteDialogueChoice(id, null); return; }
+        boxes.Sort((a, b) => _events.DialogueBoxY(a).CompareTo(_events.DialogueBoxY(b)));
+        int cursor = choice.InitialIndex;
         _choice = (id, boxes, cursor >= 0 && cursor < boxes.Count ? cursor : 0);
         ShowChoice();
     }
@@ -6034,10 +5954,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         foreach (string button in new[] { "ps_circle", "ps_cross", "ps_triangle", "ps_square", "ps_l1", "ps_r1", "ps_l2", "ps_r2" })
             if (Input.IsActionJustPressed(button))
             {
-                SetFlag(16, cursor + 1);
                 foreach (int box in boxes) Field.SetDialogueShade("box" + box, Colors.White);
                 _choice = null;
-                _events.Complete(id);
+                _events.CompleteDialogueChoice(id, cursor);
                 return;
             }
     }

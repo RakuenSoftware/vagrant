@@ -114,6 +114,7 @@ internal static class EventInterpreterContracts
         CheckActors();
         CheckRoomTransitions();
         CheckAudio();
+        CheckDialogue();
         Console.WriteLine("EVENT_INTERPRETER_CONTRACTS_OK: source ticks, thread join and restart, flags, skip, cancellation and stale receipts");
     }
 
@@ -367,6 +368,75 @@ internal static class EventInterpreterContracts
         scene.Step();
         if (scene.MainActive) throw new InvalidOperationException("Completing music waits did not resume the scene.");
         Console.WriteLine("AUDIO_EVENT_CONTRACTS_OK: typed music slots, sound controls, actor sounds and receipts");
+    }
+
+    private static void CheckDialogue()
+    {
+        using var unicode = JsonDocument.Parse("""{"text":"A𐐷B","tokens":[{"type":"pause","offset":2,"ticks":4}]}""");
+        var text = DialogueText.Load(unicode.RootElement);
+        if (!text.Utf16Offsets.SequenceEqual([0, 1, 3, 4]) || text.Tokens[0] != new DialogueToken(DialogueTokenKind.Pause, 2, 4))
+            throw new InvalidOperationException("The portable text treats a Unicode scalar as multiple reveal positions.");
+
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        scene.Flags[40] = 42;
+        scene.Load("dialogue", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"entry","nodes":{
+              "entry":{"transitions":[{"automatic":true,"commands":[
+                {"type":"text.box","args":{"box":1,"x":12,"y":20,"width":10,"height":4,"flags":1,"anchor":"slot:2"}},
+                {"type":"text.duration","args":{"box":1,"frames":6}},
+                {"type":"text.integer","args":{"slot":0,"flag":40,"mode":0}},
+                {"type":"text.show","args":{"box":1,"message":{"text":"A\nBC","tokens":[
+                  {"type":"number","offset":1,"slot":0,"hex":false},
+                  {"type":"page","offset":2},{"type":"centre","offset":2}
+                ]}}},
+                {"type":"wait.button","args":{"mask":32,"ticks":4},"await":true}
+              ],"to":"choose"}]},
+              "choose":{"transitions":[{"automatic":true,"commands":[
+                {"type":"text.choose","args":{"mask":2},"await":true}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Flags[17] = 2;
+        scene.PressButtons(EventButtons.Circle);
+        scene.Start();
+        if (!scene.MainActive || host.Commands.Count != 2 ||
+            host.Commands[0].Command.Field is not DialogueDuration { Box: 1, Frames: 6 } ||
+            host.Commands[1].Command.Field is not DialogueOpen { Box: 1, Centered: true, TallestPageLines: 1,
+                Layout: { Anchor: "slot:2", OpenFrames: 6 }, Text: { Text: "A42\nBC" } authored } show ||
+            authored.Tokens[0] != new DialogueToken(DialogueTokenKind.Page, 4) ||
+            show.Fit(show.Layout) is not { Width: 34, Height: 30 })
+            throw new InvalidOperationException("Dialogue lost its authored box, substitution, timing, or page token.");
+        scene.Step();
+        scene.PressButtons(EventButtons.Cross);
+        scene.Step();
+        if (host.Commands.Count != 2)
+            throw new InvalidOperationException("A stale or unrelated pad edge advanced the wait.");
+        scene.PressButtons(EventButtons.Circle);
+        scene.Step();
+        if (host.Commands.Count != 3 || host.Commands[2].Command.Field is not DialogueChoose { Mask: 2, InitialIndex: 1, Awaited: true })
+            throw new InvalidOperationException("The matching pad edge did not take the scene to the typed choice.");
+
+        var receipt = host.Commands[2].Receipt;
+        scene.CompleteDialogueChoice(receipt with { Sequence = receipt.Sequence + 1 }, 3);
+        if (scene.Flags[16] != 0) throw new InvalidOperationException("A stale choice mutated the game flag.");
+        scene.CompleteDialogueChoice(receipt, 0);
+        scene.Step();
+        if (scene.MainActive || scene.Flags[16] != 1)
+            throw new InvalidOperationException("The choice did not store its one-based result and resume the scene.");
+
+        scene.Load("dialogue", new JsonArray());
+        scene.Start();
+        for (int i = 0; i < 4; i++) scene.Step();
+        if (host.Commands[^1].Command.Field is not DialogueChoose)
+            throw new InvalidOperationException("The button timeout did not advance the scene.");
+        var cancelled = host.Commands[^1].Receipt;
+        int beforeCancel = scene.Flags[16];
+        scene.Unload();
+        scene.CompleteDialogueChoice(cancelled, 5);
+        if (scene.Flags[16] != beforeCancel || host.Cancelled.Count != 1 || host.Cancelled[0] != cancelled)
+            throw new InvalidOperationException("A cancelled dialogue choice stayed active.");
+        Console.WriteLine("DIALOGUE_EVENT_CONTRACTS_OK: typed layout, numbers, controls, button edges and timeouts, choice receipts");
     }
 
     private sealed class Host : IFlowPresentation<EventCommand>

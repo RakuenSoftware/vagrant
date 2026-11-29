@@ -85,6 +85,8 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
     public void BeginRoom(bool resume, bool continueEvent = false)
     {
         if (!continueEvent) _pendingChain = null;
+        _dialogueBoxes.Clear();
+        _dialogueChoice = null;
         Flags[0xA9] = 0;
         if (!resume) Array.Clear(Flags, 0x20, 0x20);
     }
@@ -116,7 +118,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
         var field = type.StartsWith("camera.", StringComparison.Ordinal) ? BindCamera(type, args, out pace)
             : type.StartsWith("actor.", StringComparison.Ordinal) ? BindActor(type, args)
             : type == "field.transition" ? BindRoomTransition(args) : BindScreen(type, args);
-        field ??= BindAudio(type, args);
+        field ??= BindAudio(type, args) ?? BindDialogue(type, args);
         if (field is not null)
             field = field with { Awaited = awaited, FrameRate = args.TryGetProperty("frame_rate", out var rate) ? rate.GetDouble() : 0 };
         // Keep legacy arguments alive after the document is disposed. Typed commands bind all parameters now.
@@ -205,6 +207,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
         ResetRoomWaits();
         _restarts.Clear();
         _pendingTransition = null;
+        _dialogueChoice = null;
         _runtime = null;
     }
 
@@ -228,7 +231,11 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
         foreach (var (id, done) in _waits.ToArray())
             if (done()) { _waits.Remove((id, done)); Complete(id); }
         foreach (var receipt in _completions)
-            if (runtime.Complete(receipt)) _hostWaits.Remove(receipt);
+        {
+            if (!runtime.Complete(receipt)) continue;
+            _hostWaits.Remove(receipt);
+            if (_dialogueChoice == receipt) _dialogueChoice = null;
+        }
         _completions.Clear();
         runtime.AdvanceTick();
         if (_restarts.Count == 0) return;
@@ -317,6 +324,27 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
                     break;
                 }
                 if (command.Field is CameraReturn handoff && !AllowsCameraReturn(handoff)) break;
+                switch (command.Field)
+                {
+                    case DefineDialogueBox box:
+                        _dialogueBoxes[box.Box] = box.Layout;
+                        return;
+                    case DialogueDuration duration:
+                        if (_dialogueBoxes.TryGetValue(duration.Box, out var layout))
+                            _dialogueBoxes[duration.Box] = layout with { OpenFrames = duration.Frames };
+                        break;
+                    case DialogueNumber number:
+                        ReadDialogueNumber(number);
+                        return;
+                    case ButtonWait button:
+                        ClearButtons();
+                        int remaining = button.Ticks;
+                        WaitFor(receipt, () => IsButtonPressed(button.Mask) || button.Ticks > 0 && --remaining <= 0);
+                        return;
+                    case DialogueChoose when receipt.Awaited:
+                        _dialogueChoice = receipt;
+                        break;
+                }
                 var output = command;
                 if (command.Field is MusicSlotCommand music)
                 {
@@ -324,6 +352,10 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
                     if (resolved == null) break;
                     output = command with { Field = resolved with { Awaited = music.Awaited, FrameRate = music.FrameRate } };
                 }
+                else if (command.Field is ShowDialogueText text)
+                    output = command with { Field = ResolveDialogue(text) };
+                else if (command.Field is DialogueChoose choose)
+                    output = command with { Field = choose with { InitialIndex = Flags[17] - 1 } };
                 else if (command.Field is PictureSet { Blend: ScreenPictureBlend.Wipe } wipe)
                     output = command with { Field = DrawWipe(wipe) };
                 if (receipt.Awaited) _hostWaits.Add(receipt);
@@ -344,6 +376,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
     {
         var id = receipt;
         if (_pendingTransition?.Receipt == id) _pendingTransition = null;
+        if (_dialogueChoice == id) _dialogueChoice = null;
         _waits.RemoveAll(wait => wait.Id == id);
         _completions.Remove(id);
         if (_hostWaits.Remove(id)) _host.Cancel(receipt);
