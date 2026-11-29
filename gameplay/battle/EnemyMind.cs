@@ -221,6 +221,120 @@ public sealed class EnemyMind
     public static int Apart((int X, int Z) a, (int X, int Z) b) =>
         (a.X - b.X) * (a.X - b.X) + (a.Z - b.Z) * (a.Z - b.Z);
 
+    /// <summary>
+    /// Whether a step from <paramref name="from"/> to <paramref name="to"/> in direction <paramref name="d"/> is
+    /// lawful (BATTLE.PRG 0x800d96c8): 1 yes, 0 no, -1 too near the target it chases.
+    /// </summary>
+    public int StepLegal(
+        (int X, int Z) from,
+        (int X, int Z) to,
+        int d,
+        BattleNavGrid nav,
+        Func<int, int> ahead,
+        (int X, int Z)? chaseTargetPos)
+    {
+        if (Grounded || (uint)to.X >= (uint)nav.Width || (uint)to.Z >= (uint)nav.Depth) return 0;
+        int a = nav.Cell(to);
+        if ((a & 0x30) != 0 || !CrossesZones && (a & 15) != Zone) return 0;
+        int dx = to.X - from.X, dz = Math.Abs(to.Z - from.Z), dy = nav.FloorOf(to) - nav.FloorOf(from);
+        bool reach = true;
+        if (dx < 2 && dz < 2)
+        {
+            if (ahead(d) != 0) return 0;
+            if (!Wary && dy > 0) reach = false;
+        }
+        if (reach)
+        {
+            if (dx + dz > StepReach) return 0;
+            int h = (Moves & 0xF8) != 0 ? 8192 : StepHeight;
+            if (Wary && dy > h || dy < -h) return 0;
+        }
+        if (!Nearer) return 1;
+        if (Mode == 1 && chaseTargetPos is var (tx, tz))
+        {
+            long ex = to.X * 128 + 64 - (tx & 0xFFFF), ez = to.Z * 128 + 64 - (tz & 0xFFFF), stop = Stop - 96;
+            if (ex * ex + ez * ez < stop * stop) return -1;
+        }
+        return Apart(to, Goal) < Apart(Tile, Goal) ? 1 : 0;
+    }
+
+    /// <summary>A leap across a drop ahead in a walled room (BATTLE.PRG 0x800e49d8).</summary>
+    public (int X, int Z)? LeapAcross(
+        (int X, int Z) ahead,
+        int d,
+        int n,
+        BattleNavGrid nav,
+        Func<(int X, int Z), (int X, int Z), int, int> legal,
+        Func<(int X, int Z), int> tileFree)
+    {
+        if (nav.Walls == null) return null;
+        int low = nav.RawFloor(ahead);
+        if (low < 0) return null;
+        low = low << 17 >> 17;
+        if (!(nav.FloorOf(Tile) < low) || n == 0) return null;
+        int last = Math.Max(n - 1, 1);
+        for (int k = 1; k <= last; k++)
+        {
+            var q = (ahead.X + k * BattleNavGrid.Directions[d].X, ahead.Z + k * BattleNavGrid.Directions[d].Z);
+            if (nav.FloorOf(q) >= low) continue;
+            return legal(Tile, q, d) > 0 && tileFree(q) > 0 ? q : null;
+        }
+        return null;
+    }
+
+    /// <summary>A leap over consecutive pit tiles (BATTLE.PRG 0x800db93c): 1 leap tile, 2 taken, 0 none.</summary>
+    public ((int X, int Z) Tile, int Kind) LeapOverPit(
+        (int X, int Z) n,
+        int e,
+        BattleNavGrid nav,
+        Func<(int X, int Z), (int X, int Z), int, int> legal,
+        Func<(int X, int Z), int> tileFree)
+    {
+        if ((nav.Cell(n) & 0x20) == 0) return (n, 0);
+        int k = 0;
+        var q = n;
+        do { q = BattleNavGrid.Step(q, e); k++; } while ((nav.Cell(q) & 0x20) != 0);
+        if (k >= Math.Min(StepReach, 3)) return (q, 0);
+        int r = legal(Tile, q, e);
+        if (r != 1) return (q, r < 0 ? 2 : 0);
+        int v = tileFree(q);
+        return (q, v > 0 ? 1 : v < 0 ? 2 : 0);
+    }
+
+    /// <summary>A climb or pit-leap in blocked directions (BATTLE.PRG 0x800d8400): 1 leap tile, 2 taken, 0 none.</summary>
+    public ((int X, int Z) Tile, int Kind) StepClimb(
+        int a,
+        int b,
+        int h,
+        BattleNavGrid nav,
+        Func<(int X, int Z), (int X, int Z), int, int> legal,
+        Func<(int X, int Z), int> tileFree)
+    {
+        if (Grounded) return (default, 0);
+        int[] ways;
+        if (a == b) ways = new[] { h };
+        else
+        {
+            int q = (h & 0xFFF) >> 10;
+            if ((h & 0x3FF) > 512) q = (q + 1) & 3;
+            ways = new[] { 2 * q, a == 2 * q ? b : a };
+        }
+        foreach (int e in ways)
+        {
+            var n = BattleNavGrid.Step(Tile, e & 7);
+            int r = legal(Tile, n, e & 7);
+            if (r > 0)
+            {
+                int v = tileFree(n);
+                return v > 0 ? (n, 1) : v < 0 ? (n, 2) : (default, 0);
+            }
+            if (r < 0) return (n, 2);
+            var (over, kind) = LeapOverPit(n, e & 7, nav, legal, tileFree);
+            if (kind != 0) return (over, kind);
+        }
+        return (default, 0);
+    }
+
     /// <summary>Angle difference wrapped to [-2048, 2048] (BATTLE.PRG 0x800a9eb4, 0x800aa850).</summary>
     public static int WrapAngle(int d)
     {

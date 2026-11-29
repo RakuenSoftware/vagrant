@@ -83,6 +83,18 @@ internal static class EnemyMindAndTextContracts
         if ((detourMind.Detour & 1) != 0 || ((detourMind.Detour >> 5) & 0x7F) != 30)
             throw new InvalidOperationException("EndDetour did not clear active bit and retain 30-frame side hold.");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours) and EnemyPlanEntry without Godot");
+        // StepLegal, LeapOverPit, StepClimb on a 6x6 BattleNavGrid with a pit at (2,3).
+        var nav = new BattleNavGrid();
+        nav.Survey(6, 6, (x, z) => (x == 2 && z == 3) ? (1L << 17) : 0L, (x, z) => 0, (x, z) => 0, Array.Empty<(int, int, int, int, int)>(), false, null, null, 0);
+        var jumper = new EnemyMind { Tile = (2, 2), Goal = (2, 5), StepReach = 3, StepHeight = 130, Zone = 0 };
+        if (jumper.StepLegal((2, 2), (2, 3), 0, nav, _ => 0, null) != 0)
+            throw new InvalidOperationException("StepLegal allowed stepping directly into a pit tile.");
+        if (jumper.StepLegal((2, 2), (2, 4), 0, nav, _ => 0, null) != 1)
+            throw new InvalidOperationException("StepLegal rejected landing tile across pit within reach.");
+        var (leapTile, leapKind) = jumper.StepClimb(4, 4, 4, nav, (f, t, d) => jumper.StepLegal(f, t, d, nav, _ => 0, null), _ => 1);
+        if (leapKind != 1 || leapTile != (2, 4))
+            throw new InvalidOperationException($"StepClimb over pit returned ({leapTile}, kind={leapKind}) instead of ((2,4), 1).");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb) and EnemyPlanEntry without Godot");
     }
 }

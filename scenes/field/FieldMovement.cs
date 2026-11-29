@@ -257,108 +257,17 @@ public sealed partial class FieldBattle
     private int Legal(Combatant c, (int X, int Z) from, (int X, int Z) to, int d)
     {
         var m = c.Mind!;
-        if (m.Grounded || (uint)to.X >= (uint)_nav.Width || (uint)to.Z >= (uint)_nav.Depth) return 0;
-        int a = Cell(to);
-        if ((a & 0x30) != 0 || !m.CrossesZones && (a & 15) != m.Zone) return 0;
-        int dx = to.X - from.X, dz = Math.Abs(to.Z - from.Z), dy = FloorOf(to) - FloorOf(from);
-        bool reach = true;
-        if (dx < 2 && dz < 2)
-        {
-            if (Ahead(c, d) != 0) return 0;
-            if (!m.Wary && dy > 0) reach = false;
-        }
-        if (reach)
-        {
-            if (dx + dz > m.StepReach) return 0;
-            int h = (m.Moves & 0xF8) != 0 ? 8192 : m.StepHeight;
-            if (m.Wary && dy > h || dy < -h) return 0;
-        }
-        if (!m.Nearer) return 1;
-        if (m.Mode == 1 && At(m.ChaseTarget) is { } t)
-        {
-            long ex = to.X * 128 + 64 - ((int)t.Actor.Position.X & 0xFFFF), ez = to.Z * 128 + 64 - ((int)t.Actor.Position.Z & 0xFFFF), stop = m.Stop - 96;
-            if (ex * ex + ez * ez < stop * stop) return -1;
-        }
-        return Apart(to, m.Goal) < Apart(m.Tile, m.Goal) ? 1 : 0;
+        (int X, int Z)? chasePos = m.Mode == 1 && At(m.ChaseTarget) is { } t ? ((int)t.Actor.Position.X, (int)t.Actor.Position.Z) : null;
+        return m.StepLegal(from, to, d, _nav, dir => Ahead(c, dir), chasePos);
     }
 
-    /// <summary>The squared distance between two tiles in tiles (BATTLE.PRG 0x800e45f4).</summary>
     private static int Apart((int X, int Z) a, (int X, int Z) b) => Mind.Apart(a, b);
 
-    /// <summary>
-    /// A leap across a drop ahead (BATTLE.PRG 0x800e49d8), in a room with walls: where the tile ahead is lower than its
-    /// own (its 15-bit floor, as the comparisons take it), the first tile beyond within its reach less one (one at least:
-    /// retail tests its constant 2 in place of the cap, so no cap applies) higher than that one, if
-    /// it may step there and stand there.
-    /// </summary>
-    private (int X, int Z)? Across(Combatant c, (int X, int Z) ahead, int d, int n)
-    {
-        var m = c.Mind!;
-        if (_nav.Walls == null) return null;
-        int low = RawFloor(ahead);
-        if (low < 0) return null;
-        low = low << 17 >> 17;
-        if (!(FloorOf(m.Tile) < low) || n == 0) return null;
-        int last = Math.Max(n - 1, 1);
-        for (int k = 1; k <= last; k++)
-        {
-            var q = (ahead.X + k * Directions[d].X, ahead.Z + k * Directions[d].Z);
-            if (FloorOf(q) >= low) continue;
-            return Legal(c, m.Tile, q, d) > 0 && TileFree(c, q) > 0 ? q : null;
-        }
-        return null;
-    }
+    private (int X, int Z)? Across(Combatant c, (int X, int Z) ahead, int d, int n) =>
+        c.Mind!.LeapAcross(ahead, d, n, _nav, (from, to, dir) => Legal(c, from, to, dir), t => TileFree(c, t));
 
-    /// <summary>
-    /// A climb or leap in blocked directions (BATTLE.PRG 0x800d8400): for the direction given (or, of two, the cardinal
-    /// nearest the heading and then the other), the next tile if it may step there (taken where it may stand, -1
-    /// taken), else past a pit (<see cref="OverPit"/>). Kind 1 a tile to leap to, 2 one taken, 0 none.
-    /// </summary>
-    private ((int X, int Z) Tile, int Kind) Climb(Combatant c, int a, int b, int h)
-    {
-        var m = c.Mind!;
-        if (m.Grounded) return (default, 0);
-        int[] ways;
-        if (a == b) ways = new[] { h };
-        else
-        {
-            int q = (h & 0xFFF) >> 10;
-            if ((h & 0x3FF) > 512) q = (q + 1) & 3;
-            ways = new[] { 2 * q, a == 2 * q ? b : a };
-        }
-        foreach (int e in ways)
-        {
-            var n = Step(m.Tile, e & 7);
-            int r = Legal(c, m.Tile, n, e & 7);
-            if (r > 0)
-            {
-                int v = TileFree(c, n);
-                return v > 0 ? (n, 1) : v < 0 ? (n, 2) : (default, 0);
-            }
-            if (r < 0) return (n, 2);
-            var (over, kind) = OverPit(c, n, e & 7);
-            if (kind != 0) return (over, kind);
-        }
-        return (default, 0);
-    }
-
-    /// <summary>
-    /// A leap over pit tiles (BATTLE.PRG 0x800db93c): from a pit, on in the direction to the first tile that is no pit;
-    /// within its reach (three at most) the tile if it may step there and stand there (1), or it taken (2); else none.
-    /// </summary>
-    private ((int X, int Z) Tile, int Kind) OverPit(Combatant c, (int X, int Z) n, int e)
-    {
-        var m = c.Mind!;
-        if ((Cell(n) & 0x20) == 0) return (n, 0);
-        int k = 0;
-        var q = n;
-        do { q = Step(q, e); k++; } while ((Cell(q) & 0x20) != 0);
-        if (k >= Math.Min(m.StepReach, 3)) return (q, 0);
-        int r = Legal(c, m.Tile, q, e);
-        if (r != 1) return (q, r < 0 ? 2 : 0);
-        int v = TileFree(c, q);
-        return (q, v > 0 ? 1 : v < 0 ? 2 : 0);
-    }
+    private ((int X, int Z) Tile, int Kind) Climb(Combatant c, int a, int b, int h) =>
+        c.Mind!.StepClimb(a, b, h, _nav, (from, to, dir) => Legal(c, from, to, dir), t => TileFree(c, t));
 
     /// <summary>
     /// Whether a tile lies behind it (BATTLE.PRG 0x800e47e4), as it faces its target (or itself without one); never
