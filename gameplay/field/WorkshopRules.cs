@@ -134,4 +134,36 @@ public static class WorkshopRules
         int pMatCell = shields ? matA * 8 + matB : matA * 128 + (catA - 2) * 32 + matB * 4 + (catB - 2);
         return (shields ? "shields" : "armour", pCell, pMatCell, 126);
     }
+
+    /// <summary>
+    /// The grip family a blade takes, by its category: 1 for daggers/swords/great swords,
+    /// 2 for axes/maces/great axes/staves/heavy maces, 3 for polearms, 4 for crossbows.
+    /// </summary>
+    public static int GripFamily(int bladeCategory) => bladeCategory switch
+    {
+        1 or 2 or 3 => 1,
+        4 or 5 or 6 or 7 => 2,
+        8 => 3,
+        9 => 4,
+        _ => 0,
+    };
+
+    /// <summary>Whether a grip of <paramref name="gripCategory"/> fits a blade of <paramref name="bladeCategory"/>.</summary>
+    public static bool Fits(int bladeCategory, int gripCategory) => GripFamily(bladeCategory) == gripCategory;
+
+    /// <summary>Whether a blade category is two-handed (preventing simultaneous shield equip).</summary>
+    public static bool IsTwoHanded(int bladeCategory) => bladeCategory is 3 or 5 or 6 or 7 or 8 or 9;
+
+    /// <summary>Whether a workshop of <paramref name="workshopKind"/> works <paramref name="material"/> (MENUC 0x8010BB30).</summary>
+    public static bool WorkshopWorks(int workshopKind, int material, IReadOnlyList<int> workshopMaterialMasks) =>
+        workshopKind > 0 && workshopKind < workshopMaterialMasks.Count && ((workshopMaterialMasks[workshopKind] >> material) & 1) != 0;
+
+    /// <summary>MENU0 0x80102a68: 15 MP plus the step costs between <paramref name="current"/> and <paramref name="destination"/>.</summary>
+    public static int TeleportCost(int current, int destination, IReadOnlyList<int> stepCosts)
+    {
+        int cost = 15;
+        int from = Math.Min(current, destination), to = Math.Max(current, destination);
+        for (int i = from; i < to && i < stepCosts.Count; i++) cost += stepCosts[i];
+        return cost;
+    }
 }

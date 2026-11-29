@@ -3411,9 +3411,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public bool Works(GDictionary record)
     {
         if (!_content.Has("combining") || !_content.Data("combining").ContainsKey("workshop_materials")) return true;
-        var rows = _content.Data("combining")["workshop_materials"].AsGodotArray();
-        int kind = WorkshopKind;
-        return kind > 0 && kind < rows.Count && ((rows[kind].AsInt32() >> record.GetValueOrDefault("material", 0).AsInt32()) & 1) != 0;
+        return WorkshopRules.WorkshopWorks(WorkshopKind, record.GetValueOrDefault("material", 0).AsInt32(), ToInts(_content.Data("combining")["workshop_materials"].AsGodotArray()));
     }
 
     /// <summary>Whether the room is a workshop: its workshop kind, or (in installations without it) its area map's marker flag 8.</summary>
@@ -3440,7 +3438,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// grips (2) for axes and maces, great axes, staves and heavy maces; poles (3) for polearms; bolts (4) for
     /// crossbows. Staves are an inference: no staff comes assembled.
     /// </summary>
-    private static int GripFamily(int category) => category switch { 1 or 2 or 3 => 1, 4 or 5 or 6 or 7 => 2, 8 => 3, 9 => 4, _ => 0 };
+    private static int GripFamily(int category) => WorkshopRules.GripFamily(category);
 
     /// <summary>
     /// The loose blades Ashley carries, or with a blade picked, the loose grips that fit it: each the equipment entry.
@@ -3883,7 +3881,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>Whether Ashley's weapon takes both hands: great swords (3), great axes (5), staves (6), heavy maces (7), polearms (8) and crossbows (9).</summary>
-    private bool TwoHanded => Battle?.Ashley is { } ashley && ashley.Category is 3 or 5 or 6 or 7 or 8 or 9;
+    private bool TwoHanded => Battle?.Ashley is { } ashley && WorkshopRules.IsTwoHanded(ashley.Category);
 
     private ResultsScreen? _results;
     /// <summary>The CONGRATULATIONS screen, once a boss's defeat has opened it.</summary>
@@ -4226,15 +4224,15 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         var destinations = _content.Data("magic_menu")["teleport_destinations"].AsGodotArray();
         var rooms = _content.Data("memory_card")["rooms"].AsGodotArray();
         int current = 48;
+        var stepCosts = new int[destinations.Count];
         for (int i = 0; i < destinations.Count; i++)
         {
-            var pair = rooms[destinations[i].AsGodotDictionary()["room"].AsInt32()].AsGodotArray();
-            if (pair[0].AsInt32() == Zone && pair[1].AsInt32() == Map) { current = i; break; }
+            var dest = destinations[i].AsGodotDictionary();
+            stepCosts[i] = dest["step_cost"].AsInt32();
+            var pair = rooms[dest["room"].AsInt32()].AsGodotArray();
+            if (current == 48 && pair[0].AsInt32() == Zone && pair[1].AsInt32() == Map) current = i;
         }
-        int cost = 15;
-        for (int i = Math.Min(current, destination); i < Math.Max(current, destination); i++)
-            cost += destinations[i].AsGodotDictionary()["step_cost"].AsInt32();
-        return cost;
+        return WorkshopRules.TeleportCost(current, destination, stepCosts);
     }
 
     /// <summary>MENU0 offers the discovered destination list on a circle, unless the spell is sealed by the paling.</summary>

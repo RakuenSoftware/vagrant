@@ -197,17 +197,13 @@ public sealed partial class FieldMenu : PanelContainer
         RefreshPage();
     }
 
-    // A reclaim (MENU2.PRG's actionUnlock): the stage (0 the art's message, 1 choosing the kind, 2 choosing the
-    // ability, 3 the ability's message), the art and whether an ability is due, the kind and its remaining abilities,
-    // and the frames a message has left.
-    private int _reclaimStage, _reclaimArt, _reclaimKind, _reclaimWait;
+    // A reclaim (MENU2.PRG's actionUnlock).
+    private readonly ReclaimState _reclaim = new();
     // The Break Arts page (MENU1.PRG): the weapon category shown, and whether View Arts' list of categories is up.
     private int _artsCategory;
     private bool _artsCategories;
     // The Magic page (MENU0.PRG): the class open (-1 while the classes are listed).
     private int _magicClass = -1;
-    private bool _reclaimAbility;
-    private readonly List<int> _reclaimable = new();
 
     /// <summary>
     /// Reclaims what Ashley's action has earned (MENU2.PRG's actionUnlock): a Break Art first, its line under CHECK
@@ -222,27 +218,11 @@ public sealed partial class FieldMenu : PanelContainer
         // The HUD stays up, BATTLE MODE and all, with the figure put away (footage).
         _view.Battle?.CoverHud(true, window: true, banner: true);
         _page = Reclaim;
-        _reclaimArt = art;
-        _reclaimAbility = ability;
-        _cursor = 0;
-        if (art >= 0) ShowReclaimArt();
-        else BeginAbilityReclaim();
+        ApplyReclaim(_reclaim.Open(art, ability, Remaining));
         RefreshPage();
     }
 
     private Godot.Collections.Array ReclaimLines => _view.Content.Data("battle_abilities")["unlock"].AsGodotArray();
-
-    private void ShowReclaimArt()
-    {
-        var actions = _view.Content.Data("spells")["actions"].AsGodotDictionary();
-        string name = actions.GetValueOrDefault(_reclaimArt.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("name", "").AsString();
-        int category = (_reclaimArt - 184) / 4 + 1;
-        string kind = category < ReclaimLines.Count ? ReclaimLines[category].AsGodotDictionary()["text"].AsString() : "";
-        _view.ReclaimArt(_reclaimArt);
-        _view.Message(SystemBox.Fill(ReclaimLines[0].AsGodotDictionary(), new[] { kind, name }), header: 3, lines: 4, frames: 0, centred: false);
-        _reclaimStage = 0;
-        _reclaimWait = 120;
-    }
 
     private List<int> Remaining(int kind)
     {
@@ -252,61 +232,42 @@ public sealed partial class FieldMenu : PanelContainer
         return list;
     }
 
-    private void BeginAbilityReclaim()
+    private void ApplyReclaim(ReclaimResult result)
     {
-        if (!_reclaimAbility) { Show(false); return; }
-        bool chains = Remaining(0).Count > 0, defenses = Remaining(1).Count > 0;
-        if (!chains && !defenses)
+        _cursor = _reclaim.Cursor;
+        if (result.Sound == ReclaimSound.Change) _view.MenuSound(FieldView.MenuChange);
+        else if (result.Sound == ReclaimSound.Select) _view.MenuSound(FieldView.MenuSelect);
+        else if (result.Sound == ReclaimSound.Leave) _view.MenuSound(FieldView.MenuLeave);
+        if (result.ClearMessage) _view.SystemBox.Text = "";
+        switch (result.Event)
         {
-            _view.Message(SystemBox.Fill(ReclaimLines[16].AsGodotDictionary()), header: 3, lines: 4, frames: 0, centred: false);
-            _reclaimStage = 3;
-            _reclaimWait = 120;
-            return;
+            case ReclaimEvent.ShowArt:
+            {
+                var actions = _view.Content.Data("spells")["actions"].AsGodotDictionary();
+                string name = actions.GetValueOrDefault(result.Id.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("name", "").AsString();
+                int category = ReclaimState.ArtCategory(result.Id);
+                string kind = category < ReclaimLines.Count ? ReclaimLines[category].AsGodotDictionary()["text"].AsString() : "";
+                _view.ReclaimArt(result.Id);
+                _view.Message(SystemBox.Fill(ReclaimLines[0].AsGodotDictionary(), new[] { kind, name }), header: 3, lines: 4, frames: 0, centred: false);
+                break;
+            }
+            case ReclaimEvent.ShowAllLearned:
+                _view.Message(SystemBox.Fill(ReclaimLines[16].AsGodotDictionary()), header: 3, lines: 4, frames: 0, centred: false);
+                break;
+            case ReclaimEvent.ShowAbility:
+                _view.ReclaimAbility(result.Id);
+                _view.Message(SystemBox.Fill(ReclaimLines[13].AsGodotDictionary(), new[] { "", AbilityName(result.Id) }), header: 3, lines: 4, frames: 0, centred: false);
+                break;
+            case ReclaimEvent.Close:
+                Show(false);
+                break;
         }
-        if (chains && defenses) { _reclaimStage = 1; _cursor = 0; return; }
-        ChooseReclaimKind(chains ? 0 : 1);
-    }
-
-    private void ChooseReclaimKind(int kind)
-    {
-        _reclaimKind = kind;
-        _reclaimable.Clear();
-        _reclaimable.AddRange(Remaining(kind));
-        _reclaimStage = 2;
-        _cursor = 0;
     }
 
     private void StepReclaim(Func<string, bool> pressed, int step)
     {
-        bool any = pressed("ps_circle") || pressed("ps_cross") || pressed("ps_triangle") || pressed("ps_square");
-        switch (_reclaimStage)
-        {
-            case 0:
-                if (any || --_reclaimWait <= 0) { _view.SystemBox.Text = ""; BeginAbilityReclaim(); }
-                break;
-            case 1:
-                if (step != 0) { _cursor = 1 - _cursor; _view.MenuSound(FieldView.MenuChange); }
-                if (pressed("ps_circle")) { _view.MenuSound(FieldView.MenuSelect); ChooseReclaimKind(_cursor); }
-                break;
-            case 2:
-                if (step != 0 && _reclaimable.Count > 1) { _cursor = (_cursor + step + _reclaimable.Count) % _reclaimable.Count; _view.MenuSound(FieldView.MenuChange); }
-                if (pressed("ps_circle"))
-                {
-                    _view.MenuSound(FieldView.MenuSelect);
-                    int id = _reclaimable[_cursor];
-                    _view.ReclaimAbility(id);
-                    string name = AbilityName(id);
-                    _view.Message(SystemBox.Fill(ReclaimLines[13].AsGodotDictionary(), new[] { "", name }), header: 3, lines: 4, frames: 0, centred: false);
-                    _reclaimStage = 3;
-                    _reclaimWait = 120;
-                }
-                // Backing out offers the kinds again, when there are two.
-                else if ((pressed("ps_cross") || pressed("ps_triangle")) && Remaining(1 - _reclaimKind).Count > 0) { _view.MenuSound(FieldView.MenuLeave); _reclaimStage = 1; _cursor = _reclaimKind; }
-                break;
-            case 3:
-                if (any || --_reclaimWait <= 0) { _view.SystemBox.Text = ""; Show(false); }
-                break;
-        }
+        _reclaim.Cursor = _cursor;
+        ApplyReclaim(_reclaim.Step(pressed, step, Remaining));
     }
 
     /// <summary>The abilities of a kind Ashley has (0 chain, actions 22 to 39; 1 defense, 40 to 53), in the order learned.</summary>
@@ -1990,7 +1951,7 @@ public sealed partial class FieldMenu : PanelContainer
 
     private void RefreshPage()
     {
-        bool reclaimList = Visible && _page == Reclaim && _reclaimStage is 1 or 2;
+        bool reclaimList = Visible && _page == Reclaim && _reclaim.Stage is 1 or 2;
         bool artsList = Visible && _page == Arts && _view.Content.Has("break_arts");
         bool magicList = Visible && _page == Magic && _view.Content.Has("magic_menu");
         artsList |= magicList;
@@ -2212,17 +2173,17 @@ public sealed partial class FieldMenu : PanelContainer
             var unlock = page["unlock"].AsGodotArray();
             string Line(int i) => i < unlock.Count ? unlock[i].AsGodotDictionary()["text"].AsString() : "";
             // The kinds stand where the commands do, untitled; the list under its kind's bar, also with no title word.
-            if (_reclaimStage == 1) _list.Set(new[] { Line(14), Line(15) }, _cursor, null, Line(12), titled: false);
+            if (_reclaim.Stage == 1) _list.Set(new[] { Line(14), Line(15) }, _cursor, null, Line(12), titled: false);
             else
             {
                 var strings = page["strings"].AsGodotArray();
                 var descriptions = page["descriptions"].AsGodotArray();
                 // Four rows at most show (MENU2.PRG; the footage shows four of eleven), the window following the cursor.
-                int first = Math.Clamp(_cursor - 3, 0, Math.Max(0, _reclaimable.Count - 4));
-                var names = _reclaimable.GetRange(first, Math.Min(4, _reclaimable.Count - first)).ConvertAll(AbilityName);
-                int id = _reclaimable.Count > 0 ? _reclaimable[_cursor] : 0, index = id < descriptions.Count ? descriptions[id].AsInt32() : 0;
+                int first = Math.Clamp(_cursor - 3, 0, Math.Max(0, _reclaim.Reclaimable.Count - 4));
+                var names = _reclaim.Reclaimable.GetRange(first, Math.Min(4, _reclaim.Reclaimable.Count - first)).ConvertAll(AbilityName);
+                int id = _reclaim.Reclaimable.Count > 0 ? _reclaim.Reclaimable[_cursor] : 0, index = id < descriptions.Count ? descriptions[id].AsInt32() : 0;
                 string help = index > 0 && index < strings.Count ? strings[index].AsGodotDictionary()["text"].AsString() : "";
-                _list.Set(names, _cursor - first, Line(14 + _reclaimKind), help, titled: false);
+                _list.Set(names, _cursor - first, Line(14 + _reclaim.Kind), help, titled: false);
             }
         }
         else if (abilityList && _abilityKind >= 0 && _view.Content.Has("battle_abilities"))

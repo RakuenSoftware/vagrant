@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
+using System.Collections.Generic;
 using Wol.Games.Vagrant.Battle;
 using Wol.Games.Vagrant.Field;
 
@@ -150,6 +151,33 @@ internal static class WeaponNamingStateContracts
         if (leave.Action != StatusScreenAction.LeavePage || close.Action != StatusScreenAction.CloseMenu)
             throw new InvalidOperationException("StatusScreenState Cross/Triangle exit actions mismatch.");
 
-        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU8 keyboard, MENU4 status navigation and BattleFighter status icons/limbs without Godot");
+        // ReclaimState (MENU2.PRG actionUnlock).
+        var reclaim = new ReclaimState();
+        List<int> Rem(int kind) => kind == 0 ? new List<int> { 22, 23 } : new List<int> { 40 };
+        var rOpen = reclaim.Open(188, ability: true, Rem);
+        if (rOpen.Event != ReclaimEvent.ShowArt || rOpen.Id != 188 || reclaim.Stage != 0 || reclaim.Wait != 120 || ReclaimState.ArtCategory(188) != 2)
+            throw new InvalidOperationException("ReclaimState.Open with art did not enter stage 0.");
+        var rKind = reclaim.Step(a => a == "ps_circle", 0, Rem);
+        if (!rKind.ClearMessage || reclaim.Stage != 1)
+            throw new InvalidOperationException("ReclaimState dismissing art message did not enter kind choice stage 1.");
+        reclaim.Step(_ => false, 1, Rem);
+        if (reclaim.Cursor != 1) throw new InvalidOperationException("ReclaimState stage 1 did not toggle kind cursor.");
+        reclaim.Step(a => a == "ps_circle", 0, Rem);
+        if (reclaim.Stage != 2 || reclaim.Kind != 1 || reclaim.Reclaimable.Count != 1 || reclaim.Reclaimable[0] != 40)
+            throw new InvalidOperationException("ReclaimState did not enter ability picker stage 2 for defense.");
+        var rBack = reclaim.Step(a => a == "ps_cross", 0, Rem);
+        if (reclaim.Stage != 1 || rBack.Sound != ReclaimSound.Leave || reclaim.Cursor != 1)
+            throw new InvalidOperationException("ReclaimState Cross in stage 2 did not return to kind choice.");
+        reclaim.Step(_ => false, -1, Rem); // back to chain (0)
+        reclaim.Step(a => a == "ps_circle", 0, Rem);
+        reclaim.Step(_ => false, 1, Rem); // cursor 0 -> 1 (ability 23)
+        var rPick = reclaim.Step(a => a == "ps_circle", 0, Rem);
+        if (rPick.Event != ReclaimEvent.ShowAbility || rPick.Id != 23 || reclaim.Stage != 3 || reclaim.Wait != 120)
+            throw new InvalidOperationException("ReclaimState did not reclaim chosen ability 23.");
+        var rClose = reclaim.Step(a => a == "ps_circle", 0, Rem);
+        if (rClose.Event != ReclaimEvent.Close || !rClose.ClearMessage)
+            throw new InvalidOperationException("ReclaimState stage 3 dismiss did not close.");
+
+        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU8 keyboard, MENU4 status, MENU2 reclaim and BattleFighter status icons/limbs without Godot");
     }
 }

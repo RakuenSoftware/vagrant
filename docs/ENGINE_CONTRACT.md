@@ -147,9 +147,11 @@ perspective clamping and GPU triangle-span culling.
 cost, MENUC combining attribute/type mixing and MAINMENU equipment ranking,
 `gameplay/field/WeaponNamingState.cs` owns the MENU8 weapon-naming keyboard state
 machine (20-char buffer, 9×14 grid, side commands, 8-frame entrance wait and
-Yes/No/Cancel confirmation), and `gameplay/field/StatusScreenState.cs` owns the
+Yes/No/Cancel confirmation), `gameplay/field/StatusScreenState.cs` owns the
 MENU4 STATUS screen cursor table, limb defence pages, equipment inspection stages,
-fighter cycling and L2 model-rotation state machine.
+fighter cycling and L2 model-rotation state machine, and
+`gameplay/field/ReclaimState.cs` owns the MENU2 Break Art and Battle Ability
+reclaim progression state machine.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable

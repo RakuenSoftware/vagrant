@@ -60,6 +60,17 @@ internal static class WorkshopRulesContracts
         if (WorkshopRules.CombineCells("shield", 128, 3, 0, "armour", 145, 2, 3) != null)
             throw new InvalidOperationException("CombineCells did not reject shield+armour.");
 
-        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing and MAINMENU ranking without Godot");
+        // GripFamily, Fits, IsTwoHanded, WorkshopWorks, TeleportCost.
+        if (!WorkshopRules.Fits(2, 1) || !WorkshopRules.Fits(5, 2) || !WorkshopRules.Fits(8, 3) || !WorkshopRules.Fits(9, 4) || WorkshopRules.Fits(2, 2))
+            throw new InvalidOperationException("GripFamily/Fits mismatch.");
+        if (WorkshopRules.IsTwoHanded(2) || !WorkshopRules.IsTwoHanded(3) || !WorkshopRules.IsTwoHanded(8))
+            throw new InvalidOperationException("IsTwoHanded mismatch.");
+        if (!WorkshopRules.WorkshopWorks(1, 3, new[] { 0, 1 << 3 }) || WorkshopRules.WorkshopWorks(1, 4, new[] { 0, 1 << 3 }))
+            throw new InvalidOperationException("WorkshopWorks mismatch.");
+        if (WorkshopRules.TeleportCost(1, 4, new[] { 2, 3, 5, 7, 11 }) != 15 + 3 + 5 + 7
+            || WorkshopRules.TeleportCost(4, 1, new[] { 2, 3, 5, 7, 11 }) != 15 + 3 + 5 + 7)
+            throw new InvalidOperationException("TeleportCost mismatch.");
+
+        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing, grip/material/teleport rules and MAINMENU ranking without Godot");
     }
 }
