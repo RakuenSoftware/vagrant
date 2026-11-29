@@ -155,6 +155,18 @@ public class BattleFighter
     public int Tilt;
     /// <summary>Its weapon's range record as it stands (its data's +0x38 to +0x3b: x, y and z radii and the angle and shape).</summary>
     public readonly int[] WeaponRange = new int[4];
+    /// <summary>Its attack sphere radii in field units: (WeaponRange[0..2] + Reach) * 32.</summary>
+    public Vector3 AttackRange;
+
+    public void SetWeaponRange(int rx, int ry, int rz, int angle)
+    {
+        WeaponRange[0] = rx;
+        WeaponRange[1] = ry;
+        WeaponRange[2] = rz;
+        WeaponRange[3] = angle;
+        AttackRange = new Vector3(rx + Reach, ry + Reach, rz + Reach) * 32f;
+        Tilt = angle & 0xF8;
+    }
 
     public string Name = "";
     public int Category, Hp, MaxHp, Mp, MaxMp, Strength, Intelligence, Agility, WeaponStrength, WeaponAgility, Class, Risk, DamageType = 1, Cost;

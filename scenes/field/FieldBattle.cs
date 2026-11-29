@@ -86,9 +86,12 @@ public sealed partial class FieldBattle
         /// </summary>
         public void Reaching(Godot.Collections.Array range)
         {
-            for (int i = 0; i < 4; i++) WeaponRange[i] = i < range.Count ? range[i].AsInt32() : 0;
-            Range = new Vector3(range[0].AsInt32() + Reach, range[1].AsInt32() + Reach, range[2].AsInt32() + Reach) * 32;
-            Tilt = range.Count > 3 ? range[3].AsInt32() & 0xF8 : 0;
+            SetWeaponRange(
+                range.Count > 0 ? range[0].AsInt32() : 0,
+                range.Count > 1 ? range[1].AsInt32() : 0,
+                range.Count > 2 ? range[2].AsInt32() : 0,
+                range.Count > 3 ? range[3].AsInt32() : 0);
+            Range = new Vector3(AttackRange.X, AttackRange.Y, AttackRange.Z);
         }
 
         /// <summary>
@@ -114,6 +117,7 @@ public sealed partial class FieldBattle
     private readonly FieldView _view;
     private readonly RandomNumberGenerator _random = new();
     private readonly BattleResolver _resolver;
+    private readonly BattlePlanner _planner;
     public readonly Dictionary<string, Combatant> Combatants = new();
     public Combatant? Ashley { get; private set; }
     public bool Drawn { get; private set; }
@@ -194,6 +198,7 @@ public sealed partial class FieldBattle
             OnSetFlag = flag => _view.Flags[flag] = 1,
             OnGearNotice = (owner, piece) => owner is Combatant c ? Told(c, piece) : null,
         };
+        _planner = new BattlePlanner(view.Content.Field, _random.Randi);
         // The retail HUD, drawn from the installed HUD page; without it, a line of text.
         if (view.Content.Has("hud"))
             try
@@ -1256,66 +1261,12 @@ public sealed partial class FieldBattle
     /// <summary>The status bit an effect id sets, or -1.</summary>
     public static int StatusBit(int effect) => BattleStatus.Bit(effect);
 
-    /// <summary>
-    /// A fighter as the planner reckons it (BATTLE.PRG's 24-byte snapshot, 0x800dc424): hit and magic points, its
-    /// weapon's and shield's DP (its data's +0x150 and +0x2b4), each with its most, and its statuses.
-    /// </summary>
-    private struct Standing
-    {
-        public int Hp, MaxHp, Mp, MaxMp, BladeDp, BladeMaxDp, ShieldDp, ShieldMaxDp;
-        public uint Statuses;
-    }
-
-    /// <summary>The frames since the fight was last planned (BATTLE.PRG's clock at +0x18, a frame each AI tick, 0x800d8ef4).</summary>
-    private int _planClock;
-    /// <summary>The targets each action is planned on already this round (BATTLE.PRG's marks at 0x800f5904, a byte a target and action).</summary>
-    private readonly HashSet<(Combatant Target, int Action)> _planned = new();
-    /// <summary>The last resorts met while planning (0x800f58f8, sixteen at most) and the limb slots and places they came from (0x800f58f4).</summary>
-    private readonly List<PlanEntry> _lastResorts = new();
-    private int _lastResortSlots;
     /// <summary>Whether something was under way last frame, and how many were hostile: a change has the fight planned anew.</summary>
     private bool _wasActing;
     private int _hostileCount = -1;
 
-    /// <summary>
-    /// The largest magic cost among an actor's actions (its AI record's +0x17, 0x800e5710), 1 for one without a planner
-    /// (Ashley). Silence counts against one only when it is not 0.
-    /// </summary>
-    private int MostMagic(Combatant c)
-    {
-        if (c == Ashley) return 1;
-        int most = 0;
-        foreach (var limb in c.Limbs)
-            foreach (int action in limb.Actions)
-                if (action != 0 && _view.Content.Field.Action(action) is { CostKind: 1 } record) most = Math.Max(most, record.Cost);
-        return most;
-    }
-
-    /// <summary>
-    /// How <paramref name="from"/> stands to <paramref name="to"/>: bits 6 and 7 of its relation word for it (its AI
-    /// record's +0x1a4, <see cref="Mind.Relations"/>). 3 is a foe, 2 an ally, 1 neither.
-    /// </summary>
     /// <summary>How the AI currently regards another fighter: 1 neither, 2 ally, 3 foe; 0 without a relation.</summary>
-    public static int Relation(Combatant from, Combatant to) => from.Mind is { } mind && (uint)to.Index < 16 ? (int)(mind.Relations[to.Index] >> 6 & 3) : 0;
-
-    /// <summary>
-    /// A fighter's well-being as an enemy reckons it (BATTLE.PRG 0x800dcc94, summed by 0x800dc284): six times the
-    /// standing of its statuses (<see cref="FieldContent.Status"/>; silence only for one with a magic cost,
-    /// <see cref="MostMagic"/>), less 128 when it is down and 84 under 44/128 of its hit points; plus four times its hit
-    /// points, its magic points, and twice its weapon's and its shield's DP, each a share of its most in 128ths.
-    /// </summary>
-    private int WellBeing(Combatant c, Standing s)
-    {
-        int standing = 0;
-        bool silenceCounts = MostMagic(c) != 0;
-        for (int bit = 0; bit < 32; bit++)
-            if ((s.Statuses >> bit & 1) != 0 && (bit != 12 || silenceCounts)) standing += _view.Content.Field.Status(bit).Weight;
-        if (s.Hp == 0) standing -= 128;
-        if (s.Hp * 128 < s.MaxHp * 44) standing -= 84;
-        int life = s.MaxHp != 0 ? s.Hp * 128 / s.MaxHp : 0, magic = s.MaxMp != 0 ? s.Mp * 128 / s.MaxMp : 0;
-        int gear = (s.BladeMaxDp != 0 ? s.BladeDp * 128 / s.BladeMaxDp : 0) + (s.ShieldMaxDp != 0 ? s.ShieldDp * 128 / s.ShieldMaxDp : 0);
-        return 6 * standing + 4 * life + magic + 2 * gear;
-    }
+    public static int Relation(Combatant from, Combatant to) => BattlePlanner.Relation(from, to);
 
     /// <summary>The fighters the planner reckons with (BATTLE.PRG's actor list, 0x800f1928): Ashley and every living fighter but the crates.</summary>
     private List<Combatant> Fighters(bool includeHidden = false)
@@ -1326,341 +1277,30 @@ public sealed partial class FieldBattle
         return fighters;
     }
 
-    /// <summary>
-    /// Whether an enemy can make the action in limb slot <paramref name="slot"/> (BATTLE.PRG 0x800e4df8): the limb above
-    /// 1 hit point and the cost met, magic points while not silenced, hit points leaving more than half, or its
-    /// weapon's DP; paralysed, only an action costing magic points or of kind 2.
-    /// </summary>
-    private bool Usable(Combatant enemy, int slot, int action)
+    private bool Usable(Combatant enemy, int slot, int action) => _planner.Usable(enemy, slot, action);
+
+    private static bool Harms(ActionRecord record, int action, Combatant target, bool help) =>
+        BattlePlanner.Harms(record, action, target, help);
+
+    private List<(BattleFighter Who, int Limb)> GatherPlanTargets(ActionRecord record, BattleFighter enemy, BattleFighter target, int limb)
     {
-        if (slot >= enemy.Limbs.Count || enemy.Limbs[slot].Hp < 2) return false;
-        var record = _view.Content.Field.Action(action);
-        if (enemy.Has(Paralysis) && record.CostKind is not (1 or 2)) return false;
-        return record.CostKind switch
-        {
-            1 => enemy.Mp >= record.Cost && !enemy.Has(Silence),
-            3 => enemy.Hp >= record.Cost + enemy.MaxHp / 2,
-            4 => enemy.Blade.Dp >= record.Cost,
-            _ => true,
-        };
+        var list = BattlePlanner.Targeting(record).Kind == 3
+            ? Reckoned(record, (Combatant)enemy, (Combatant)target, limb)
+            : Request(record, (Combatant)target, limb);
+        return list.ConvertAll(item => ((BattleFighter)item.Who, item.Limb));
     }
 
-    /// <summary>
-    /// How an action picks its target (BATTLE.PRG 0x800e5710, by a bit of its record's target kind): 1 a target, 2 a
-    /// target's limbs, 3 an area, 0 none; and whether it may not be made on its user (kinds 3, 4, 7, 8 and 14).
-    /// </summary>
-    private static (int Kind, bool NotSelf) Targeting(ActionRecord record)
-    {
-        int bit = 1 << record.TargetKind;
-        return ((bit & 0xA) != 0 ? 1 : (bit & 0x40A0) != 0 ? 2 : (bit & 0x1954) != 0 ? 3 : 0, (bit & 0x4198) != 0);
-    }
+    private BattleResolution ResolvePlanPreview(int action, BattleFighter caster, List<(BattleFighter Who, int Limb)> targets) =>
+        Resolve(action, (Combatant)caster, targets.ConvertAll(item => ((Combatant)item.Who, item.Limb)), live: false);
 
-    /// <summary>
-    /// Whether an action is harm (bit 15 of its planning flags) or help (bit 14) to a target (BATTLE.PRG 0x800dc484 and
-    /// 0x800dc48c): action 0x60's harm and help trade places on a target of class 2.
-    /// </summary>
-    private static bool Harms(ActionRecord record, int action, Combatant target, bool help)
-    {
-        bool set = (record.Flags >> (help ? 14 : 15) & 1) != 0;
-        return action == 0x60 && (target.Class & 7) == 2 ? !set : set;
-    }
-
-    /// <summary>
-    /// Whether an enemy may make an action on a target (BATTLE.PRG 0x800e4cf4): an ally or foe; help only on an ally,
-    /// and, unless its flags take any (0x100), one in a trouble it is for (bits 9 to 11: unable to act, short of magic,
-    /// under half its hit points; 0x800e4f14); harm not on an ally; and not on itself when its kind may not.
-    /// </summary>
-    private bool Allowed(Combatant enemy, int action, Combatant target)
-    {
-        int relation = Relation(enemy, target);
-        if (relation < 2) return false;
-        var record = _view.Content.Field.Action(action);
-        if (Harms(record, action, target, help: true))
-        {
-            if (relation >= 3) return false;
-            int most = MostMagic(target);
-            bool unable = (target.Status & 0x9E2B0) != 0 || most != 0 && target.Has(Silence);
-            bool short_ = most != 0 && (target.Mp < most || target.Mp * 2 < target.MaxMp);
-            bool weak = target.Hp * 2 < target.MaxHp;
-            int troubles = (unable ? 1 : 0) | (short_ ? 2 : 0) | (weak ? 4 : 0);
-            if ((record.Flags & 0x100) == 0 && (record.Flags >> 9 & troubles) == 0) return false;
-        }
-        if (Harms(record, action, target, help: false) && relation < 3) return false;
-        return !(target == enemy && Targeting(record).NotSelf);
-    }
-
-    /// <summary>
-    /// What a move would leave the fight at (BATTLE.PRG 0x800dcc94), as a plan entry's score: each fighter's standing
-    /// (0x800dc424) after the move, reckoned by the same resolver as the move itself, unvaried (0x8008631c,
-    /// <see cref="Resolve"/>): its user pays the cost (magic points, hit points, or for the weapon's own cost its DP;
-    /// 0x800dc888) and each entry's hit and magic points, the weapon's and the shield's DP and statuses go on its
-    /// fighter's standing; each fighter's <see cref="WellBeing"/> added for an ally and taken off for any other but one
-    /// standing neither way; times 128, plus the weight: the chance the move has on its target, in 128ths (0x800dcbd8; 0
-    /// when nothing came of it), or 128 for none. An action flagged 0x20 is passed over nine times in ten; one flagged
-    /// 0x10, for an enemy that weighs those lightly, is not reckoned: it scores 1 over standing still, at weight 40.
-    /// </summary>
-    private int Score(Combatant enemy, int action, Combatant? target, int limb, List<Combatant> fighters, out int weight)
-    {
-        weight = 128;
-        var record = action != 0 ? _view.Content.Field.Action(action) : default;
-        if ((record.Flags & 0x20) != 0 && (_random.Randi() & 0x7F) < 115) return int.MinValue;
-        var standings = new Dictionary<Combatant, Standing>();
-        foreach (var f in fighters)
-            standings[f] = new Standing
-            {
-                Hp = f.Hp, MaxHp = f.MaxHp, Mp = f.Mp, MaxMp = f.MaxMp, BladeDp = f.Blade.Dp, BladeMaxDp = f.Blade.MaxDp,
-                ShieldDp = f.Shield.Dp, ShieldMaxDp = f.Shield.MaxDp, Statuses = f.Status,
-            };
-        int bonus = 0;
-        if (enemy.WeighsLightly && (record.Flags & 0x10) != 0) { bonus = 1; weight = 40; }
-        else if (action != 0 && target != null)
-        {
-            var result = Resolve(action, enemy, Targeting(record).Kind == 3 ? Reckoned(record, enemy, target, limb) : Request(record, target, limb), live: false);
-            // 0x800dc30c: mode 2 adds, any other takes off, held between 0 and the most.
-            static int Moved(int value, int most, int by, int mode) => Math.Clamp(mode == 2 ? value + by : value - by, 0, most);
-            var user = standings[enemy];
-            switch (record.CostKind)
-            {
-                case 1: user.Mp = Moved(user.Mp, user.MaxMp, record.Cost, 1); break;
-                case 3: user.Hp = Moved(user.Hp, user.MaxHp, record.Cost, 1); break;
-                case 6: user.BladeDp = Moved(user.BladeDp, user.BladeMaxDp, record.Cost, 1); break;
-            }
-            standings[enemy] = user;
-            foreach (var entry in result.Self != null ? new List<BattleOutcome>(result.Targets) { result.Self } : result.Targets)
-            {
-                if (entry.Void || entry.Who is not Combatant fighter || !standings.TryGetValue(fighter, out var standing)) continue;
-                standing.Hp = Moved(standing.Hp, standing.MaxHp, entry.Hp, entry.HpMode);
-                standing.Mp = Moved(standing.Mp, standing.MaxMp, entry.Mp, entry.MpMode);
-                standing.BladeDp = Moved(standing.BladeDp, standing.BladeMaxDp, entry.BladeDp, entry.BladeDpMode);
-                standing.ShieldDp = Moved(standing.ShieldDp, standing.ShieldMaxDp, entry.Wear, entry.WearMode);
-                standing.Statuses = (standing.Statuses | entry.Set) & ~entry.Clear;
-                standings[fighter] = standing;
-            }
-            var mine = result.Targets.Find(entry => entry.Who == target && !entry.Void);
-            int chance = mine?.Chance ?? 0;
-            weight = (chance + chance / 4 + chance / 32) & 0xFF;
-        }
-        int total = 0;
-        foreach (var f in fighters)
-        {
-            int relation = Relation(enemy, f);
-            if (relation == 1) continue;
-            int wellBeing = WellBeing(f, standings[f]);
-            total += relation == 2 ? wellBeing : -wellBeing;
-        }
-        return (total + bonus) * 128 + weight;
-    }
-
-    /// <summary>
-    /// Adds a move to an enemy's plan (BATTLE.PRG 0x800dc344): not past sixteen, nor one of weight 0; its target is
-    /// marked as planned for its action.
-    /// </summary>
-    private void Propose(Combatant enemy, PlanEntry entry)
-    {
-        if (enemy.Plans.Count >= 16 || entry.Weight == 0) return;
-        _planned.Add(((Combatant)entry.Target, entry.Action));
-        enemy.Plans.Add(entry.Copy());
-    }
-
-    /// <summary>
-    /// Keeps a move flagged 0x40 as a last resort (BATTLE.PRG 0x800dc4f0): once a limb slot and place, sixteen at most.
-    /// </summary>
-    private void KeepLastResort(PlanEntry entry)
-    {
-        if ((_view.Content.Field.Action(entry.Action).Flags & 0x40) == 0) return;
-        int bit = 1 << (entry.Slot * 4 + entry.Index);
-        if ((_lastResortSlots & bit) != 0 || _lastResorts.Count >= 16) return;
-        _lastResortSlots |= bit;
-        _lastResorts.Add(entry.Copy());
-    }
-
-    /// <summary>
-    /// An enemy's moves as of <paramref name="horizon"/> (BATTLE.PRG 0x800dd918): every action it can make
-    /// (<see cref="Usable"/>) on every living fighter it may (<see cref="Allowed"/>) and has not yet planned for it, each
-    /// scored (<see cref="Score"/>) and planned when it beats standing still. One on a target scores once. One on a
-    /// target's limbs scores on each limb it has: the best of those whose weight a roll of 0 to 127 falls under is
-    /// planned if it beats standing still, else the best of them all if that does. One on an area scores once and is
-    /// planned so likewise. Every one is offered as a last resort, a limb one at a limb the roll (the low two bits of a
-    /// roll and its next two, added) picks or else its last.
-    /// </summary>
-    private void Propose(Combatant enemy, int horizon, List<Combatant> fighters)
-    {
-        int standStill = Score(enemy, 0, null, 0, fighters, out _);
-        for (int slot = 0; slot < 6 && slot < enemy.Limbs.Count; slot++)
-            for (int index = 0; index < 4; index++)
-            {
-                int action = enemy.Limbs[slot].Actions[index];
-                if (action == 0 || !Usable(enemy, slot, action)) continue;
-                var (kind, _) = Targeting(_view.Content.Field.Action(action));
-                foreach (var target in fighters)
-                {
-                    if (target.Hp == 0 || !Allowed(enemy, action, target) || _planned.Contains((target, action))) continue;
-                    var candidate = new PlanEntry { Action = action, Slot = slot, Index = index, Target = target, Horizon = horizon };
-                    if (kind == 1)
-                    {
-                        candidate.Score = Score(enemy, action, target, 0, fighters, out candidate.Weight);
-                        KeepLastResort(candidate);
-                        if (candidate.Score > standStill) Propose(enemy, candidate);
-                        continue;
-                    }
-                    if (kind is not (2 or 3)) continue;
-                    PlanEntry? chosen = null, best = null;
-                    int last = -1;
-                    for (int limb = 0; limb < (kind == 2 ? 6 : 1); limb++)
-                    {
-                        if (kind == 2 && (limb >= target.Limbs.Count || target.Limbs[limb].MaxHp == 0)) continue;
-                        last = limb;
-                        candidate.Limb = kind == 2 ? limb : 0;
-                        candidate.Score = Score(enemy, action, target, candidate.Limb, fighters, out candidate.Weight);
-                        if ((_random.Randi() & 0x7F) < candidate.Weight && (chosen == null || chosen.Score < candidate.Score)) chosen = candidate.Copy();
-                        if (best == null || best.Score < candidate.Score) best = candidate.Copy();
-                    }
-                    if (kind == 2)
-                    {
-                        int roll = (int)(_random.Randi() & 0xF), pick = (roll & 3) + (roll >> 2 & 1) + (roll >> 3 & 1);
-                        candidate.Limb = pick < target.Limbs.Count && target.Limbs[pick].MaxHp != 0 || last < 0 ? pick : last;
-                    }
-                    KeepLastResort(candidate);
-                    if (chosen != null && chosen.Score > standStill) Propose(enemy, chosen);
-                    else if (best != null && best.Score > standStill) Propose(enemy, best);
-                }
-            }
-    }
-
-    /// <summary>
-    /// Sorts plan entries from <paramref name="first"/> to <paramref name="last"/> by score, best first (BATTLE.PRG
-    /// 0x800e6958, a quicksort pivoting on the middle entry).
-    /// </summary>
-    private static void SortPlans(List<PlanEntry> plans, int first, int last)
-    {
-        if (first >= last) return;
-        int middle = (first + last) >> 1;
-        (plans[first], plans[middle]) = (plans[middle], plans[first]);
-        int kept = first;
-        for (int i = first + 1; i <= last; i++)
-            if (plans[first].Score < plans[i].Score) { kept++; (plans[kept], plans[i]) = (plans[i], plans[kept]); }
-        (plans[first], plans[kept]) = (plans[kept], plans[first]);
-        SortPlans(plans, first, kept - 1);
-        SortPlans(plans, kept + 1, last);
-    }
-
-    /// <summary>
-    /// Brings every fighter <paramref name="frames"/> on as an enemy reckons ahead (BATTLE.PRG 0x800de030), the clock
-    /// <paramref name="clock"/> with it: from 2881 frames each limb mends 2 hit points; slowing ends unless both its
-    /// slowing limbs are crippled; hit points come back a frame in 120 and magic points one in 180 (less one); poison
-    /// takes and regeneration gives 5% of its hit points a turn of its period (<see cref="FieldContent.Status"/>), in
-    /// seconds of 30 frames; and a status that would have run out by the clock ends.
-    /// </summary>
-    private void Project(List<Combatant> fighters, int frames, ref int clock)
-    {
-        clock += frames;
-        foreach (var c in fighters) c.ProjectForward(frames, clock, _view.Content.Field);
-    }
-
-    /// <summary>
-    /// Plans an enemy's moves (BATTLE.PRG 0x800de3e4). With every fighter as it stands kept aside, it looks ahead in three
-    /// passes (<see cref="FieldContent.PlanPasses"/>: now, 455 and 2900 frames): each at least as far as it must wait
-    /// (its cooldown, or its recovery at 35 a frame), every fighter brought on that far (<see cref="Project"/>), its
-    /// moves proposed (<see cref="Propose(Combatant, int, List{Combatant})"/>) and sorted, and its best kept (10, then
-    /// what of 13 the first left, then 3), the rest let go to be proposed again. With none, one that falls back on its
-    /// last resorts plans those at weight 128. The fighters are put back; then, of two or more, one of the first pass's
-    /// may go first: in turn, any whose weight (at most 76) a roll of 0 to 127 falls under, the rest sorted after it.
-    /// Each after the first waits at least 80 frames on it, and each a further 0 to 7. Then they are checked
-    /// (<see cref="Recheck"/>), and Guildenstern's final form's swoop heeds the plan's end (<see cref="Planned"/>).
-    /// </summary>
     private void PlanMoves(Combatant enemy, List<Combatant> fighters)
     {
-        enemy.Plans.Clear();
-        _lastResorts.Clear();
-        _lastResortSlots = 0;
-        foreach (var limb in enemy.Limbs) foreach (int action in limb.Actions) _planned.RemoveWhere(mark => mark.Action == action);
-        var kept = new List<(Combatant C, int Hp, int Mp, uint Status, int[] Limbs)>();
-        foreach (var f in fighters) kept.Add((f, f.Hp, f.Mp, f.Status, f.Limbs.ConvertAll(l => l.Hp).ToArray()));
-        int wait = Math.Max(enemy.Cooldown, enemy.Recovery / 35), clock = 0;
-        var passes = _view.Content.Field.PlanPasses();
-        var keep = new int[3];
-        var chosen = new List<PlanEntry>[3];
-        for (int pass = 0; pass < 3; pass++)
-        {
-            int horizon = Math.Max(passes[pass].Horizon, wait);
-            Project(fighters, horizon, ref clock);
-            Propose(enemy, horizon, fighters);
-            SortPlans(enemy.Plans, 0, enemy.Plans.Count - 1);
-            keep[pass] = Math.Min(enemy.Plans.Count, pass == 1 ? Math.Max(0, 16 - passes[2].Keep - keep[0]) : passes[pass].Keep);
-            chosen[pass] = enemy.Plans.GetRange(0, keep[pass]);
-            for (int i = keep[pass]; i < enemy.Plans.Count; i++) _planned.Remove(((Combatant)enemy.Plans[i].Target, enemy.Plans[i].Action));
-            enemy.Plans.Clear();
-        }
-        foreach (var list in chosen) foreach (var entry in list) if (enemy.Plans.Count < 16) enemy.Plans.Add(entry);
-        if (enemy.Plans.Count == 0 && enemy.LastResorts)
-        {
-            foreach (var entry in _lastResorts) { entry.Weight = 128; enemy.Plans.Add(entry); }
-            SortPlans(enemy.Plans, 0, enemy.Plans.Count - 1);
-        }
-        foreach (var (c, hp, mp, status, limbs) in kept)
-        {
-            c.Hp = hp;
-            c.Mp = mp;
-            c.Status = status;
-            for (int i = 0; i < limbs.Length; i++) c.Limbs[i].Hp = limbs[i];
-        }
-        if (enemy.Plans.Count >= 2)
-            for (int pass = 0; pass < 3; pass++)
-            {
-                if (keep[pass] == 0) continue;
-                for (int i = 0; i < keep[pass]; i++)
-                {
-                    long roll = _random.Randi() & 0x7F;
-                    if (enemy.Plans[i].Action == 0 || roll >= Math.Min(enemy.Plans[i].Weight, 76)) continue;
-                    (enemy.Plans[0], enemy.Plans[i]) = (enemy.Plans[i], enemy.Plans[0]);
-                    SortPlans(enemy.Plans, 1, keep[pass] - 1);
-                    break;
-                }
-                break;
-            }
-        for (int i = 0; i < enemy.Plans.Count; i++)
-        {
-            if (i > 0 && enemy.Plans[i].Horizon - enemy.Plans[0].Horizon < 80) enemy.Plans[i].Horizon = enemy.Plans[0].Horizon + 80;
-            enemy.Plans[i].Horizon += (int)(_random.Randi() & 7);
-        }
-        Recheck(enemy);
+        _planner.PlanMoves(enemy, fighters, Ashley, GatherPlanTargets, ResolvePlanPreview, f => Choose((Combatant)f));
         Planned(enemy);
     }
 
-    /// <summary>
-    /// Checks an enemy's plan as it stands (BATTLE.PRG 0x800d85d8, each AI tick): a move whose time has come that it may
-    /// no longer make on its target, or can no longer make, is dropped (weight 0); if its first is dropped, the next
-    /// still standing takes its place (staying in its own place too) and its state is chosen anew
-    /// (<see cref="Choose"/>), and with none the plan is empty. Its plan phase (AI +0x131) follows: with no plan, 2
-    /// while it has a foe and 3 otherwise; else 1 while its first is more than 30 frames off and 0 once nearer. Returns
-    /// whether its first was dropped.
-    /// </summary>
-    private bool Recheck(Combatant enemy)
-    {
-        var mind = enemy.Mind!;
-        bool dropped = false;
-        foreach (var entry in enemy.Plans)
-            if (entry.Weight != 0 && entry.Horizon <= _planClock && (!Allowed(enemy, entry.Action, (Combatant)entry.Target) || !Usable(enemy, entry.Slot, entry.Action)))
-                entry.Weight = 0;
-        if (enemy.Plans.Count > 0 && enemy.Plans[0].Weight == 0)
-        {
-            dropped = true;
-            int next = enemy.Plans.FindIndex(1, entry => entry.Weight != 0);
-            if (next < 0) enemy.Plans.Clear();
-            else
-            {
-                enemy.Plans[0] = enemy.Plans[next];
-                Choose(enemy);
-            }
-        }
-        if (enemy.Plans.Count == 0)
-        {
-            mind.Phase = 3;
-            foreach (var other in Fighters()) if (Relation(enemy, other) == 3) { mind.Phase = 2; break; }
-        }
-        else mind.Phase = _planClock + 30 < enemy.Plans[0].Horizon ? 1 : 0;
-        return dropped;
-    }
+    private bool Recheck(Combatant enemy) =>
+        _planner.Recheck(enemy, Fighters(), Ashley, f => Choose((Combatant)f));
 
     /// <summary>
     /// Plans the fight anew (BATTLE.PRG 0x800dec88, after any move ends and as fighters join or leave): the clock goes
@@ -1672,7 +1312,7 @@ public sealed partial class FieldBattle
     /// </summary>
     private void Replan(Acted? acted)
     {
-        _planClock = 0;
+        _planner.PlanClock = 0;
         foreach (var c in Fighters())
         {
             if (c.Mind is not { } mind || c == Ashley) continue;
@@ -1691,7 +1331,7 @@ public sealed partial class FieldBattle
             else Choose(enemy);
             if (enemy.Mind.Converted) Show(enemy, 0x80);
         }
-        _planClock = 0;
+        _planner.PlanClock = 0;
     }
 
     /// <summary>

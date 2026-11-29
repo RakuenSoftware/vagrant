@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Collections.Generic;
+using Wol.Games.Vagrant.Runtime;
+
+namespace Wol.Games.Vagrant.Battle;
+
+/// <summary>
+/// Read-only retail tables needed by <see cref="BattlePlanner"/> (implemented directly by <see cref="FieldContent"/>).
+/// </summary>
+public interface IBattlePlannerRules : IBattleRules
+{
+    int[] NearRange(int id);
+    (int Horizon, int Keep)[] PlanPasses();
+    int Relation(int faction, bool toPlayer);
+    int Sin(int angle);
+    int Cos(int angle);
+    int Root(long value);
+}
+
+/// <summary>
+/// A fighter snapshot as the BATTLE.PRG AI planner reckons it (24-byte snapshot, 0x800dc424):
+/// HP/MP, weapon/shield DP (with maxima), and status bitmask.
+/// </summary>
+public struct FighterStanding
+{
+    public int Hp, MaxHp, Mp, MaxMp, BladeDp, BladeMaxDp, ShieldDp, ShieldMaxDp;
+    public uint Statuses;
+}
+
+/// <summary>
+/// Portable BATTLE.PRG enemy AI planner, reach/measure evaluator, faction relation table, and
+/// token-telegraph coordinator (0x800dc284..0x800de3e4, 0x800d820c..0x800d85d8, 0x800e5568..0x800e7370).
+/// </summary>
+public sealed class BattlePlanner
+{
+    private readonly IBattlePlannerRules _field;
+    private readonly Func<uint> _nextRandom;
+
+    /// <summary>Frames since the fight was last planned (BATTLE.PRG clock at +0x18, 0x800d8ef4).</summary>
+    public int PlanClock { get; set; }
+
+    private readonly HashSet<(BattleFighter Target, int Action)> _planned = new();
+    private readonly List<EnemyPlanEntry> _lastResorts = new();
+    private int _lastResortSlots;
+
+    public BattlePlanner(IBattlePlannerRules field, Func<uint> nextRandom)
+    {
+        _field = field;
+        _nextRandom = nextRandom;
+    }
+
+    public void Reset()
+    {
+        PlanClock = 0;
+        _planned.Clear();
+        _lastResorts.Clear();
+        _lastResortSlots = 0;
+    }
+
+    public void ResetRound()
+    {
+        PlanClock = 0;
+        _planned.Clear();
+    }
+
+    public void TickClock()
+    {
+        if (PlanClock < 0xFFFE) PlanClock++;
+    }
+
+    /// <summary>How the AI currently regards another fighter: 1 neither, 2 ally, 3 foe; 0 without a relation.</summary>
+    public static int Relation(BattleFighter from, BattleFighter to) =>
+        from.Mind is { } mind && (uint)to.Index < 16 ? (int)(mind.Relations[to.Index] >> 6 & 3) : 0;
+
+    /// <summary>
+    /// Sets how an actor stands to every other (BATTLE.PRG 0x800e7370): 2 to itself, else by its faction and
+    /// whether the other is another of factions 0 to 2; one with no relation to it yet is set in turn.
+    /// </summary>
+    public void Relate(BattleFighter s, IReadOnlyList<BattleFighter> fighters, BattleFighter? ashley)
+    {
+        var m = s.Mind!;
+        foreach (var k in fighters)
+        {
+            if (k.Mind is not { } other) continue;
+            int r = k == s ? 2 : _field.Relation(s.Faction, !(k != ashley && k.Faction < 3));
+            m.Relations[k.Index] = m.Relations[k.Index] & ~0xC0u | (uint)r << 6;
+            if ((other.Relations[s.Index] >> 6 & 3) == 0) Relate(k, fighters, ashley);
+        }
+    }
+
+    /// <summary>
+    /// How a room character stood to Ashley as she leaves (BATTLE.PRG 0x800e6694): bit 0 won over, bits 1-2 relation,
+    /// 3-4 return relation, 5 not dormant, 6-12 override frames left; -1 without an AI.
+    /// </summary>
+    public static int Bearing(BattleFighter c)
+    {
+        if (c.Mind is not { } m) return -1;
+        uint word = m.Relations[0];
+        return (m.Converted ? 1 : 0)
+            | (int)(word >> 6 & 3) << 1
+            | (int)(word >> 28 & 3) << 3
+            | (m.Dormant == 0 ? 1 : 0) << 5
+            | (int)(word >> 20 & 0x7F) << 6;
+    }
+
+    /// <summary>
+    /// Restores how a room character stood to Ashley (BATTLE.PRG 0x800e72d0) across all active fighters.
+    /// </summary>
+    public static void Restore(BattleFighter c, int standing, IReadOnlyList<BattleFighter> fighters, Action<BattleFighter> onConverted)
+    {
+        if (c.Mind != null) c.Mind.Saved = standing;
+        if (c.Mind != null && standing >= 0 && (standing & 0x20) != 0) c.Mind.Dormant = 0;
+        foreach (var a in fighters)
+        {
+            if (a.Mind is not { Saved: >= 0 } m) continue;
+            int h = m.Saved;
+            m.Relations[0] = m.Relations[0] & 0xC80FFF30u
+                | (uint)(h >> 3 & 3) << 28
+                | (uint)(h >> 1 & 3) << 6
+                | (uint)(h >> 6 & 0x7F) << 20;
+            if ((h & 1) != 0) onConverted(a);
+        }
+    }
+
+    /// <summary>
+    /// Sets the icon over an actor (BATTLE.PRG 0x800d820c): 0x80 adds won-over, 0x40 clears it, else replaces icon.
+    /// </summary>
+    public static void Show(BattleFighter c, int value)
+    {
+        if (c.Mind is not { } m || c.Index == 0) return;
+        if ((value & 0x80) != 0) m.Shown |= 0x80;
+        else if ((value & 0x40) != 0) m.Shown &= 0x7F;
+        else m.Shown = m.Shown & 0x80 | value & 0x7F;
+    }
+
+    /// <summary>Holds an icon over an actor for <paramref name="frames"/> frames (BATTLE.PRG 0x800d8260).</summary>
+    public static void Flash(BattleFighter c, int icon, int frames)
+    {
+        c.Mind!.Icon = icon;
+        c.Mind.IconTimer = frames;
+    }
+
+    /// <summary>Takes a telegraph/action token (BATTLE.PRG 0x800d836c).</summary>
+    public static bool AcquireToken<T>(T c, List<T> holders, int tokenLimit, bool launched) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (m.Token != 0) return true;
+        if (tokenLimit < holders.Count || m.Refractory != 0 || launched) return false;
+        m.Token = m.AfterRelease != 0 ? 32 : 1;
+        holders.Insert(0, c);
+        return true;
+    }
+
+    /// <summary>Releases a held token (BATTLE.PRG 0x800d82cc).</summary>
+    public static void ReleaseToken<T>(T c, List<T> holders, int fighterCount) where T : BattleFighter
+    {
+        if (!holders.Remove(c)) return;
+        var m = c.Mind!;
+        m.Token = 0;
+        m.Refractory = fighterCount == 2 ? 0 : 48;
+        m.AfterRelease = 90;
+        Show(c, 0);
+    }
+
+    /// <summary>Advances a fighter's token/telegraph timers by one frame (BATTLE.PRG 0x800dbfe4).</summary>
+    public static void StepToken<T>(T c, List<T> holders, int fighterCount, Action<T> onRemember) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (m.Token != 0)
+        {
+            m.Token = (m.Token + 1) & 0xFFFF;
+            if (m.Token != 0)
+            {
+                if (m.Token < 121) { Show(c, (m.Token < 8 ? 0 : m.Token < 16 ? 1 : m.Token < 24 ? 2 : 3) + 1); return; }
+                onRemember(c);
+                ReleaseToken(c, holders, fighterCount);
+            }
+        }
+        if (m.AfterRelease != 0) Show(c, --m.AfterRelease == 0 ? 0 : 4);
+        if (m.Refractory != 0) m.Refractory--;
+    }
+
+    /// <summary>Whether an enemy may close to its move's reach (BATTLE.PRG 0x800db8ac).</summary>
+    public static bool MayEngage<T>(T c, EnemyPlanEntry e, List<T> holders, int tokenLimit, int engagers) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (m.Token != 0) return true;
+        if (m.Refractory != 0 || (m.Relations[e.Target.Index] & 1) == 0 || tokenLimit < engagers) return false;
+        return holders.Contains(c) || tokenLimit >= holders.Count;
+    }
+
+    /// <summary>How an action picks its target (BATTLE.PRG 0x800e5710): 1 target, 2 limbs, 3 area, 0 none.</summary>
+    public static (int Kind, bool NotSelf) Targeting(ActionRecord record)
+    {
+        int bit = 1 << record.TargetKind;
+        return ((bit & 0xA) != 0 ? 1 : (bit & 0x40A0) != 0 ? 2 : (bit & 0x1954) != 0 ? 3 : 0, (bit & 0x4198) != 0);
+    }
+
+    /// <summary>
+    /// Whether an action is harm (bit 15) or help (bit 14) to a target (BATTLE.PRG 0x800dc484/0x800dc48c):
+    /// action 0x60 swaps harm and help on a target of class 2.
+    /// </summary>
+    public static bool Harms(ActionRecord record, int action, BattleFighter target, bool help)
+    {
+        bool set = (record.Flags >> (help ? 14 : 15) & 1) != 0;
+        return action == 0x60 && (target.Class & 7) == 2 ? !set : set;
+    }
+
+    /// <summary>Largest magic cost among an actor's actions (0x800e5710); 1 for Ashley.</summary>
+    public int MostMagic(BattleFighter c, BattleFighter? ashley)
+    {
+        if (c == ashley) return 1;
+        int most = 0;
+        foreach (var limb in c.Limbs)
+            foreach (int action in limb.Actions)
+                if (action != 0 && _field.Action(action) is { CostKind: 1 } record) most = Math.Max(most, record.Cost);
+        return most;
+    }
+
+    /// <summary>A fighter's well-being as the planner reckons it (BATTLE.PRG 0x800dcc94 / 0x800dc284).</summary>
+    public int WellBeing(BattleFighter c, FighterStanding s, BattleFighter? ashley)
+    {
+        int standing = 0;
+        bool silenceCounts = MostMagic(c, ashley) != 0;
+        for (int bit = 0; bit < 32; bit++)
+            if ((s.Statuses >> bit & 1) != 0 && (bit != 12 || silenceCounts)) standing += _field.Status(bit).Weight;
+        if (s.Hp == 0) standing -= 128;
+        if (s.Hp * 128 < s.MaxHp * 44) standing -= 84;
+        int life = s.MaxHp != 0 ? s.Hp * 128 / s.MaxHp : 0, magic = s.MaxMp != 0 ? s.Mp * 128 / s.MaxMp : 0;
+        int gear = (s.BladeMaxDp != 0 ? s.BladeDp * 128 / s.BladeMaxDp : 0) + (s.ShieldMaxDp != 0 ? s.ShieldDp * 128 / s.ShieldMaxDp : 0);
+        return 6 * standing + 4 * life + magic + 2 * gear;
+    }
+
+    /// <summary>Whether an enemy can make the action in <paramref name="slot"/> (BATTLE.PRG 0x800e4df8).</summary>
+    public bool Usable(BattleFighter enemy, int slot, int action)
+    {
+        if (slot >= enemy.Limbs.Count || enemy.Limbs[slot].Hp < 2) return false;
+        var record = _field.Action(action);
+        if (enemy.Has(BattleStatus.Paralysis) && record.CostKind is not (1 or 2)) return false;
+        return record.CostKind switch
+        {
+            1 => enemy.Mp >= record.Cost && !enemy.Has(BattleStatus.Silence),
+            3 => enemy.Hp >= record.Cost + enemy.MaxHp / 2,
+            4 => enemy.Blade.Dp >= record.Cost,
+            _ => true,
+        };
+    }
+
+    /// <summary>Whether an enemy may make <paramref name="action"/> on <paramref name="target"/> (BATTLE.PRG 0x800e4cf4).</summary>
+    public bool Allowed(BattleFighter enemy, int action, BattleFighter target, BattleFighter? ashley)
+    {
+        int relation = Relation(enemy, target);
+        if (relation < 2) return false;
+        var record = _field.Action(action);
+        if (Harms(record, action, target, help: true))
+        {
+            if (relation >= 3) return false;
+            int most = MostMagic(target, ashley);
+            bool unable = (target.Status & 0x9E2B0) != 0 || most != 0 && target.Has(BattleStatus.Silence);
+            bool shortMp = most != 0 && (target.Mp < most || target.Mp * 2 < target.MaxMp);
+            bool weak = target.Hp * 2 < target.MaxHp;
+            int troubles = (unable ? 1 : 0) | (shortMp ? 2 : 0) | (weak ? 4 : 0);
+            if ((record.Flags & 0x100) == 0 && (record.Flags >> 9 & troubles) == 0) return false;
+        }
+        if (Harms(record, action, target, help: false) && relation < 3) return false;
+        return !(target == enemy && Targeting(record).NotSelf);
+    }
+
+    /// <summary>How far a range record reaches (BATTLE.PRG 0x800e5568).</summary>
+    public int RangeReach(int[] range)
+    {
+        int shape = range[3] & 7, angle = (range[3] >> 3) * 128;
+        if ((1 << shape & 0x16) != 0) return range[2] * 32 * Math.Abs(_field.Cos(angle)) >> 12;
+        return range[1] * 32 * Math.Abs((1 << shape & 8) != 0 ? _field.Cos(angle) : _field.Sin(angle)) >> 12;
+    }
+
+    /// <summary>An action's reach squared for its user (BATTLE.PRG 0x800e5698).</summary>
+    public uint Reach2(BattleFighter c, int action)
+    {
+        var record = _field.Action(action);
+        int reach = record.Range[0] == 255 ? (int)c.AttackRange.Z * Math.Abs(_field.Cos((c.Tilt >> 3) * 128)) >> 12 : RangeReach(record.Range);
+        return reach > 32 ? (uint)((reach - 32) * (reach - 32)) : (uint)(reach * reach);
+    }
+
+    /// <summary>Measures a planned move's reach squared, minimum margin, and planner flags (0x800dd918).</summary>
+    public (uint Reach2, int Margin, int Flags) Measure(BattleFighter c, EnemyPlanEntry e)
+    {
+        var record = _field.Action(e.Action);
+        uint reach2 = Reach2(c, e.Action);
+        if (e == c.Mind?.Fallback) return (reach2, 0, (record.Flags & 0x1000) != 0 ? 4 : 0);
+        int root = _field.Root(reach2), margin = 0;
+        if ((record.Flags & 0x2000) != 0) margin = _field.NearRange(e.Action)[1] * 32;
+        else if ((record.Flags & 0x80) != 0 && RangeReach(_field.NearRange(e.Action)) is var near && near < root) margin = near;
+        bool harms = Harms(record, e.Action, e.Target, help: false);
+        int flags = ((record.Flags & 0x2080) != 0 ? 2 : 0) | ((record.Flags & 0x1000) != 0 ? 4 : 0) | ((1 << record.TargetKind & 0x154) != 0 ? 8 : 0)
+            | (harms ? 16 : 0) | (Harms(record, e.Action, e.Target, help: true) ? 32 : 0)
+            | (harms && reach2 > 0x51000 && (record.Flags & 0x2000) == 0 ? 1 : 0);
+        return (reach2, margin, flags);
+    }
+
+    public int Reach(BattleFighter c, EnemyPlanEntry e) => _field.Root(Measure(c, e).Reach2);
+
+    /// <summary>Whether a move cools (BATTLE.PRG 0x800dbc60): any for one won over; else harm not on a crate.</summary>
+    public bool Cooled(BattleFighter c, EnemyPlanEntry e) => c.Mind!.Converted || (Measure(c, e).Flags & 16) != 0 && !e.Target.Cube;
+
+    /// <summary>Whether an enemy is ready to make a move (BATTLE.PRG 0x800dbcb4).</summary>
+    public bool Ready(BattleFighter c, EnemyPlanEntry e) => c.Recovery == 0 && (!Cooled(c, e) || c.Cooldown == 0);
+
+    /// <summary>Sorts plan entries by score, best first (BATTLE.PRG 0x800e6958 quicksort pivoting on middle).</summary>
+    public static void SortPlans(List<EnemyPlanEntry> plans, int first, int last)
+    {
+        if (first >= last) return;
+        int middle = (first + last) >> 1;
+        (plans[first], plans[middle]) = (plans[middle], plans[first]);
+        int kept = first;
+        for (int i = first + 1; i <= last; i++)
+            if (plans[first].Score < plans[i].Score) { kept++; (plans[kept], plans[i]) = (plans[i], plans[kept]); }
+        (plans[first], plans[kept]) = (plans[kept], plans[first]);
+        SortPlans(plans, first, kept - 1);
+        SortPlans(plans, kept + 1, last);
+    }
+
+    /// <summary>Scores a candidate move (BATTLE.PRG 0x800dcc94).</summary>
+    public int Score(
+        BattleFighter enemy,
+        int action,
+        BattleFighter? target,
+        int limb,
+        IReadOnlyList<BattleFighter> fighters,
+        BattleFighter? ashley,
+        Func<ActionRecord, BattleFighter, BattleFighter, int, List<(BattleFighter Who, int Limb)>> gatherTargets,
+        Func<int, BattleFighter, List<(BattleFighter Who, int Limb)>, BattleResolution> resolvePreview,
+        out int weight)
+    {
+        weight = 128;
+        var record = action != 0 ? _field.Action(action) : default;
+        if ((record.Flags & 0x20) != 0 && (_nextRandom() & 0x7F) < 115) return int.MinValue;
+        var standings = new Dictionary<BattleFighter, FighterStanding>();
+        foreach (var f in fighters)
+            standings[f] = new FighterStanding
+            {
+                Hp = f.Hp, MaxHp = f.MaxHp, Mp = f.Mp, MaxMp = f.MaxMp, BladeDp = f.Blade.Dp, BladeMaxDp = f.Blade.MaxDp,
+                ShieldDp = f.Shield.Dp, ShieldMaxDp = f.Shield.MaxDp, Statuses = f.Status,
+            };
+        int bonus = 0;
+        if (enemy.WeighsLightly && (record.Flags & 0x10) != 0) { bonus = 1; weight = 40; }
+        else if (action != 0 && target != null)
+        {
+            var result = resolvePreview(action, enemy, gatherTargets(record, enemy, target, limb));
+            static int Moved(int value, int most, int by, int mode) => Math.Clamp(mode == 2 ? value + by : value - by, 0, most);
+            var user = standings[enemy];
+            switch (record.CostKind)
+            {
+                case 1: user.Mp = Moved(user.Mp, user.MaxMp, record.Cost, 1); break;
+                case 3: user.Hp = Moved(user.Hp, user.MaxHp, record.Cost, 1); break;
+                case 6: user.BladeDp = Moved(user.BladeDp, user.BladeMaxDp, record.Cost, 1); break;
+            }
+            standings[enemy] = user;
+            foreach (var entry in result.Self != null ? new List<BattleOutcome>(result.Targets) { result.Self } : result.Targets)
+            {
+                if (entry.Void || !standings.TryGetValue(entry.Who, out var standing)) continue;
+                standing.Hp = Moved(standing.Hp, standing.MaxHp, entry.Hp, entry.HpMode);
+                standing.Mp = Moved(standing.Mp, standing.MaxMp, entry.Mp, entry.MpMode);
+                standing.BladeDp = Moved(standing.BladeDp, standing.BladeMaxDp, entry.BladeDp, entry.BladeDpMode);
+                standing.ShieldDp = Moved(standing.ShieldDp, standing.ShieldMaxDp, entry.Wear, entry.WearMode);
+                standing.Statuses = (standing.Statuses | entry.Set) & ~entry.Clear;
+                standings[entry.Who] = standing;
+            }
+            var mine = result.Targets.Find(entry => entry.Who == target && !entry.Void);
+            int chance = mine?.Chance ?? 0;
+            weight = (chance + chance / 4 + chance / 32) & 0xFF;
+        }
+        int total = 0;
+        foreach (var f in fighters)
+        {
+            int relation = Relation(enemy, f);
+            if (relation == 1) continue;
+            int wellBeing = WellBeing(f, standings[f], ashley);
+            total += relation == 2 ? wellBeing : -wellBeing;
+        }
+        return (total + bonus) * 128 + weight;
+    }
+
+    private void ProposeEntry(BattleFighter enemy, EnemyPlanEntry entry)
+    {
+        if (enemy.Plans.Count >= 16 || entry.Weight == 0) return;
+        _planned.Add((entry.Target, entry.Action));
+        enemy.Plans.Add(entry.Copy());
+    }
+
+    private void KeepLastResort(EnemyPlanEntry entry)
+    {
+        if ((_field.Action(entry.Action).Flags & 0x40) == 0) return;
+        int bit = 1 << (entry.Slot * 4 + entry.Index);
+        if ((_lastResortSlots & bit) != 0 || _lastResorts.Count >= 16) return;
+        _lastResortSlots |= bit;
+        _lastResorts.Add(entry.Copy());
+    }
+
+    private void ProposeHorizon(
+        BattleFighter enemy,
+        int horizon,
+        IReadOnlyList<BattleFighter> fighters,
+        BattleFighter? ashley,
+        Func<ActionRecord, BattleFighter, BattleFighter, int, List<(BattleFighter Who, int Limb)>> gatherTargets,
+        Func<int, BattleFighter, List<(BattleFighter Who, int Limb)>, BattleResolution> resolvePreview)
+    {
+        int standStill = Score(enemy, 0, null, 0, fighters, ashley, gatherTargets, resolvePreview, out _);
+        for (int slot = 0; slot < 6 && slot < enemy.Limbs.Count; slot++)
+            for (int index = 0; index < 4; index++)
+            {
+                int action = enemy.Limbs[slot].Actions[index];
+                if (action == 0 || !Usable(enemy, slot, action)) continue;
+                var (kind, _) = Targeting(_field.Action(action));
+                foreach (var target in fighters)
+                {
+                    if (target.Hp == 0 || !Allowed(enemy, action, target, ashley) || _planned.Contains((target, action))) continue;
+                    var candidate = new EnemyPlanEntry { Action = action, Slot = slot, Index = index, Target = target, Horizon = horizon };
+                    if (kind == 1)
+                    {
+                        candidate.Score = Score(enemy, action, target, 0, fighters, ashley, gatherTargets, resolvePreview, out candidate.Weight);
+                        KeepLastResort(candidate);
+                        if (candidate.Score > standStill) ProposeEntry(enemy, candidate);
+                        continue;
+                    }
+                    if (kind is not (2 or 3)) continue;
+                    EnemyPlanEntry? chosen = null, best = null;
+                    int last = -1;
+                    for (int limb = 0; limb < (kind == 2 ? 6 : 1); limb++)
+                    {
+                        if (kind == 2 && (limb >= target.Limbs.Count || target.Limbs[limb].MaxHp == 0)) continue;
+                        last = limb;
+                        candidate.Limb = kind == 2 ? limb : 0;
+                        candidate.Score = Score(enemy, action, target, candidate.Limb, fighters, ashley, gatherTargets, resolvePreview, out candidate.Weight);
+                        if ((_nextRandom() & 0x7F) < candidate.Weight && (chosen == null || chosen.Score < candidate.Score)) chosen = candidate.Copy();
+                        if (best == null || best.Score < candidate.Score) best = candidate.Copy();
+                    }
+                    if (kind == 2)
+                    {
+                        int roll = (int)(_nextRandom() & 0xF), pick = (roll & 3) + (roll >> 2 & 1) + (roll >> 3 & 1);
+                        candidate.Limb = pick < target.Limbs.Count && target.Limbs[pick].MaxHp != 0 || last < 0 ? pick : last;
+                    }
+                    KeepLastResort(candidate);
+                    if (chosen != null && chosen.Score > standStill) ProposeEntry(enemy, chosen);
+                    else if (best != null && best.Score > standStill) ProposeEntry(enemy, best);
+                }
+            }
+    }
+
+    /// <summary>Plans an enemy's moves across the three BATTLE.PRG look-ahead horizons (0x800de3e4).</summary>
+    public void PlanMoves(
+        BattleFighter enemy,
+        IReadOnlyList<BattleFighter> fighters,
+        BattleFighter? ashley,
+        Func<ActionRecord, BattleFighter, BattleFighter, int, List<(BattleFighter Who, int Limb)>> gatherTargets,
+        Func<int, BattleFighter, List<(BattleFighter Who, int Limb)>, BattleResolution> resolvePreview,
+        Action<BattleFighter>? onFirstDropped = null)
+    {
+        enemy.Plans.Clear();
+        _lastResorts.Clear();
+        _lastResortSlots = 0;
+        foreach (var limb in enemy.Limbs) foreach (int action in limb.Actions) _planned.RemoveWhere(mark => mark.Action == action);
+        var kept = new List<(BattleFighter C, int Hp, int Mp, uint Status, int[] Limbs)>();
+        foreach (var f in fighters) kept.Add((f, f.Hp, f.Mp, f.Status, f.Limbs.ConvertAll(l => l.Hp).ToArray()));
+        int wait = Math.Max(enemy.Cooldown, enemy.Recovery / 35), clock = 0;
+        var passes = _field.PlanPasses();
+        var keep = new int[3];
+        var chosen = new List<EnemyPlanEntry>[3];
+        for (int pass = 0; pass < 3; pass++)
+        {
+            int horizon = Math.Max(passes[pass].Horizon, wait);
+            clock += horizon;
+            foreach (var f in fighters) f.ProjectForward(horizon, clock, _field);
+            ProposeHorizon(enemy, horizon, fighters, ashley, gatherTargets, resolvePreview);
+            SortPlans(enemy.Plans, 0, enemy.Plans.Count - 1);
+            keep[pass] = Math.Min(enemy.Plans.Count, pass == 1 ? Math.Max(0, 16 - passes[2].Keep - keep[0]) : passes[pass].Keep);
+            chosen[pass] = enemy.Plans.GetRange(0, keep[pass]);
+            for (int i = keep[pass]; i < enemy.Plans.Count; i++) _planned.Remove((enemy.Plans[i].Target, enemy.Plans[i].Action));
+            enemy.Plans.Clear();
+        }
+        foreach (var list in chosen) foreach (var entry in list) if (enemy.Plans.Count < 16) enemy.Plans.Add(entry);
+        if (enemy.Plans.Count == 0 && enemy.LastResorts)
+        {
+            foreach (var entry in _lastResorts) { entry.Weight = 128; enemy.Plans.Add(entry); }
+            SortPlans(enemy.Plans, 0, enemy.Plans.Count - 1);
+        }
+        foreach (var (c, hp, mp, status, limbs) in kept)
+        {
+            c.Hp = hp;
+            c.Mp = mp;
+            c.Status = status;
+            for (int i = 0; i < limbs.Length; i++) c.Limbs[i].Hp = limbs[i];
+        }
+        if (enemy.Plans.Count >= 2)
+            for (int pass = 0; pass < 3; pass++)
+            {
+                if (keep[pass] == 0) continue;
+                for (int i = 0; i < keep[pass]; i++)
+                {
+                    long roll = _nextRandom() & 0x7F;
+                    if (enemy.Plans[i].Action == 0 || roll >= Math.Min(enemy.Plans[i].Weight, 76)) continue;
+                    (enemy.Plans[0], enemy.Plans[i]) = (enemy.Plans[i], enemy.Plans[0]);
+                    SortPlans(enemy.Plans, 1, keep[pass] - 1);
+                    break;
+                }
+                break;
+            }
+        for (int i = 0; i < enemy.Plans.Count; i++)
+        {
+            if (i > 0 && enemy.Plans[i].Horizon - enemy.Plans[0].Horizon < 80) enemy.Plans[i].Horizon = enemy.Plans[0].Horizon + 80;
+            enemy.Plans[i].Horizon += (int)(_nextRandom() & 7);
+        }
+        Recheck(enemy, fighters, ashley, onFirstDropped);
+    }
+
+    /// <summary>Checks an enemy's standing plan (BATTLE.PRG 0x800d85d8); returns whether its first move was dropped.</summary>
+    public bool Recheck(
+        BattleFighter enemy,
+        IReadOnlyList<BattleFighter> fighters,
+        BattleFighter? ashley,
+        Action<BattleFighter>? onFirstDropped = null)
+    {
+        var mind = enemy.Mind!;
+        bool dropped = false;
+        foreach (var entry in enemy.Plans)
+            if (entry.Weight != 0 && entry.Horizon <= PlanClock && (!Allowed(enemy, entry.Action, entry.Target, ashley) || !Usable(enemy, entry.Slot, entry.Action)))
+                entry.Weight = 0;
+        if (enemy.Plans.Count > 0 && enemy.Plans[0].Weight == 0)
+        {
+            dropped = true;
+            int next = enemy.Plans.FindIndex(1, entry => entry.Weight != 0);
+            if (next < 0) enemy.Plans.Clear();
+            else
+            {
+                enemy.Plans[0] = enemy.Plans[next];
+                onFirstDropped?.Invoke(enemy);
+            }
+        }
+        if (enemy.Plans.Count == 0)
+        {
+            mind.Phase = 3;
+            foreach (var other in fighters) if (Relation(enemy, other) == 3) { mind.Phase = 2; break; }
+        }
+        else mind.Phase = PlanClock + 30 < enemy.Plans[0].Horizon ? 1 : 0;
+        return dropped;
+    }
+}

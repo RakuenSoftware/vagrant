@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Collections.Generic;
+using Wol.Games.Vagrant.Battle;
+using Wol.Games.Vagrant.Installation;
+using Wol.Games.Vagrant.Runtime;
+
+internal static class BattlePlannerContracts
+{
+    private sealed class SyntheticRules : IBattlePlannerRules
+    {
+        public readonly Dictionary<int, ActionRecord> Actions = new();
+
+        public ActionRecord Action(int id) => Actions.TryGetValue(id, out var r)
+            ? r
+            : new ActionRecord(id, 0, 0, 0, new[] { 0, 0, 0, 0 }, new[] { 0, 0, 0, 0 }, 0, 0, false, Array.Empty<ActionEffect>());
+
+        public (int Weight, uint Clears, uint BlockedBy, int Period, uint Own, int Duration) Status(int bit) =>
+            bit == 12 ? (-20, 0u, 0u, 0, 0u, 30) : (0, 0u, 0u, 0, 0u, 30);
+
+        public uint StatusGroup(int timer) => 0u;
+        public int PhantomShare(int category) => 0;
+        public int CrippledBit(int limb) => 0;
+        public int[] NearRange(int id) => new[] { 2, 2, 2, 1 };
+        public (int Horizon, int Keep)[] PlanPasses() => new[] { (0, 10), (455, 3), (2900, 3) };
+        public int Relation(int faction, bool toPlayer) => faction == 0 ? (toPlayer ? 3 : 2) : 2;
+        public int Sin(int angle) => (int)MathF.Round(MathF.Sin(angle * (MathF.PI * 2f) / 4096f) * 4096f);
+        public int Cos(int angle) => (int)MathF.Round(MathF.Cos(angle * (MathF.PI * 2f) / 4096f) * 4096f);
+        public int Root(long value) => value <= 0 ? 0 : (int)Math.Sqrt(value);
+    }
+
+    public static void Check()
+    {
+        var rules = new SyntheticRules();
+        // Action 10: harmful limb attack (TargetKind 5 -> kind 2, Flags 0x8000 harm, weapon range 255).
+        rules.Actions[10] = new ActionRecord(10, 5, 0, 0, new[] { 255, 0, 0, 0 }, new[] { 0, 0, 0, 0 }, 0, 0x8000, false, Array.Empty<ActionEffect>());
+        // Action 20: helpful heal spell (TargetKind 1 -> kind 1, CostKind 1 MP=10, Flags 0x4800 help + weak trouble bit 11).
+        rules.Actions[20] = new ActionRecord(20, 1, 1, 10, new[] { 4, 4, 4, 1 }, new[] { 0, 0, 0, 0 }, 0, 0x4800, false, Array.Empty<ActionEffect>());
+        // Action 0x60: undead harm/help swap test.
+        rules.Actions[0x60] = new ActionRecord(0x60, 1, 1, 5, new[] { 4, 4, 4, 1 }, new[] { 0, 0, 0, 0 }, 0, 0x4000, false, Array.Empty<ActionEffect>());
+
+        uint rng = 1;
+        var planner = new BattlePlanner(rules, () => rng = unchecked(rng * 1664525u + 1013904223u));
+
+        var ashley = new BattleFighter { Index = 0, Hp = 200, MaxHp = 200, Mp = 50, MaxMp = 50, Faction = 3, Mind = new EnemyMind() };
+        ashley.Limbs.Add(new BattleLimb { Hp = 100, MaxHp = 100 });
+
+        var enemy = new BattleFighter { Index = 1, Hp = 120, MaxHp = 120, Mp = 30, MaxMp = 30, Faction = 0, Hostile = true, Mind = new EnemyMind() };
+        enemy.SetWeaponRange(3, 3, 4, 0);
+        enemy.Limbs.Add(new BattleLimb { Hp = 60, MaxHp = 60, Actions = new[] { 10, 20, 0, 0 } });
+
+        var fighters = new List<BattleFighter> { ashley, enemy };
+        planner.Relate(enemy, fighters, ashley);
+        if (BattlePlanner.Relation(enemy, ashley) != 3 || BattlePlanner.Relation(enemy, enemy) != 2)
+            throw new InvalidOperationException("Relate did not set enemy->Ashley=foe(3) and self=ally(2).");
+
+        // Bearing & Restore roundtrip.
+        enemy.Mind.Dormant = 0;
+        enemy.Mind.Converted = true;
+        int bearing = BattlePlanner.Bearing(enemy);
+        enemy.Mind.Dormant = 1;
+        enemy.Mind.Converted = false;
+        enemy.Mind.Relations[0] = 0;
+        bool convertedCalled = false;
+        BattlePlanner.Restore(enemy, bearing, fighters, _ => convertedCalled = true);
+        if (!convertedCalled || enemy.Mind.Dormant != 0 || BattlePlanner.Relation(enemy, ashley) != 3)
+            throw new InvalidOperationException("Bearing/Restore roundtrip failed.");
+
+        // Action 0x60 swaps harm and help on class 2 (undead).
+        var undead = new BattleFighter { Class = 2 };
+        var human = new BattleFighter { Class = 0 };
+        if (!BattlePlanner.Harms(rules.Action(0x60), 0x60, human, help: true)
+            || BattlePlanner.Harms(rules.Action(0x60), 0x60, undead, help: true)
+            || !BattlePlanner.Harms(rules.Action(0x60), 0x60, undead, help: false))
+            throw new InvalidOperationException("Action 0x60 class-2 harm/help swap failed.");
+
+        // Usable / Allowed checks.
+        if (!planner.Usable(enemy, 0, 10) || !planner.Usable(enemy, 0, 20))
+            throw new InvalidOperationException("Healthy enemy actions should be usable.");
+        if (!planner.Allowed(enemy, 10, ashley, ashley))
+            throw new InvalidOperationException("Harm action should be allowed on foe.");
+        if (planner.Allowed(enemy, 20, enemy, ashley))
+            throw new InvalidOperationException("Heal action requiring weak ally should not be allowed at full HP.");
+        enemy.Hp = 40;
+        if (!planner.Allowed(enemy, 20, enemy, ashley))
+            throw new InvalidOperationException("Heal action should be allowed when ally is below half HP.");
+        enemy.Hp = 120;
+
+        // Measure & Reach2: weapon range Z=4*32=128 -> reach-32=96 -> 96^2=9216.
+        var samplePlan = new EnemyPlanEntry { Action = 10, Slot = 0, Index = 0, Target = ashley, Weight = 128 };
+        var measured = planner.Measure(enemy, samplePlan);
+        if (measured.Reach2 != 9216u || (measured.Flags & 16) == 0 || planner.Reach(enemy, samplePlan) != 96)
+            throw new InvalidOperationException("Measure/Reach2/Reach mismatch for weapon-range attack.");
+
+        // PlanMoves with a deterministic preview resolver that deals 40 HP to target.
+        planner.PlanMoves(
+            enemy,
+            fighters,
+            ashley,
+            (_, _, target, limb) => new List<(BattleFighter, int)> { (target, limb) },
+            (action, caster, targets) =>
+            {
+                var res = new BattleResolution();
+                foreach (var (who, limb) in targets)
+                    res.Targets.Add(new BattleOutcome { Who = who, Limb = limb, Chance = 100, Hp = 40, HpMode = 1 });
+                return res;
+            });
+        if (enemy.Plans.Count == 0 || enemy.Plans[0].Action != 10 || enemy.Plans[0].Target != ashley)
+            throw new InvalidOperationException("PlanMoves did not plan the damaging attack against Ashley.");
+
+        // Recheck drops an action whose limb is crippled once PlanClock passes its horizon.
+        enemy.Limbs[0].Hp = 1;
+        planner.PlanClock = enemy.Plans[0].Horizon + 1;
+        bool dropped = planner.Recheck(enemy, fighters, ashley);
+        if (!dropped || enemy.Plans.Count != 0 || enemy.Mind.Phase != 2)
+            throw new InvalidOperationException("Recheck did not drop unusable first move and set phase 2.");
+
+        // Token lifecycle: acquire, dots 1..4, timeout at 121 -> remember + release + refractory + AfterRelease.
+        var holders = new List<BattleFighter>();
+        if (!BattlePlanner.AcquireToken(enemy, holders, tokenLimit: 0, launched: false) || enemy.Mind.Token != 1 || holders.Count != 1)
+            throw new InvalidOperationException("AcquireToken failed on available slot.");
+        bool remembered = false;
+        for (int i = 0; i < 120; i++)
+            BattlePlanner.StepToken(enemy, holders, fighterCount: 3, _ => remembered = true);
+        if (!remembered || enemy.Mind.Token != 0 || enemy.Mind.Refractory != 47 || enemy.Mind.AfterRelease != 89 || holders.Count != 0)
+            throw new InvalidOperationException("StepToken timeout/release state mismatch.");
+
+        // Re-acquiring while AfterRelease > 0 (once Refractory == 0) jumps straight to token 32.
+        enemy.Mind.Refractory = 0;
+        if (!BattlePlanner.AcquireToken(enemy, holders, tokenLimit: 0, launched: false) || enemy.Mind.Token != 32)
+            throw new InvalidOperationException("Re-acquire during AfterRelease did not start at 32.");
+
+        // Show & Flash icons.
+        BattlePlanner.Show(enemy, 0x80);
+        BattlePlanner.Show(enemy, 6);
+        if (enemy.Mind.Shown != (0x80 | 6))
+            throw new InvalidOperationException("Show did not preserve won-over bit.");
+        BattlePlanner.Show(enemy, 0x40);
+        if (enemy.Mind.Shown != 6)
+            throw new InvalidOperationException("Show 0x40 did not clear won-over bit.");
+
+        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck and tokens without Godot");
+    }
+}

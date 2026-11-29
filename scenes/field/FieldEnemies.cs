@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Battle;
 using Behaviour = Wol.Games.Vagrant.Battle.EnemyBehaviour;
 using Order = Wol.Games.Vagrant.Battle.EnemyOrder;
 using Body = Wol.Games.Vagrant.Battle.EnemyBodyCommand;
@@ -142,52 +143,12 @@ public sealed partial class FieldBattle
         }
     }
 
-    /// <summary>
-    /// Sets how an actor stands to every other (BATTLE.PRG 0x800e7370): 2 to itself, else by its faction and whether
-    /// the other is another of factions 0 to 2 (<see cref="Runtime.FieldContent.Relation"/>); one that has no relation to it
-    /// yet is set in turn.
-    /// </summary>
-    private void Relate(Combatant s)
-    {
-        var m = s.Mind!;
-        foreach (var k in Fighters())
-        {
-            if (k.Mind is not { } other) continue;
-            int r = k == s ? 2 : _view.Content.Field.Relation(s.Faction, !(k != Ashley && k.Faction < 3));
-            m.Relations[k.Index] = m.Relations[k.Index] & ~0xC0u | (uint)r << 6;
-            if ((other.Relations[s.Index] >> 6 & 3) == 0) Relate(k);
-        }
-    }
+    private void Relate(Combatant s) => _planner.Relate(s, Fighters(), Ashley);
 
-    /// <summary>
-    /// How a room character stood to Ashley as she leaves (BATTLE.PRG 0x800e6694): bit 0 won over, bits 1-2 its
-    /// relation, 3-4 the relation it goes back to, 5 not dormant, 6-12 the frames left of an overridden relation; -1
-    /// without an AI.
-    /// </summary>
-    public int Bearing(Combatant c)
-    {
-        if (c.Mind is not { } m) return -1;
-        uint word = m.Relations[0];
-        return (m.Converted ? 1 : 0) | (int)(word >> 6 & 3) << 1 | (int)(word >> 28 & 3) << 3 | (m.Dormant == 0 ? 1 : 0) << 5 | (int)(word >> 20 & 0x7F) << 6;
-    }
+    public int Bearing(Combatant c) => BattlePlanner.Bearing(c);
 
-    /// <summary>
-    /// Puts back how a room character stood to Ashley (BATTLE.PRG 0x800e72d0, run for every actor as each is made): from
-    /// its kept halfword, its relation, the one it goes back to and the frames left of an override; one won over is won
-    /// over again (0x800dc210). One already awake there does not lie dormant again (0x800e6538).
-    /// </summary>
-    public void Restore(Combatant c, int standing)
-    {
-        if (c.Mind != null) c.Mind.Saved = standing;
-        if (c.Mind != null && standing >= 0 && (standing & 0x20) != 0) c.Mind.Dormant = 0;
-        foreach (var a in Fighters())
-        {
-            if (a.Mind is not { Saved: >= 0 } m) continue;
-            int h = m.Saved;
-            m.Relations[0] = m.Relations[0] & 0xC80FFF30u | (uint)(h >> 3 & 3) << 28 | (uint)(h >> 1 & 3) << 6 | (uint)(h >> 6 & 0x7F) << 20;
-            if ((h & 1) != 0) Convert(a, true);
-        }
-    }
+    public void Restore(Combatant c, int standing) =>
+        BattlePlanner.Restore(c, standing, Fighters(), a => Convert((Combatant)a, true));
 
     /// <summary>
     /// One battle frame of the enemies' AI (BATTLE.PRG's callbacks at 0x800f16bc): the next actor perceived in turn
@@ -199,7 +160,7 @@ public sealed partial class FieldBattle
         if (Ashley == null || Ashley.Dead) return;
         _launched = false;
         _engagers = 0;
-        if (_planClock < 0xFFFE) _planClock++;
+        _planner.TickClock();
         foreach (var c in Combatants.Values) c.Recovery = c.Recovery >= 36 ? c.Recovery - 35 : 0;
         PlaceObjects();
         var fighters = Fighters();
@@ -642,47 +603,10 @@ public sealed partial class FieldBattle
     /// first (<see cref="Choose"/>). The fallback move (<see cref="BuildFallback"/>) keeps no margin and has flag 4 at
     /// most.
     /// </summary>
-    private (uint Reach2, int Margin, int Flags) Measure(Combatant c, PlanEntry e)
-    {
-        var record = _view.Content.Field.Action(e.Action);
-        uint reach2 = Reach2(c, e.Action);
-        if (e == c.Mind?.Fallback) return (reach2, 0, (record.Flags & 0x1000) != 0 ? 4 : 0);
-        int root = Root(reach2), margin = 0;
-        if ((record.Flags & 0x2000) != 0) margin = _view.Content.Field.NearRange(e.Action)[1] * 32;
-        else if ((record.Flags & 0x80) != 0 && RangeReach(_view.Content.Field.NearRange(e.Action)) is var near && near < root) margin = near;
-        var target = (Combatant)e.Target;
-        bool harms = Harms(record, e.Action, target, help: false);
-        int flags = ((record.Flags & 0x2080) != 0 ? 2 : 0) | ((record.Flags & 0x1000) != 0 ? 4 : 0) | ((1 << record.TargetKind & 0x154) != 0 ? 8 : 0)
-            | (harms ? 16 : 0) | (Harms(record, e.Action, target, help: true) ? 32 : 0)
-            | (harms && reach2 > 0x51000 && (record.Flags & 0x2000) == 0 ? 1 : 0);
-        return (reach2, margin, flags);
-    }
-
-    /// <summary>
-    /// An action's reach squared for its user (BATTLE.PRG 0x800e5698): its range (<see cref="RangeReach"/>), or its
-    /// user's weapon's for a range of 255, less 32 past 32.
-    /// </summary>
-    private uint Reach2(Combatant c, int action)
-    {
-        var record = _view.Content.Field.Action(action);
-        int reach = record.Range[0] == 255 ? (int)c.Range.Z * Math.Abs(Cos((c.Tilt >> 3) * 128)) >> 12 : RangeReach(record.Range);
-        return reach > 32 ? (uint)((reach - 32) * (reach - 32)) : (uint)(reach * reach);
-    }
-
-    /// <summary>
-    /// How far a range record reaches (BATTLE.PRG 0x800e5568): its z radius for shapes 1, 2 and 4, else its y radius,
-    /// 32 units a point, by the cosine of its angle (byte 3 less its low three bits, 128ths of a turn's 4096ths), the
-    /// sine for shapes other than 1 to 4.
-    /// </summary>
-    private int RangeReach(int[] range)
-    {
-        int shape = range[3] & 7, angle = (range[3] >> 3) * 128;
-        if ((1 << shape & 0x16) != 0) return range[2] * 32 * Math.Abs(Cos(angle)) >> 12;
-        return range[1] * 32 * Math.Abs((1 << shape & 8) != 0 ? Cos(angle) : Sin(angle)) >> 12;
-    }
-
-    /// <summary>A planned move's reach (the root of its reach squared).</summary>
-    private int Reach(Combatant c, PlanEntry e) => Root(Measure(c, e).Reach2);
+    private (uint Reach2, int Margin, int Flags) Measure(Combatant c, PlanEntry e) => _planner.Measure(c, e);
+    private uint Reach2(Combatant c, int action) => _planner.Reach2(c, action);
+    private int RangeReach(int[] range) => _planner.RangeReach(range);
+    private int Reach(Combatant c, PlanEntry e) => _planner.Reach(c, e);
 
     /// <summary>
     /// Whether a planned move may be launched now (BATTLE.PRG 0x800dbd80): it has weight; the planner's clock has come
@@ -694,7 +618,7 @@ public sealed partial class FieldBattle
     private bool Gate(Combatant c, PlanEntry e)
     {
         var m = c.Mind!;
-        if (e.Weight == 0 || _planClock < e.Horizon || !Ready(c, e) || e.Target.Dead || e.Target.Index >= 16) return false;
+        if (e.Weight == 0 || _planner.PlanClock < e.Horizon || !Ready(c, e) || e.Target.Dead || e.Target.Index >= 16) return false;
         if (_phase != Phase.Free || _enemyCast != null || _enemyRelease != null || Ashley!.Mover is { Busy: true }) return false;
         var (reach2, margin, flags) = Measure(c, e);
         uint d = m.Distances[e.Target.Index], rel = m.Relations[e.Target.Index];
@@ -706,94 +630,14 @@ public sealed partial class FieldBattle
         return (flags & 8) != 0 || (rel >> 27 & 1) == 0;
     }
 
-    /// <summary>Whether an enemy is ready to make a move (BATTLE.PRG 0x800dbcb4): not recovering, and past its cooldown for a move that cools.</summary>
-    private bool Ready(Combatant c, PlanEntry e) => c.Recovery == 0 && (!Cooled(c, e) || c.Cooldown == 0);
-
-    /// <summary>Whether a move cools (BATTLE.PRG 0x800dbc60): any, for one won over; else one that harms, not on a crate.</summary>
-    private bool Cooled(Combatant c, PlanEntry e) => c.Mind!.Converted || (Measure(c, e).Flags & 16) != 0 && !e.Target.Cube;
-
-    /// <summary>
-    /// Takes a token, the right to telegraph and act (BATTLE.PRG 0x800d836c): one held stays; otherwise none while the
-    /// holders already exceed the room's limit, while its refractory frames run or once anyone launched this frame.
-    /// One taken within 90 frames of letting one go starts past its telegraph (at 32).
-    /// </summary>
-    private bool AcquireToken(Combatant c)
-    {
-        var m = c.Mind!;
-        if (m.Token != 0) return true;
-        if (TokenLimit < _holders.Count || m.Refractory != 0 || _launched) return false;
-        m.Token = m.AfterRelease != 0 ? 32 : 1;
-        _holders.Insert(0, c);
-        return true;
-    }
-
-    /// <summary>
-    /// Lets a token go (BATTLE.PRG 0x800d82cc): its age goes to 0, 48 refractory frames follow (none when it is the only
-    /// enemy) and 90 more in which another is taken without a telegraph; its icon goes.
-    /// </summary>
-    private void ReleaseToken(Combatant c)
-    {
-        if (!_holders.Remove(c)) return;
-        var m = c.Mind!;
-        m.Token = 0;
-        m.Refractory = Fighters().Count == 2 ? 0 : 48;
-        m.AfterRelease = 90;
-        Show(c, 0);
-    }
-
-    /// <summary>
-    /// A token's frame (BATTLE.PRG 0x800dbfe4): held, it ages a frame, its icon the balloon's dots (one each 8 frames)
-    /// then its mark; held 120 frames without launching, the failure is remembered and it is let go. Otherwise the 90
-    /// frames after a release run (the jagged balloon), and the refractory frames.
-    /// </summary>
-    private void StepToken(Combatant c)
-    {
-        var m = c.Mind!;
-        if (m.Token != 0)
-        {
-            m.Token = (m.Token + 1) & 0xFFFF;
-            if (m.Token != 0)
-            {
-                if (m.Token < 121) { Show(c, (m.Token < 8 ? 0 : m.Token < 16 ? 1 : m.Token < 24 ? 2 : 3) + 1); return; }
-                Remember(c);
-                ReleaseToken(c);
-            }
-        }
-        if (m.AfterRelease != 0) Show(c, --m.AfterRelease == 0 ? 0 : 4);
-        if (m.Refractory != 0) m.Refractory--;
-    }
-
-    /// <summary>
-    /// Whether an enemy may close to its move's reach (BATTLE.PRG 0x800db8ac): with a token; not in its refractory
-    /// frames; seeing its target; while no more have engaged this frame than the limit, already a holder or with room
-    /// for one more.
-    /// </summary>
-    private bool MayEngage(Combatant c, PlanEntry e)
-    {
-        var m = c.Mind!;
-        if (m.Token != 0) return true;
-        if (m.Refractory != 0 || (m.Relations[e.Target.Index] & 1) == 0 || TokenLimit < _engagers) return false;
-        return _holders.Contains(c) || TokenLimit >= _holders.Count;
-    }
-
-    /// <summary>
-    /// Sets the icon over an actor (BATTLE.PRG 0x800d820c): 0x80 adds the won-over mark, 0x40 takes it off, anything
-    /// else replaces the icon (0 none, 1 to 4 the telegraph's balloon, 6 alarm, 7 searching).
-    /// </summary>
-    private void Show(Combatant c, int value)
-    {
-        if (c.Mind is not { } m || c.Index == 0) return;
-        if ((value & 0x80) != 0) m.Shown |= 0x80;
-        else if ((value & 0x40) != 0) m.Shown &= 0x7F;
-        else m.Shown = m.Shown & 0x80 | value & 0x7F;
-    }
-
-    /// <summary>Holds an icon over an actor for some frames (BATTLE.PRG 0x800d8260).</summary>
-    private static void Flash(Combatant c, int icon, int frames)
-    {
-        c.Mind!.Icon = icon;
-        c.Mind.IconTimer = frames;
-    }
+    private bool Ready(Combatant c, PlanEntry e) => _planner.Ready(c, e);
+    private bool Cooled(Combatant c, PlanEntry e) => _planner.Cooled(c, e);
+    private bool AcquireToken(Combatant c) => BattlePlanner.AcquireToken(c, _holders, TokenLimit, _launched);
+    private void ReleaseToken(Combatant c) => BattlePlanner.ReleaseToken(c, _holders, Fighters().Count);
+    private void StepToken(Combatant c) => BattlePlanner.StepToken(c, _holders, Fighters().Count, Remember);
+    private bool MayEngage(Combatant c, PlanEntry e) => BattlePlanner.MayEngage(c, e, _holders, TokenLimit, _engagers);
+    private static void Show(Combatant c, int value) => BattlePlanner.Show(c, value);
+    private static void Flash(Combatant c, int icon, int frames) => BattlePlanner.Flash(c, icon, frames);
 
     /// <summary>
     /// A reaction voiced (BATTLE.PRG 0x800e48a8): its odds drawn (a roll under <paramref name="odds"/> of
@@ -1050,7 +894,7 @@ public sealed partial class FieldBattle
                 if (c.Plans.Count == 0) return false;
                 if (RunState(c, c.Plans[0])) return true;
                 for (int i = 1; i < c.Plans.Count; i++)
-                    if (c.Plans[i].Horizon < _planClock && c.Plans[i].Target != c.Plans[0].Target) return RunState(c, c.Plans[i]);
+                    if (c.Plans[i].Horizon < _planner.PlanClock && c.Plans[i].Target != c.Plans[0].Target) return RunState(c, c.Plans[i]);
                 return false;
             case 1:
             {
@@ -1931,7 +1775,7 @@ public sealed partial class FieldBattle
     }
 
     /// <summary>Whether its first planned move is due (BATTLE.PRG 0x800e78f4): it has one, it is ready for it, and the planner's clock is past its frame.</summary>
-    private bool Due(Combatant c) => c.Plans.Count != 0 && Ready(c, c.Plans[0]) && c.Plans[0].Horizon < _planClock;
+    private bool Due(Combatant c) => c.Plans.Count != 0 && Ready(c, c.Plans[0]) && c.Plans[0].Horizon < _planner.PlanClock;
 
     /// <summary>Whether the final form's dive limb (slot 4, its data's +0x708) has 2 hit points or more.</summary>
     private static bool DiveReady(Combatant c) => c.Limbs.Count > 4 && c.Limbs[4].Hp >= 2;

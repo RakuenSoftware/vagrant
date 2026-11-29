@@ -120,7 +120,10 @@ read-only `IBattleRules` contract implemented by `FieldContent`, while
 (tile attributes, pit flood-fill, crate stacks, trap/reserve marks, walls,
 bounds and flyer ceiling).
 `gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, behaviour/order/body
-enums, planned moves and scripted-walk cloning, while `gameplay/field/RetailText.cs`
+enums, planned moves and scripted-walk cloning, while `gameplay/battle/BattlePlanner.cs`
+owns the BATTLE.PRG 3-pass enemy AI planner, scoring, reach/measure evaluator,
+faction relation table, bearing/restore packing and token-telegraph rules over
+`IBattlePlannerRules` (implemented by `FieldContent`). `gameplay/field/RetailText.cs`
 owns retail string/number token substitution.
 `gameplay/battle/BattleHudState.cs` owns the 30 Hz field battle HUD state machine
 and layout rules (HP/MP/RISK bar lengths, limb health tiers, BATTLE MODE slide/pulse,
