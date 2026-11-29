@@ -278,6 +278,12 @@ public class BattleFighter
         return -1;
     }
 
+    private static readonly int[] DefaultPartNames = { 1, 2, 0, 5, 3, 5 };
+
+    /// <summary>The 0-based part text-table index naming a limb (model part less one, or humanoid record fallback).</summary>
+    public int PartNameIndex(int limb) =>
+        limb < 0 || limb >= Limbs.Count ? -1 : Limbs[limb].Part > 0 ? Limbs[limb].Part - 1 : limb < DefaultPartNames.Length ? DefaultPartNames[limb] : -1;
+
     /// <summary>The limb record index of the <paramref name="shown"/>th limb with MaxHp &gt; 0, or -1.</summary>
     public int IndexOfLimb(int shown)
     {

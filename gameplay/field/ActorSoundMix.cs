@@ -80,3 +80,81 @@ public static class ActorHeadLook
         return currentYaw + MathF.Sign(diff) * step;
     }
 }
+
+/// <summary>
+/// Portable SEQ animation clip execution (BATTLE.PRG 0x800AD714): root-motion frame deltas,
+/// actor sound events (op 10, footstep 4 randomized 4..7), half-stride phase handoff (ops 23/24),
+/// and cutscene weapon visibility (ops 32..35).
+/// </summary>
+public static class ActorClipScript
+{
+    public static Vector3 StepMovement(
+        string clip,
+        int clipFrame,
+        ref string moveClip,
+        ref int moveFrame,
+        int stepCount,
+        Func<int, Vector3> stepAt)
+    {
+        if (clip != moveClip) { moveClip = clip; moveFrame = 0; }
+        if (clip.Length == 0 || stepCount == 0) return Vector3.Zero;
+        int frame = Math.Min(stepCount, clipFrame);
+        if (frame < moveFrame) moveFrame = 0;
+        if (frame == moveFrame) return Vector3.Zero;
+        var delta = (frame > 0 ? stepAt(frame - 1) : Vector3.Zero) - (moveFrame > 0 ? stepAt(moveFrame - 1) : Vector3.Zero);
+        moveFrame = frame;
+        return delta;
+    }
+
+    public static void CollectSounds(
+        string clip,
+        int clipFrame,
+        float posY,
+        ref string soundClip,
+        ref int soundFrame,
+        System.Collections.Generic.IReadOnlyList<(int At, int Op, int Arg)> events,
+        Func<int, int> roll,
+        Action<int> playSound)
+    {
+        if (clip != soundClip) { soundClip = clip; soundFrame = -1; }
+        if (clip.Length == 0 || posY >= 0xBB8) return;
+        if (clipFrame < soundFrame) soundFrame = -1;
+        for (int i = 0; i < events.Count; i++)
+        {
+            var (at, op, arg) = events[i];
+            if (op != 10 || arg < 0 || at <= soundFrame || at > clipFrame) continue;
+            int sound = arg == 4 ? 4 + roll(4) : arg;
+            playSound(sound);
+        }
+        soundFrame = clipFrame;
+    }
+
+    public static (string? NextClip, bool? WeaponOut) StepScript(
+        string clip,
+        int clipFrame,
+        bool controlled,
+        ref string scriptClip,
+        ref int scriptFrame,
+        System.Collections.Generic.IReadOnlyList<(int At, int Op)> events)
+    {
+        if (clip != scriptClip) { scriptClip = clip; scriptFrame = -1; }
+        if (clip.Length == 0) return (null, null);
+        if (clipFrame < scriptFrame) scriptFrame = -1;
+        bool? weaponOut = null;
+        for (int i = 0; i < events.Count; i++)
+        {
+            var (at, op) = events[i];
+            if (at <= scriptFrame || at > clipFrame) continue;
+            if (op is 23 or 24)
+            {
+                int split = clip.LastIndexOf('_');
+                if (split < 0 || !int.TryParse(clip[(split + 1)..], out int number)) continue;
+                scriptFrame = clipFrame;
+                return (clip[..(split + 1)] + (number + (op == 23 ? -1 : 1)), weaponOut);
+            }
+            if (!controlled && op is >= 32 and <= 35) weaponOut = op <= 33;
+        }
+        scriptFrame = clipFrame;
+        return (null, weaponOut);
+    }
+}

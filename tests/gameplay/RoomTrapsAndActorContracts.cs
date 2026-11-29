@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using Wol.Engine.Imaging;
 using Wol.Games.Vagrant.Field;
@@ -98,5 +99,26 @@ internal static class RoomTrapsAndActorContracts
             throw new InvalidOperationException($"Expected head yaw to step back by 200 to -600, got {back}.");
         if (ActorHeadLook.StepYaw(back, 350f, "event_5", Vector3.Zero, 0, null, 200) != 350f)
             throw new InvalidOperationException("HeldYaw did not override head look.");
+
+        // ActorClipScript: movement deltas, sound op 10 (footstep 4->4+roll), phase handoff ops 23/24 and weapon ops 32..35.
+        string moveClip = ""; int moveFrame = 0;
+        var steps = new[] { new Vector3(10, 0, 0), new Vector3(25, 0, 5) };
+        var d1 = ActorClipScript.StepMovement("base_1", 1, ref moveClip, ref moveFrame, steps.Length, i => steps[i]);
+        var d2 = ActorClipScript.StepMovement("base_1", 2, ref moveClip, ref moveFrame, steps.Length, i => steps[i]);
+        if (d1 != new Vector3(10, 0, 0) || d2 != new Vector3(15, 0, 5))
+            throw new InvalidOperationException($"ActorClipScript.StepMovement delta mismatch: d1={d1}, d2={d2}.");
+
+        string soundClip = ""; int soundFrame = -1;
+        var played = new List<int>();
+        ActorClipScript.CollectSounds("base_1", 5, 0f, ref soundClip, ref soundFrame,
+            new[] { (2, 10, 4), (4, 10, 9), (6, 10, 12) }, _ => 2, s => played.Add(s));
+        if (played.Count != 2 || played[0] != 6 || played[1] != 9)
+            throw new InvalidOperationException("ActorClipScript.CollectSounds mismatch.");
+
+        string scriptClip = ""; int scriptFrame = -1;
+        var (nextClip, weaponOut) = ActorClipScript.StepScript("base_13", 10, controlled: false, ref scriptClip, ref scriptFrame,
+            new[] { (4, 32), (8, 24) });
+        if (nextClip != "base_14" || weaponOut != true)
+            throw new InvalidOperationException($"ActorClipScript.StepScript mismatch: next={nextClip}, weapon={weaponOut}.");
     }
 }

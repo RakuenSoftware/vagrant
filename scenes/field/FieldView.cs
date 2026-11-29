@@ -4982,76 +4982,59 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         if (actor.Player == null) return;
         string clip = actor.Player.AssignedAnimation;
-        if (clip != actor.MoveClip) { actor.MoveClip = clip; actor.MoveFrame = 0; }
-        if (clip.Length == 0) return;
-        var steps = ClipMovement(actor.Character).GetValueOrDefault(clip, new GArray()).AsGodotArray();
-        if (steps.Count == 0) return;
-        int frame = Math.Min(steps.Count, actor.ClipFrame(clip));
-        // A clip that starts over moves on from its start.
-        if (frame < actor.MoveFrame) actor.MoveFrame = 0;
-        Vector3 At(int f)
-        {
-            if (f <= 0) return Vector3.Zero;
-            var step = steps[f - 1].AsGodotArray();
-            return new Vector3(step[0].AsInt32(), step[1].AsInt32(), step[2].AsInt32());
-        }
-        if (frame == actor.MoveFrame) return;
-        actor.Position += At(frame) - At(actor.MoveFrame);
-        actor.MoveFrame = frame;
+        var steps = clip.Length > 0 ? ClipMovement(actor.Character).GetValueOrDefault(clip, new GArray()).AsGodotArray() : new GArray();
+        var delta = ActorClipScript.StepMovement(
+            clip,
+            clip.Length > 0 ? actor.ClipFrame(clip) : 0,
+            ref actor.MoveClip,
+            ref actor.MoveFrame,
+            steps.Count,
+            i => { var s = steps[i].AsGodotArray(); return new System.Numerics.Vector3(s[0].AsInt32(), s[1].AsInt32(), s[2].AsInt32()); });
+        if (delta != System.Numerics.Vector3.Zero) actor.Position += ToGodot(delta);
     }
 
     private void RunClipSounds(EventActor actor)
     {
         if (actor.Player == null || !actor.Visible) return;
         string clip = actor.Player.AssignedAnimation;
-        if (clip != actor.SoundClip) { actor.SoundClip = clip; actor.SoundFrame = -1; }
-        if (clip.Length == 0 || actor.Position.Y >= 0xBB8) return;
-        int frame = actor.ClipFrame(clip);
-        if (frame < actor.SoundFrame) actor.SoundFrame = -1;
-        var events = ClipEvents(actor.Character).GetValueOrDefault(clip, new GArray()).AsGodotArray();
-        foreach (var value in events)
+        var raw = clip.Length > 0 ? ClipEvents(actor.Character).GetValueOrDefault(clip, new GArray()).AsGodotArray() : new GArray();
+        var list = new List<(int At, int Op, int Arg)>(raw.Count);
+        foreach (var value in raw)
         {
-            var entry = value.AsGodotArray();
-            int at = entry[0].AsInt32(), op = entry[1].AsInt32();
-            if (op != 10 || entry.Count < 3 || at <= actor.SoundFrame || at > frame) continue;
-            int sound = entry[2].AsInt32();
-            if (sound == 4) sound = 4 + Random.Shared.Next(4);
-            PlayActorSound(actor, $"c{actor.Character:X2}_{sound}_p128");
+            var e = value.AsGodotArray();
+            list.Add((e[0].AsInt32(), e[1].AsInt32(), e.Count >= 3 ? e[2].AsInt32() : -1));
         }
-        actor.SoundFrame = frame;
+        ActorClipScript.CollectSounds(
+            clip,
+            clip.Length > 0 ? actor.ClipFrame(clip) : 0,
+            actor.Position.Y,
+            ref actor.SoundClip,
+            ref actor.SoundFrame,
+            list,
+            n => Random.Shared.Next(n),
+            sound => PlayActorSound(actor, $"c{actor.Character:X2}_{sound}_p128"));
     }
 
-    /// <summary>
-    /// Runs an actor's clip script (BATTLE.PRG's interpreter at 0x800AD714) up to the current SEQ frame:
-    /// 23/24 select the previous/next phase; during events, 32/33 show the held weapon and 34/35 hide it.
-    /// </summary>
     private void RunClipScript(EventActor actor)
     {
         if (actor.Player == null) return;
         string clip = actor.Player.AssignedAnimation;
-        if (clip != actor.ScriptClip) { actor.ScriptClip = clip; actor.ScriptFrame = -1; }
-        if (clip.Length == 0) return;
-        int frame = actor.ClipFrame(clip);
-        if (frame < actor.ScriptFrame) actor.ScriptFrame = -1;
-        var events = ClipEvents(actor.Character).GetValueOrDefault(clip, new GArray()).AsGodotArray();
-        foreach (var value in events)
+        var raw = clip.Length > 0 ? ClipEvents(actor.Character).GetValueOrDefault(clip, new GArray()).AsGodotArray() : new GArray();
+        var list = new List<(int At, int Op)>(raw.Count);
+        foreach (var value in raw)
         {
-            var entry = value.AsGodotArray();
-            int at = entry[0].AsInt32(), op = entry[1].AsInt32();
-            if (at <= actor.ScriptFrame || at > frame) continue;
-            // The two half-strides hand off to the adjacent animation slot (retail 23/24).
-            // They are not loops: switching at the script frame preserves both foot phases.
-            if (op is 23 or 24)
-            {
-                int split = clip.LastIndexOf('_');
-                if (split < 0 || !int.TryParse(clip[(split + 1)..], out int number)) continue;
-                actor.ScriptFrame = frame;
-                actor.Animate(clip[..(split + 1)] + (number + (op == 23 ? -1 : 1)), 0);
-                return;
-            }
-            if (!Controlled && op is >= 32 and <= 35) actor.WeaponOut = op <= 33;
+            var e = value.AsGodotArray();
+            list.Add((e[0].AsInt32(), e[1].AsInt32()));
         }
-        actor.ScriptFrame = frame;
+        var (nextClip, weaponOut) = ActorClipScript.StepScript(
+            clip,
+            clip.Length > 0 ? actor.ClipFrame(clip) : 0,
+            Controlled,
+            ref actor.ScriptClip,
+            ref actor.ScriptFrame,
+            list);
+        if (weaponOut is { } shown) actor.WeaponOut = shown;
+        if (nextClip != null) actor.Animate(nextClip, 0);
     }
 
 

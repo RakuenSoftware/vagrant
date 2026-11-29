@@ -1452,14 +1452,7 @@ public sealed partial class FieldBattle
 
     // The parts' names in the text table (entries 1 to 15) for a humanoid's limbs in their record order: right arm,
     // left arm, head, body, legs.
-    private static readonly int[] PartNames = { 1, 2, 0, 5, 3, 5 };
-
-    /// <summary>
-    /// The text table's part (0-based, of entries 1 to 15) naming a fighter's limb: its model part less one, or, when
-    /// the rig does not say (an installation made before parts were kept), a humanoid's in record order; -1 for none.
-    /// </summary>
-    public static int PartNameIndex(Combatant who, int limb) =>
-        limb < 0 || limb >= who.Limbs.Count ? -1 : who.Limbs[limb].Part > 0 ? who.Limbs[limb].Part - 1 : limb < PartNames.Length ? PartNames[limb] : -1;
+    public static int PartNameIndex(Combatant who, int limb) => who.PartNameIndex(limb);
 
     private string PartName(Combatant who, int limb)
     {

@@ -143,9 +143,10 @@ target part list slides, timing/chain/cue lifetimes, off-screen edge-pointer cla
 status icon ordering, shortcut cluster slide and gear-change notice queue).
 `gameplay/field/RoomTraps.cs` owns room trap reveal/clear state, 30 Hz floor
 panel fade/animation timing and trap/save-circle step triggers.
-`gameplay/field/ActorSoundMix.cs` owns retail actor sound-mix slides and head-turn
-yaw math, while `WolEngine.Core`'s `Ps1GteProjection` owns reusable PS1 GTE
-perspective clamping and GPU triangle-span culling.
+`gameplay/field/ActorSoundMix.cs` owns retail actor sound-mix slides, head-turn
+yaw math and SEQ clip script/movement/sound execution (`ActorClipScript`), while
+`WolEngine.Core`'s `Ps1GteProjection` owns reusable PS1 GTE perspective clamping
+and GPU triangle-span culling.
 `gameplay/field/WorkshopRules.cs` owns gadget-bag category limits, Repair DP/PP
 cost, MENUC combining attribute/type mixing and MAINMENU equipment ranking,
 `gameplay/field/WeaponNamingState.cs` owns the MENU8 weapon-naming keyboard state
