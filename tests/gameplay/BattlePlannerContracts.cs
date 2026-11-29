@@ -216,6 +216,53 @@ internal static class BattlePlannerContracts
         if (enemy.Mind.Spot != (2, 2))
             throw new InvalidOperationException($"NearestSpot picked {enemy.Mind.Spot} instead of (2, 2).");
 
-        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens, reactions, perception and FinalFormBoss without Godot");
+        // BattlePlanner.Behave (Fighter retreating -> Flee/Wander, Patroller -> Patrol, Pursue Phase 0 -> RunState 1).
+        var bh = new StubBehaviourHost { Ashley = ashley };
+        enemy.Mind.Behaviour = EnemyBehaviour.Fighter;
+        enemy.Mind.Retreating = true;
+        planner.Behave(enemy, new[] { ashley, enemy }, bh);
+        if (!bh.Fled || !bh.Wandered)
+            throw new InvalidOperationException("Behave(Fighter, Retreating) did not try Flee then fall back to Wander.");
+        enemy.Mind.Retreating = false;
+        enemy.Mind.Behaviour = EnemyBehaviour.Patroller;
+        enemy.Plans.Clear();
+        enemy.Mind.Phase = 0;
+        planner.Behave(enemy, new[] { ashley, enemy }, bh);
+        if (!bh.Patrolled)
+            throw new InvalidOperationException("Behave(Patroller) with no plans did not Patrol.");
+        enemy.Mind.Behaviour = EnemyBehaviour.Fighter;
+        enemy.Mind.State = 1;
+        enemy.Mind.Phase = 0;
+        enemy.Plans.Add(new EnemyPlanEntry { Action = 1, Target = ashley });
+        planner.Behave(enemy, new[] { ashley, enemy }, bh);
+        if (!bh.Chased || bh.Engagers != 1)
+            throw new InvalidOperationException("Behave(Fighter, Phase 0, State 1) did not engage and Chase target.");
+
+        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens, reactions, perception, behaviours and FinalFormBoss without Godot");
+    }
+
+    private sealed class StubBehaviourHost : BattlePlanner.IBehaviourHost
+    {
+        public bool Fled, Wandered, Patrolled, Chased;
+        public int Engagers;
+        public BattleFighter? Ashley { get; set; }
+        public BattleFighter? FighterAt(int index) => null;
+        public (int X, int Z) TileOf(BattleFighter fighter) => (0, 0);
+        public Vector3 PositionOf(BattleFighter fighter) => Vector3.Zero;
+        public Vector3 OriginOf(BattleFighter fighter) => Vector3.Zero;
+        public int FloorOf((int X, int Z) tile) => 0;
+        public bool Chase(BattleFighter self, BattleFighter target, int stop, bool backsOff) { Chased = true; return true; }
+        public bool HoldRange(BattleFighter self, BattleFighter target) => false;
+        public bool Flee(BattleFighter self, bool run, IReadOnlyList<BattleFighter> fighters) { Fled = true; return false; }
+        public void Wander(BattleFighter self) => Wandered = true;
+        public void WanderAround(BattleFighter self, (int X, int Z) home, int radius) => Wandered = true;
+        public void GoTo(BattleFighter self, (int X, int Z) tile, int radius) { }
+        public void Patrol(BattleFighter self) => Patrolled = true;
+        public void Face(BattleFighter self) { }
+        public bool FinalForm(BattleFighter self) => false;
+        public bool MayEngage(BattleFighter self, EnemyPlanEntry entry) => true;
+        public void AcquireToken(BattleFighter self) { }
+        public void ReleaseToken(BattleFighter self) { }
+        public void CountEngager() => Engagers++;
     }
 }

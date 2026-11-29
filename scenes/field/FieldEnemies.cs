@@ -17,7 +17,7 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// then the decision pass (0x800daed0: launch, unstick, behaviour routine, wander). Moves come from the planner
 /// (<see cref="PlanMoves"/>); the body carries out the orders the AI gives it (<see cref="Drive"/>).
 /// </summary>
-public sealed partial class FieldBattle
+public sealed partial class FieldBattle : BattlePlanner.IBehaviourHost
 {
     public sealed partial class Combatant
     {
@@ -558,277 +558,27 @@ public sealed partial class FieldBattle
     /// <summary>
     /// The behaviour routine (BATTLE.PRG's table at 0x800f1790, its AI +0x68): returns whether it gave an order.
     /// </summary>
-    private bool Behave(Combatant c, List<Combatant> fighters)
-    {
-        var m = c.Mind!;
-        var first = c.Plans.Count > 0 ? c.Plans[0] : null;
-        switch (m.Behaviour)
-        {
-            case Behaviour.Fighter:
-                // 0x800dba4c: retreating it flees, else wanders; otherwise by its plan phase.
-                if (!m.Retreating) return Pursue(c, fighters);
-                if (!Flee(c, true, fighters)) Wander(c);
-                return true;
-            case Behaviour.KeepsDistance:
-            {
-                // 0x800dba88: keeps 256 off (320 for one whose object flags say so), or its move's reach, never backing off.
-                if (m.Retreating) return Flee(c, true, fighters);
-                if (m.Phase is not (0 or 1) || first == null) return Pursue(c, fighters);
-                int stop = 256;
-                if (m.Phase == 0) stop = Math.Min(stop, Reach(c, first));
-                return Chase(c, (Combatant)first.Target, stop, false) || HoldRange(c, (Combatant)first.Target);
-            }
-            case Behaviour.FollowsAlly:
-            {
-                // 0x800dbb98: by its plan, else after its first ally, going to it from beyond 640 and wandering by it within.
-                if (Pursue(c, fighters)) return true;
-                if (FirstWith(c, 2, fighters) is not { } ally) return false;
-                if (m.Distances[ally.Index] > 0x64000) GoTo(c, TileOf(ally), 0);
-                else WanderAround(c, TileOf(ally), 5);
-                return true;
-            }
-            case Behaviour.Escort:
-                // 0x800da5cc: engages when its move is due, else keeps 288 from its leader, facing its target there.
-                return Escort(c, 288, true);
-            case Behaviour.PackHunter:
-            {
-                // 0x800da6a4: with an ally about, closes to 1024 of the first foe before pursuing.
-                if (m.Retreating) return Flee(c, true, fighters);
-                if (FirstWith(c, 3, fighters) is not { } foe || FirstWith(c, 2, fighters) == null) return Pursue(c, fighters);
-                return Chase(c, foe, 1024, true) || Pursue(c, fighters);
-            }
-            case Behaviour.Bodyguard:
-                return Guard(c, fighters);
-            case Behaviour.Patroller:
-                // 0x800daa6c: retreating it flees or wanders; else by its plan, else its patrol.
-                if (m.Retreating) { if (!Flee(c, true, fighters)) Wander(c); return true; }
-                if (Pursue(c, fighters)) return true;
-                Patrol(c);
-                return true;
-            case Behaviour.ScaredEscort:
-            {
-                // 0x800daad8: as an escort at 384 without backing off; then it flees whoever it is wary of for a time.
-                if (Escort(c, 384, false)) return true;
-                foreach (var k in fighters)
-                {
-                    uint w = m.Relations[k.Index];
-                    if ((w >> 6 & 3) == 3 || (w >> 20 & 0x7F) == 0) continue;
-                    m.Relations[k.Index] = w | 0xC0;
-                    bool fled = Flee(c, false, fighters);
-                    m.Relations[k.Index] = m.Relations[k.Index] & ~0xC0u | (m.Relations[k.Index] >> 28 & 3) << 6;
-                    if (fled) return true;
-                }
-                return false;
-            }
-            case Behaviour.Berserk:
-                // 0x800dbc0c: won over, it pursues once its telegraph is done, else keeps by Ashley at 256.
-                if (m.Token >= 32 && Pursue(c, fighters)) return true;
-                return Chase(c, Ashley!, 256, false) || HoldRange(c, Ashley!);
-            case Behaviour.FinalForm:
-                return FinalForm(c);
-            default:
-                return false;
-        }
-    }
+    BattleFighter? BattlePlanner.IBehaviourHost.Ashley => Ashley;
+    BattleFighter? BattlePlanner.IBehaviourHost.FighterAt(int index) => At(index);
+    (int X, int Z) BattlePlanner.IBehaviourHost.TileOf(BattleFighter fighter) => TileOf((Combatant)fighter);
+    System.Numerics.Vector3 BattlePlanner.IBehaviourHost.PositionOf(BattleFighter fighter) => ToNumerics(((Combatant)fighter).Actor.Position);
+    System.Numerics.Vector3 BattlePlanner.IBehaviourHost.OriginOf(BattleFighter fighter) => ToNumerics(((Combatant)fighter).Origin);
+    int BattlePlanner.IBehaviourHost.FloorOf((int X, int Z) tile) => FloorOf(tile);
+    bool BattlePlanner.IBehaviourHost.Chase(BattleFighter self, BattleFighter target, int stop, bool backsOff) => Chase((Combatant)self, (Combatant)target, stop, backsOff);
+    bool BattlePlanner.IBehaviourHost.HoldRange(BattleFighter self, BattleFighter target) => HoldRange((Combatant)self, (Combatant)target);
+    bool BattlePlanner.IBehaviourHost.Flee(BattleFighter self, bool run, IReadOnlyList<BattleFighter> fighters) => Flee((Combatant)self, run, fighters);
+    void BattlePlanner.IBehaviourHost.Wander(BattleFighter self) => Wander((Combatant)self);
+    void BattlePlanner.IBehaviourHost.WanderAround(BattleFighter self, (int X, int Z) home, int radius) => WanderAround((Combatant)self, home, radius);
+    void BattlePlanner.IBehaviourHost.GoTo(BattleFighter self, (int X, int Z) tile, int radius) => GoTo((Combatant)self, tile, radius);
+    void BattlePlanner.IBehaviourHost.Patrol(BattleFighter self) => Patrol((Combatant)self);
+    void BattlePlanner.IBehaviourHost.Face(BattleFighter self) => Face((Combatant)self);
+    bool BattlePlanner.IBehaviourHost.FinalForm(BattleFighter self) => FinalForm((Combatant)self);
+    bool BattlePlanner.IBehaviourHost.MayEngage(BattleFighter self, EnemyPlanEntry entry) => MayEngage((Combatant)self, entry);
+    void BattlePlanner.IBehaviourHost.AcquireToken(BattleFighter self) => AcquireToken((Combatant)self);
+    void BattlePlanner.IBehaviourHost.ReleaseToken(BattleFighter self) => ReleaseToken((Combatant)self);
+    void BattlePlanner.IBehaviourHost.CountEngager() => _engagers++;
 
-    /// <summary>
-    /// The escorts (BATTLE.PRG 0x800da5cc at 288 backing off, 0x800daad8 at 384 not): its first move engaged when due
-    /// (<see cref="Engage"/>), else it keeps the distance from its leader, and in range faces its planned target.
-    /// </summary>
-    private bool Escort(Combatant c, int distance, bool backsOff)
-    {
-        var m = c.Mind!;
-        if (m.Phase == 0 && c.Plans.Count > 0 && Engage(c, c.Plans[0])) return true;
-        if (m.Leader >= 16 || At(m.Leader) is not { } leader) return false;
-        if (Chase(c, leader, distance, backsOff))
-        {
-            if (m.Band == 1 && m.State != 7 && c.Plans.Count > 0)
-            {
-                m.FaceTarget = c.Plans[0].Target.Index;
-                Face(c);
-            }
-            return true;
-        }
-        return HoldRange(c, leader);
-    }
-
-    /// <summary>
-    /// The bodyguard (BATTLE.PRG 0x800da738): with a foe about and its ally protectee aware of it, it stands 320 from the
-    /// protectee toward the foe (the intercept holding 10 frames); else it faces the protectee with the foe within 384 of
-    /// it or keeps 320 from it; with no foe it flees; with its protectee just lost it raises the alarm.
-    /// </summary>
-    private bool Guard(Combatant c, List<Combatant> fighters)
-    {
-        var m = c.Mind!;
-        var foe = FirstWith(c, 3, fighters);
-        var ward = m.Leader < 16 && m.Leader != c.Index ? At(m.Leader) : null;
-        bool ok = ward?.Mind != null && (m.Relations[ward.Index] >> 6 & 3) == 2;
-        bool was = m.Protecting;
-        m.Protecting = ok;
-        if (foe != null && ok && (m.Relations[ward!.Index] & 0x20) != 0)
-        {
-            var w = ward.Actor.Position;
-            var f = Centre(TileOf(foe), 0);
-            int a1 = Angle(f.X - (w.X - 64), f.Z - (w.Z - 64)), a2 = Angle(c.Actor.Position.X - w.X, c.Actor.Position.Z - w.Z);
-            int cosine = (Cos(a1) * Cos(a2) + Sin(a1) * Sin(a2)) >> 12;
-            if (m.Intercept != 0) m.Intercept--;
-            if (cosine >= -1200 || m.Intercept != 0)
-            {
-                var from = Centre(TileOf(ward), w.Y);
-                var toward = (f - from) with { Y = 0 };
-                var spot = from + (toward.LengthSquared() > 0 ? toward.Normalized() * 320 : Vector3.Zero);
-                m.Goal = ((int)Mathf.Floor(spot.X / 128), (int)Mathf.Floor(spot.Z / 128));
-                m.Run = true;
-                m.Order = Order.Path;
-                if (m.Intercept == 0) m.Intercept = 10;
-                return true;
-            }
-        }
-        if (ok)
-        {
-            if (foe != null && ward!.Mind!.Distances[foe.Index] <= 0x23FFF)
-            {
-                m.FaceTarget = ward.Index;
-                Face(c);
-                return true;
-            }
-            if (Chase(c, ward!, 320, true) || HoldRange(c, ward!)) return true;
-        }
-        if (foe == null) return Flee(c, true, fighters);
-        if (was)
-        {
-            m.Lost = true;
-            Flash(c, 6, 0);
-        }
-        return Flee(c, true, fighters) || Flee(c, true, fighters);
-    }
-
-    /// <summary>The first actor, Ashley first, other than itself to which it stands as <paramref name="relation"/> (BATTLE.PRG 0x800dbb2c).</summary>
-    private static Combatant? FirstWith(Combatant c, int relation, List<Combatant> fighters) =>
-        fighters.Find(k => k != c && k.Index < 16 && (c.Mind!.Relations[k.Index] >> 6 & 3) == relation);
-
-    /// <summary>
-    /// Pursues by plan phase (BATTLE.PRG 0x800da1d4): 0, its first move's state (<see cref="RunState"/>), else the
-    /// first other move due on another target; 1, its token let go, it keeps 640 from Ashley if she is a foe, else from
-    /// its first move's target (a foe at 640, else at the next move's reach), else as 2; 2, its token let go, it keeps
-    /// 640 from Ashley if she is a foe, else from the nearest foe.
-    /// </summary>
-    private bool Pursue(Combatant c, List<Combatant> fighters)
-    {
-        var m = c.Mind!;
-        switch (m.Phase)
-        {
-            case 0:
-                if (c.Plans.Count == 0) return false;
-                if (RunState(c, c.Plans[0])) return true;
-                for (int i = 1; i < c.Plans.Count; i++)
-                    if (c.Plans[i].Horizon < _planner.PlanClock && c.Plans[i].Target != c.Plans[0].Target) return RunState(c, c.Plans[i]);
-                return false;
-            case 1:
-            {
-                ReleaseToken(c);
-                if (Relation(c, Ashley!) == 3 && (Chase(c, Ashley!, 640, true) || HoldRange(c, Ashley!))) return true;
-                if (c.Plans.Count == 0) return false;
-                var target = (Combatant)c.Plans[0].Target;
-                int stop;
-                bool flag;
-                if (Relation(c, target) == 3) (stop, flag) = (640, true);
-                else if (c.Plans.Count < 2) return false;
-                else (stop, flag) = (Reach(c, c.Plans[1]), false);
-                if (Chase(c, target, stop, flag) || HoldRange(c, target)) return true;
-                return Nearest(c, fighters);
-            }
-            case 2:
-                ReleaseToken(c);
-                if (Relation(c, Ashley!) == 3 && (Chase(c, Ashley!, 640, true) || HoldRange(c, Ashley!))) return true;
-                return Nearest(c, fighters);
-            default:
-                return false;
-        }
-    }
-
-    /// <summary>Phase 2's close on the nearest foe at 640 (BATTLE.PRG 0x800da1d4).</summary>
-    private bool Nearest(Combatant c, List<Combatant> fighters)
-    {
-        var m = c.Mind!;
-        Combatant? nearest = null;
-        foreach (var k in fighters)
-            if (k.Index < 16 && (m.Relations[k.Index] >> 6 & 3) == 3 && (nearest == null || m.Distances[k.Index] < m.Distances[nearest.Index])) nearest = k;
-        return nearest != null && (Chase(c, nearest, 640, true) || HoldRange(c, nearest));
-    }
-
-    /// <summary>
-    /// Runs an enemy's state for a planned move (BATTLE.PRG 0x800d9e18). State 1 approaches: to the move's reach when
-    /// its target is an ally or it may engage (<see cref="MayEngage"/>), counting itself an engager and taking a token
-    /// once within its token radius (the reach and its reach extension, 8064 for a hopper) seeing the target; else it
-    /// hovers at that radius, 640 at least. State 2 goes to its special spot first: ready to make the move, and unless
-    /// the move keeps a margin and the spot is already within its reach less the margin of the target (then as 1), it
-    /// wanders within 2 tiles of the spot facing the target once its goal is within 255 of it, else runs for the spot
-    /// (to within 256). State 7 (nothing planned) lets its token go and keeps 640 from Ashley if she is a foe.
-    /// </summary>
-    private bool RunState(Combatant c, PlanEntry e)
-    {
-        var m = c.Mind!;
-        if (c.Plans.Count == 0 || e.Target.Mind == null) return false;
-        var t = (Combatant)e.Target;
-        switch (m.State)
-        {
-            case 2:
-            {
-                if (!Ready(c, e)) goto case 1;
-                var (reach2, margin, flags) = Measure(c, e);
-                var spot = Centre(m.Spot, 0) with { Y = FloorOf(m.Spot) };
-                if ((flags & 2) != 0 && Root(Distance(spot, m.Height, t.Origin, t.Mind!.Height)) < Root(reach2) - margin) goto case 1;
-                var goal = Centre(m.Goal, 0) with { Y = FloorOf(m.Goal) };
-                if (Distance(c.Actor.Position, 0, goal, 0) <= 0xFFFF)
-                {
-                    m.FaceTarget = t.Index;
-                    WanderAround(c, m.Spot, 2);
-                    return true;
-                }
-                m.Run = true;
-                GoTo(c, m.Spot, 256);
-                return true;
-            }
-            case 1:
-            {
-                int reach = Reach(c, e);
-                long radius = (m.Moves & 8) != 0 ? 8064 : reach + 32 * m.ReachBonus;
-                int stop;
-                bool flag, engaging = true;
-                if (Relation(c, t) == 2) (stop, flag) = (reach, false);
-                else if (MayEngage(c, e)) (stop, flag) = (reach, true);
-                else { (stop, flag) = (Root(Math.Max(radius * radius, 0x64000)), true); engaging = false; }
-                if (engaging)
-                {
-                    _engagers++;
-                    if (m.Distances[t.Index] < radius * radius && (m.Relations[t.Index] & 1) != 0) AcquireToken(c);
-                }
-                return Chase(c, t, stop, flag) || HoldRange(c, t);
-            }
-            case 7:
-                ReleaseToken(c);
-                return Relation(c, Ashley!) == 3 && (Chase(c, Ashley!, 640, true) || HoldRange(c, Ashley!));
-            default:
-                return false;
-        }
-    }
-
-    /// <summary>
-    /// Engages a planned move (BATTLE.PRG 0x800da4bc, the escorts' phase 0): if it may (<see cref="MayEngage"/>), it
-    /// counts itself an engager, takes a token within its reach and extension seeing the target, and closes to the
-    /// reach.
-    /// </summary>
-    private bool Engage(Combatant c, PlanEntry e)
-    {
-        var m = c.Mind!;
-        if (!MayEngage(c, e)) return false;
-        int reach = Reach(c, e);
-        long radius = reach + 32 * m.ReachBonus;
-        _engagers++;
-        if (m.Distances[e.Target.Index] < radius * radius && (m.Relations[e.Target.Index] & 1) != 0) AcquireToken(c);
-        return Chase(c, (Combatant)e.Target, reach, true) || HoldRange(c, (Combatant)e.Target);
-    }
+    private bool Behave(Combatant c, List<Combatant> fighters) => _planner.Behave(c, fighters, this);
 
     /// <summary>
     /// Sets the movement mode (BATTLE.PRG 0x800db4ac): changing it resets that mode's state (the chase's latches, the
@@ -954,8 +704,13 @@ public sealed partial class FieldBattle
     /// Flees (BATTLE.PRG 0x800db61c, mode 4): from the average of the foes it is aware of (or, for 90 frames after it
     /// last knew of one, from where they were), stepping away while facing them.
     /// </summary>
-    private bool Flee(Combatant c, bool run, List<Combatant> fighters) =>
-        c.Mind!.StepFlee(run, ToNumerics(c.Actor.Position), fighters.ConvertAll(k => (k.Index, ToNumerics(k.Actor.Position))), _view.Content.Field.Angle);
+    private bool Flee(Combatant c, bool run, IReadOnlyList<BattleFighter> fighters)
+    {
+        var list = new List<(int, System.Numerics.Vector3)>(fighters.Count);
+        for (int i = 0; i < fighters.Count; i++)
+            list.Add((fighters[i].Index, ToNumerics(((Combatant)fighters[i]).Actor.Position)));
+        return c.Mind!.StepFlee(run, ToNumerics(c.Actor.Position), list, _view.Content.Field.Angle);
+    }
 
     /// <summary>Goes to a tile (BATTLE.PRG 0x800db5dc, mode 2): stands once within the radius of its centre, else walks for it.</summary>
     private void GoTo(Combatant c, (int X, int Z) tile, int radius)

@@ -813,4 +813,279 @@ public sealed class BattlePlanner
         }
         else m.State = 1;
     }
+
+    /// <summary>Host operations invoked by <see cref="Behave"/> when executing an enemy's chosen behaviour.</summary>
+    public interface IBehaviourHost
+    {
+        BattleFighter? Ashley { get; }
+        BattleFighter? FighterAt(int index);
+        (int X, int Z) TileOf(BattleFighter fighter);
+        Vector3 PositionOf(BattleFighter fighter);
+        Vector3 OriginOf(BattleFighter fighter);
+        int FloorOf((int X, int Z) tile);
+        bool Chase(BattleFighter self, BattleFighter target, int stop, bool backsOff);
+        bool HoldRange(BattleFighter self, BattleFighter target);
+        bool Flee(BattleFighter self, bool run, IReadOnlyList<BattleFighter> fighters);
+        void Wander(BattleFighter self);
+        void WanderAround(BattleFighter self, (int X, int Z) home, int radius);
+        void GoTo(BattleFighter self, (int X, int Z) tile, int radius);
+        void Patrol(BattleFighter self);
+        void Face(BattleFighter self);
+        bool FinalForm(BattleFighter self);
+        bool MayEngage(BattleFighter self, EnemyPlanEntry entry);
+        void AcquireToken(BattleFighter self);
+        void ReleaseToken(BattleFighter self);
+        void CountEngager();
+    }
+
+    /// <summary>The first actor other than itself to which it stands as <paramref name="relation"/> (BATTLE.PRG 0x800dbb2c).</summary>
+    public static BattleFighter? FirstWith(BattleFighter c, int relation, IReadOnlyList<BattleFighter> fighters)
+    {
+        for (int i = 0; i < fighters.Count; i++)
+        {
+            var k = fighters[i];
+            if (k != c && k.Index < 16 && (c.Mind!.Relations[k.Index] >> 6 & 3) == relation) return k;
+        }
+        return null;
+    }
+
+    /// <summary>Executes the enemy's BATTLE.PRG behaviour routine (0x800F1790).</summary>
+    public bool Behave(BattleFighter c, IReadOnlyList<BattleFighter> fighters, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        var first = c.Plans.Count > 0 ? c.Plans[0] : null;
+        switch (m.Behaviour)
+        {
+            case EnemyBehaviour.Fighter:
+                if (!m.Retreating) return Pursue(c, fighters, host);
+                if (!host.Flee(c, true, fighters)) host.Wander(c);
+                return true;
+            case EnemyBehaviour.KeepsDistance:
+            {
+                if (m.Retreating) return host.Flee(c, true, fighters);
+                if (m.Phase is not (0 or 1) || first == null) return Pursue(c, fighters, host);
+                int stop = 256;
+                if (m.Phase == 0) stop = Math.Min(stop, Reach(c, first));
+                return host.Chase(c, first.Target, stop, false) || host.HoldRange(c, first.Target);
+            }
+            case EnemyBehaviour.FollowsAlly:
+            {
+                if (Pursue(c, fighters, host)) return true;
+                if (FirstWith(c, 2, fighters) is not { } ally) return false;
+                if (m.Distances[ally.Index] > 0x64000) host.GoTo(c, host.TileOf(ally), 0);
+                else host.WanderAround(c, host.TileOf(ally), 5);
+                return true;
+            }
+            case EnemyBehaviour.Escort:
+                return Escort(c, 288, true, host);
+            case EnemyBehaviour.PackHunter:
+            {
+                if (m.Retreating) return host.Flee(c, true, fighters);
+                if (FirstWith(c, 3, fighters) is not { } foe || FirstWith(c, 2, fighters) == null) return Pursue(c, fighters, host);
+                return host.Chase(c, foe, 1024, true) || Pursue(c, fighters, host);
+            }
+            case EnemyBehaviour.Bodyguard:
+                return Guard(c, fighters, host);
+            case EnemyBehaviour.Patroller:
+                if (m.Retreating) { if (!host.Flee(c, true, fighters)) host.Wander(c); return true; }
+                if (Pursue(c, fighters, host)) return true;
+                host.Patrol(c);
+                return true;
+            case EnemyBehaviour.ScaredEscort:
+            {
+                if (Escort(c, 384, false, host)) return true;
+                for (int i = 0; i < fighters.Count; i++)
+                {
+                    var k = fighters[i];
+                    uint w = m.Relations[k.Index];
+                    if ((w >> 6 & 3) == 3 || (w >> 20 & 0x7F) == 0) continue;
+                    m.Relations[k.Index] = w | 0xC0;
+                    bool fled = host.Flee(c, false, fighters);
+                    m.Relations[k.Index] = m.Relations[k.Index] & ~0xC0u | (m.Relations[k.Index] >> 28 & 3) << 6;
+                    if (fled) return true;
+                }
+                return false;
+            }
+            case EnemyBehaviour.Berserk:
+                if (m.Token >= 32 && Pursue(c, fighters, host)) return true;
+                return host.Ashley != null && (host.Chase(c, host.Ashley, 256, false) || host.HoldRange(c, host.Ashley));
+            case EnemyBehaviour.FinalForm:
+                return host.FinalForm(c);
+            default:
+                return false;
+        }
+    }
+
+    private bool Escort(BattleFighter c, int distance, bool backsOff, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        if (m.Phase == 0 && c.Plans.Count > 0 && Engage(c, c.Plans[0], host)) return true;
+        if (m.Leader >= 16 || host.FighterAt(m.Leader) is not { } leader) return false;
+        if (host.Chase(c, leader, distance, backsOff))
+        {
+            if (m.Band == 1 && m.State != 7 && c.Plans.Count > 0)
+            {
+                m.FaceTarget = c.Plans[0].Target.Index;
+                host.Face(c);
+            }
+            return true;
+        }
+        return host.HoldRange(c, leader);
+    }
+
+    private bool Guard(BattleFighter c, IReadOnlyList<BattleFighter> fighters, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        var foe = FirstWith(c, 3, fighters);
+        var ward = m.Leader < 16 && m.Leader != c.Index ? host.FighterAt(m.Leader) : null;
+        bool ok = ward?.Mind != null && (m.Relations[ward.Index] >> 6 & 3) == 2;
+        bool was = m.Protecting;
+        m.Protecting = ok;
+        if (foe != null && ok && (m.Relations[ward!.Index] & 0x20) != 0)
+        {
+            var w = host.PositionOf(ward);
+            var ft = host.TileOf(foe);
+            var f = new Vector3(ft.X * 128 + 64, 0, ft.Z * 128 + 64);
+            var selfPos = host.PositionOf(c);
+            int a1 = _field.Angle((int)(f.X - (w.X - 64)), (int)(f.Z - (w.Z - 64)));
+            int a2 = _field.Angle((int)(selfPos.X - w.X), (int)(selfPos.Z - w.Z));
+            int cosine = (_field.Cos(a1) * _field.Cos(a2) + _field.Sin(a1) * _field.Sin(a2)) >> 12;
+            if (m.Intercept != 0) m.Intercept--;
+            if (cosine >= -1200 || m.Intercept != 0)
+            {
+                var wt = host.TileOf(ward);
+                var from = new Vector3(wt.X * 128 + 64, w.Y, wt.Z * 128 + 64);
+                var toward = new Vector3(f.X - from.X, 0, f.Z - from.Z);
+                float lenSq = toward.LengthSquared();
+                var spot = from + (lenSq > 0 ? Vector3.Normalize(toward) * 320 : Vector3.Zero);
+                m.Goal = ((int)MathF.Floor(spot.X / 128), (int)MathF.Floor(spot.Z / 128));
+                m.Run = true;
+                m.Order = EnemyOrder.Path;
+                if (m.Intercept == 0) m.Intercept = 10;
+                return true;
+            }
+        }
+        if (ok)
+        {
+            if (foe != null && ward!.Mind!.Distances[foe.Index] <= 0x23FFF)
+            {
+                m.FaceTarget = ward.Index;
+                host.Face(c);
+                return true;
+            }
+            if (host.Chase(c, ward!, 320, true) || host.HoldRange(c, ward!)) return true;
+        }
+        if (foe == null) return host.Flee(c, true, fighters);
+        if (was)
+        {
+            m.Lost = true;
+            Flash(c, 6, 0);
+        }
+        return host.Flee(c, true, fighters) || host.Flee(c, true, fighters);
+    }
+
+    private bool Pursue(BattleFighter c, IReadOnlyList<BattleFighter> fighters, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        switch (m.Phase)
+        {
+            case 0:
+                if (c.Plans.Count == 0) return false;
+                if (RunState(c, c.Plans[0], host)) return true;
+                for (int i = 1; i < c.Plans.Count; i++)
+                    if (c.Plans[i].Horizon < PlanClock && c.Plans[i].Target != c.Plans[0].Target) return RunState(c, c.Plans[i], host);
+                return false;
+            case 1:
+            {
+                host.ReleaseToken(c);
+                if (host.Ashley != null && Relation(c, host.Ashley) == 3 && (host.Chase(c, host.Ashley, 640, true) || host.HoldRange(c, host.Ashley))) return true;
+                if (c.Plans.Count == 0) return false;
+                var target = c.Plans[0].Target;
+                int stop;
+                bool flag;
+                if (Relation(c, target) == 3) (stop, flag) = (640, true);
+                else if (c.Plans.Count < 2) return false;
+                else (stop, flag) = (Reach(c, c.Plans[1]), false);
+                if (host.Chase(c, target, stop, flag) || host.HoldRange(c, target)) return true;
+                return Nearest(c, fighters, host);
+            }
+            case 2:
+                host.ReleaseToken(c);
+                if (host.Ashley != null && Relation(c, host.Ashley) == 3 && (host.Chase(c, host.Ashley, 640, true) || host.HoldRange(c, host.Ashley))) return true;
+                return Nearest(c, fighters, host);
+            default:
+                return false;
+        }
+    }
+
+    private static bool Nearest(BattleFighter c, IReadOnlyList<BattleFighter> fighters, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        BattleFighter? nearest = null;
+        for (int i = 0; i < fighters.Count; i++)
+        {
+            var k = fighters[i];
+            if (k.Index < 16 && (m.Relations[k.Index] >> 6 & 3) == 3 && (nearest == null || m.Distances[k.Index] < m.Distances[nearest.Index])) nearest = k;
+        }
+        return nearest != null && (host.Chase(c, nearest, 640, true) || host.HoldRange(c, nearest));
+    }
+
+    private bool RunState(BattleFighter c, EnemyPlanEntry e, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        if (c.Plans.Count == 0 || e.Target.Mind == null) return false;
+        var t = e.Target;
+        switch (m.State)
+        {
+            case 2:
+            {
+                if (!Ready(c, e)) goto case 1;
+                var (reach2, margin, flags) = Measure(c, e);
+                var spot = new Vector3(m.Spot.X * 128 + 64, host.FloorOf(m.Spot), m.Spot.Z * 128 + 64);
+                if ((flags & 2) != 0 && _field.Root(Distance(spot, m.Height, host.OriginOf(t), t.Mind!.Height)) < _field.Root(reach2) - margin) goto case 1;
+                var goal = new Vector3(m.Goal.X * 128 + 64, host.FloorOf(m.Goal), m.Goal.Z * 128 + 64);
+                if (Distance(host.PositionOf(c), 0, goal, 0) <= 0xFFFF)
+                {
+                    m.FaceTarget = t.Index;
+                    host.WanderAround(c, m.Spot, 2);
+                    return true;
+                }
+                m.Run = true;
+                host.GoTo(c, m.Spot, 256);
+                return true;
+            }
+            case 1:
+            {
+                int reach = Reach(c, e);
+                long radius = (m.Moves & 8) != 0 ? 8064 : reach + 32 * m.ReachBonus;
+                int stop;
+                bool flag, engaging = true;
+                if (Relation(c, t) == 2) (stop, flag) = (reach, false);
+                else if (host.MayEngage(c, e)) (stop, flag) = (reach, true);
+                else { (stop, flag) = (_field.Root(Math.Max(radius * radius, 0x64000)), true); engaging = false; }
+                if (engaging)
+                {
+                    host.CountEngager();
+                    if (m.Distances[t.Index] < radius * radius && (m.Relations[t.Index] & 1) != 0) host.AcquireToken(c);
+                }
+                return host.Chase(c, t, stop, flag) || host.HoldRange(c, t);
+            }
+            case 7:
+                host.ReleaseToken(c);
+                return host.Ashley != null && Relation(c, host.Ashley) == 3 && (host.Chase(c, host.Ashley, 640, true) || host.HoldRange(c, host.Ashley));
+            default:
+                return false;
+        }
+    }
+
+    private bool Engage(BattleFighter c, EnemyPlanEntry e, IBehaviourHost host)
+    {
+        var m = c.Mind!;
+        if (!host.MayEngage(c, e)) return false;
+        int reach = Reach(c, e);
+        long radius = reach + 32 * m.ReachBonus;
+        host.CountEngager();
+        if (m.Distances[e.Target.Index] < radius * radius && (m.Relations[e.Target.Index] & 1) != 0) host.AcquireToken(c);
+        return host.Chase(c, e.Target, reach, true) || host.HoldRange(c, e.Target);
+    }
 }
