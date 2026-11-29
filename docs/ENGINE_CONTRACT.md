@@ -107,6 +107,11 @@ the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
 resolver (hit rolls, physical/magic/healing/trap formulas, limb splits, gear
 wear/drift, status timers/settling, body collision and cost payment) over the
 read-only `IBattleRules` contract implemented by `FieldContent`.
+`gameplay/field/RoomTraps.cs` owns room trap reveal/clear state, 30 Hz floor
+panel fade/animation timing and trap/save-circle step triggers.
+`gameplay/field/ActorSoundMix.cs` owns retail actor sound-mix slides and head-turn
+yaw math, while `WolEngine.Core`'s `Ps1GteProjection` owns reusable PS1 GTE
+perspective clamping and GPU triangle-span culling.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
@@ -121,7 +126,7 @@ field rule commands bind to typed `FieldCommand` records at load time;
 `FieldView` no longer parses `JsonElement` or `GDictionary` event arguments.
 
 The matching wol-engine source revision is
-`d19590731256791e83e7fc4ade7fee9395e2a5f2` on `refactor/portable-flow-runtime`.
+`a4e8d40395801993c0036dcef95101cc9f412aa9` on `refactor/portable-flow-runtime`.
 Use a locally built SDK from that revision for development. The default build
 and preview CI use the checked-in SDK, which predates the portable flow and
 field command contracts.

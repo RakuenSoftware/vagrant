@@ -973,17 +973,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
     private const string TrailKey = "trails";
 
-    /// <summary>
-    /// A room trap as BATTLE.PRG keeps it (12-byte records): its tile, type, whether it is revealed (byte 10) and how
-    /// far its floor panel has faded in (byte 11, to 128).
-    /// </summary>
-    private sealed class TrapPanel
-    {
-        public int X, Z, Level, Type, Fade;
-        public bool Revealed;
-    }
-
-    private readonly List<TrapPanel> _trapPanels = new();
+    private readonly RoomTraps _traps = new();
 
     /// <summary>
     /// Whether the room's traps are cleared (flag 32, which Trap Clear's effect 38 sets, or 64, effect 37; BATTLE.PRG
@@ -992,10 +982,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public bool TrapsCleared => Flags[32] != 0 || Flags[64] != 0;
 
     /// <summary>How many of the room's traps are revealed, for tests.</summary>
-    public int RevealedTraps => _trapPanels.FindAll(trap => trap.Revealed).Count;
+    public int RevealedTraps => _traps.RevealedCount;
     private Texture2D? _trapPanelTexture;
     private Rect2[] _trapPanelTiles = Array.Empty<Rect2>();
-    private int _trapPanelClock;
     private const string TrapPanelKey = "trap_panels";
     /// <summary>How far toward the eye a trap panel is drawn so that the floor under it does not hide it: 32 map units.</summary>
     private const float TrapPanelPull = 32 / Installation.MapConversion.UnitsPerMetre;
@@ -1003,13 +992,12 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The room's traps, each hidden unless its record says revealed, and the panel's texture and tiles.</summary>
     private void LoadTrapPanels(GDictionary document, GDictionary textures)
     {
-        _trapPanels.Clear();
+        _traps.Clear();
         foreach (var value in document.GetValueOrDefault("traps", new GArray()).AsGodotArray())
         {
             var trap = value.AsGodotDictionary();
             var tile = trap["tile"].AsGodotArray();
-            int type = trap["type"].AsInt32();
-            _trapPanels.Add(new TrapPanel { X = tile[0].AsInt32(), Z = tile[1].AsInt32(), Level = trap["level"].AsInt32(), Type = type, Revealed = type < 16 && trap["location"].AsInt32() != 0 });
+            _traps.Add(tile[0].AsInt32(), tile[1].AsInt32(), trap["level"].AsInt32(), trap["type"].AsInt32(), trap["location"].AsInt32());
         }
         _trapPanelTexture = null;
         _trapPanelTiles = Array.Empty<Rect2>();
@@ -1034,11 +1022,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public List<FieldEffect> SeeTraps(int visual, EventActor caster)
     {
         var started = new List<FieldEffect>();
-        if (TrapsCleared) return started;
-        foreach (var trap in _trapPanels)
+        foreach (var (x, z) in _traps.RevealTargets(TrapsCleared))
         {
-            if (trap.Type >= 16) continue;
-            var centre = new Vector3(trap.X * 128 + 64, 0, trap.Z * 128 + 64);
+            var centre = new Vector3(x, 0, z);
             centre.Y = FloorAt(centre) ?? 0;
             if (PlayEffect(visual, caster, null, false, -1, point: centre) is { } effect) started.Add(effect);
         }
@@ -1047,54 +1033,31 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     /// <summary>
     /// What an effect's action 2 does where it lands (BATTLE.PRG 0x8006cdd8; Eureka's and Fixate's effects use it): the
-    /// point's tile (its x and z over 128, toward zero) names the room's first trap there at level 0 (0x8008d438), none
-    /// if that one is a trap (type under 16) while the traps are cleared; that trap is revealed (0x8008deac) and its tile
-    /// marked 0x400 in the enemies' grid (0x800e68ec), which keeps them off it (<see cref="FieldBattle.MarkTrap"/>).
+    /// point's tile names the room's first trap there at level 0, revealing it and marking its tile 0x400 in the enemies' grid.
     /// </summary>
     public void TrapSeen(Vector3 point)
     {
-        int x = (short)(int)point.X / 128, z = (short)(int)point.Z / 128;
-        var trap = _trapPanels.Find(t => t.X == x && t.Z == z && t.Level == 0);
-        if (trap == null || TrapsCleared && trap.Type < 16) return;
-        trap.Revealed = true;
-        Battle?.MarkTrap(trap.X, trap.Z);
+        if (_traps.MarkSeen(new(point.X, point.Y, point.Z), TrapsCleared) is { } revealed)
+            Battle?.MarkTrap(revealed.X, revealed.Z);
     }
 
-    /// <summary>
-    /// Reveals the trap on a tile (BATTLE.PRG 0x8008deac): one that has been sprung (0x80074314). Its floor panel then
-    /// fades in.
-    /// </summary>
-    public void RevealTrap(int x, int z)
-    {
-        if (TrapsCleared) return;
-        foreach (var trap in _trapPanels) if (trap.X == x && trap.Z == z) trap.Revealed = true;
-    }
+    /// <summary>Reveals the trap on a tile (BATTLE.PRG 0x8008deac).</summary>
+    public void RevealTrap(int x, int z) => _traps.RevealAt(x, z, TrapsCleared);
 
-    /// <summary>
-    /// Steps and draws the trap panels (0x8008df14): a revealed trap's fade climbs 4 a frame to 128, a hidden one's
-    /// falls 2; each with any fade is the panel tile, 128 units square, on the floor at its tile's corner height
-    /// (0x8008dc7c), added to the screen in grey at its fade. The panel's art changes every four frames through five
-    /// frames, the first after the panel at rest (every 8 of the frame-step count, 2 a frame; 0x8008e0a8).
-    /// </summary>
+    /// <summary>Steps and draws the trap panels (0x8008df14).</summary>
     private void StepTrapPanels()
     {
-        if (_trapPanels.Count == 0) return;
+        if (_traps.All.Count == 0) return;
         var triangles = new List<Wol.Engine.World.FieldTriangle>();
-        bool shown = false;
-        foreach (var trap in _trapPanels)
+        foreach (var draw in _traps.StepPanels(TrapsCleared, _trapPanelTiles.Length))
         {
-            trap.Fade = trap.Revealed && !TrapsCleared ? Math.Min(128, trap.Fade + 4) : Math.Max(0, trap.Fade - 2);
-            if (trap.Fade == 0 || trap.Type >= 16) continue;
-            if (!shown) { shown = true; _trapPanelClock++; }
-            float floor = FloorAt(new Vector3(trap.X * 128, 0, trap.Z * 128)) ?? 0;
-            Vector3 Corner(int dx, int dz) => EventActor.RetailSpace * new Vector3(trap.X * 128 + dx, floor, trap.Z * 128 + dz);
-            int frame = _trapPanelClock < 4 || _trapPanelTiles.Length < 6 ? 0 : 1 + _trapPanelClock / 4 % 5;
-            var tile = frame < _trapPanelTiles.Length ? _trapPanelTiles[frame] : default;
+            float floor = FloorAt(new Vector3(draw.X * 128, 0, draw.Z * 128)) ?? 0;
+            Vector3 Corner(int dx, int dz) => EventActor.RetailSpace * new Vector3(draw.X * 128 + dx, floor, draw.Z * 128 + dz);
+            var tile = draw.Frame < _trapPanelTiles.Length ? _trapPanelTiles[draw.Frame] : default;
             var size = _trapPanelTexture?.GetSize() ?? Vector2.One;
             Vector2 Uv(float u, float v) => (tile.Position + new Vector2(u, v) * tile.Size) / size;
-            var shade = new Color(trap.Fade / 128f, trap.Fade / 128f, trap.Fade / 128f);
+            var shade = new Color(draw.Fade / 128f, draw.Fade / 128f, draw.Fade / 128f);
             Vector3 a = Corner(128, 128), b = Corner(0, 128), c = Corner(128, 0), d = Corner(0, 0);
-            // Retail sorts it over the floor it lies on; here it is drawn a little toward the eye of it.
             triangles.Add(new(_trapPanelTexture, Wol.Engine.World.FieldBlend.Add, a, b, c, Uv(1, 1), Uv(0, 1), Uv(1, 0), shade, shade, shade, Pull: TrapPanelPull));
             triangles.Add(new(_trapPanelTexture, Wol.Engine.World.FieldBlend.Add, b, d, c, Uv(0, 1), Uv(0, 0), Uv(1, 0), shade, shade, shade, Pull: TrapPanelPull));
         }
@@ -4889,23 +4852,12 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// </summary>
     public void StepOnTrap((int X, int Z) tile)
     {
-        foreach (var value in Document.GetValueOrDefault("traps", new GArray()).AsGodotArray())
-        {
-            var trap = value.AsGodotDictionary();
-            var at = trap["tile"].AsGodotArray();
-            if (at[0].AsInt32() != tile.X || at[1].AsInt32() != tile.Z) continue;
-            int type = trap["type"].AsInt32();
-            if (type == 16) { SavePoint = trap["location"].AsInt32(); return; }
-            if (Battle?.Ashley == null || TrapsCleared) return;
-            // A sprung trap is revealed (BATTLE.PRG 0x80074314).
-            RevealTrap(tile.X, tile.Z);
-            // The trap is its action (type + 6), announced by name as retail's information setting does it.
-            var traps = _content.Has("trap_actions") ? _content.Data("trap_actions") : new GDictionary();
-            if (traps.GetValueOrDefault(type.ToString(), new GDictionary()).AsGodotDictionary() is not { Count: > 0 } action) return;
-            Announce(22 + action["kind"].AsInt32(), action["name"].AsString());
-            Battle.Trap(type + 6, action.GetValueOrDefault("visual", 0).AsInt32(), Document.GetValueOrDefault("trap_level", 0).AsInt32());
-            return;
-        }
+        if (_traps.StepOn(tile.X, tile.Z, TrapsCleared, Battle?.Ashley != null) is not { } hit) return;
+        if (hit.IsSavePoint) { SavePoint = hit.SavePointLocation; return; }
+        var traps = _content.Has("trap_actions") ? _content.Data("trap_actions") : new GDictionary();
+        if (traps.GetValueOrDefault(hit.TrapType.ToString(), new GDictionary()).AsGodotDictionary() is not { Count: > 0 } action) return;
+        Announce(22 + action["kind"].AsInt32(), action["name"].AsString());
+        Battle!.Trap(hit.TrapActionId, action.GetValueOrDefault("visual", 0).AsInt32(), Document.GetValueOrDefault("trap_level", 0).AsInt32());
     }
 
     /// <summary>A pit costs Ashley 20 hit points and returns her to the door she came in by; with 20 or fewer, she dies.</summary>
