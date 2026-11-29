@@ -105,7 +105,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public RetailContent Content => _content;
     private FieldMenu _menu = null!;
     private readonly EventInterpreter _events;
-    private readonly Dictionary<JsonElement, GDictionary> _eventArguments = new();
 
     public FieldView() => _events = new(this);
 
@@ -763,7 +762,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             for (int i = 0; i < 8; i++) Field.PrepareDialogueWaits("box" + i);
             // Ashley is the player's actor in slot 0 (model and script id 0); she is in every room before its event starts,
             // out of sight until the event shows her or hands control back.
-            if (Spawn(new GDictionary { ["actor"] = "slot:0", ["character"] = 0, ["tile"] = new GArray { _arrival.X, _arrival.Z } }) != Error.Ok) return;
+            if (Spawn("slot:0", 0, _arrival.X, _arrival.Z) != Error.Ok) return;
             if (Player is { } ashley)
             {
                 if (_arrival.Level >= 2 && _arrival.Level - 2 < _platforms.Count)
@@ -861,7 +860,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>Runs the event runtime; a script that breaks stops the field with its error.</summary>
     private void Drive(Action step)
     {
-        try { step(); }
+        try { step(); ShowTimer(); }
         catch (Exception error) when (error is InvalidOperationException or ArgumentException or KeyNotFoundException or InvalidCastException or IndexOutOfRangeException or NullReferenceException)
         {
             Fail("The room event stopped: " + error.Message);
@@ -1211,18 +1210,20 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         Error error;
         if (command.Field is ActorCommand actor)
             error = PresentActor(receipt, actor, command.PlaceActorOnFloor);
+        else if (command.Field is EventActorCommand eventActor)
+            error = PresentEventActor(receipt, eventActor);
         else if (command.Field is EventAudioCommand audio)
             error = PresentAudio(receipt, audio);
         else if (command.Field is EventDialogueCommand dialogue)
             error = PresentDialogue(receipt, dialogue);
+        else if (command.Field is EventRuleCommand rule)
+            error = PresentRule(receipt, rule);
+        else if (command.Field is EventWorldCommand world)
+            error = PresentWorld(receipt, world);
         else if (command.Field is { } field)
             error = PresentField(receipt, field, command.Pace);
         else
-        {
-            if (!_eventArguments.TryGetValue(command.Args, out var args))
-                _eventArguments[command.Args] = args = Json.ParseString(command.Args.GetRawText()).AsGodotDictionary();
-            error = Present(receipt, command.Type, args, command.Awaited);
-        }
+            error = Error.Unavailable;
         if (error != Error.Ok && Failure.Length == 0)
             throw new InvalidOperationException($"The room event's {command.Type} could not be presented ({error}).");
     }
@@ -1467,249 +1468,87 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return Error.Ok;
     }
 
-    /// <summary>A flow let go of what it waited on (a skip, or the flow ending): the wait is dropped.</summary>
-    void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt)
+    private Error PresentRule(in PresentationReceipt receipt, EventRuleCommand command)
     {
-        if (_choice is { } choice && choice.Id == receipt)
+        switch (command)
         {
-            foreach (int box in choice.Boxes) Field.SetDialogueShade("box" + box, Colors.White);
-            _choice = null;
-        }
-        Field.CancelDialogueWait(receipt);
-        Field.CancelCommand(receipt);
-    }
-
-    private static Vector3 Retail(GArray point) => new(point[0].AsSingle(), point[1].AsSingle(), point[2].AsSingle());
-
-    /// <summary>
-    /// Resolves an actor reference: a slot names the actor created in it; a character id names the actor created with
-    /// that character, falling back to slot 1 as the retail lookup does.
-    /// </summary>
-    private EventActor? Actor(GDictionary args, string key = "actor") => Actor(args.GetValueOrDefault(key, "").AsString());
-
-    private EventActor? Actor(string reference)
-    {
-        if (Actors.TryGetValue(reference, out var actor)) return actor;
-        if (reference.StartsWith("id:", StringComparison.Ordinal))
-        {
-            foreach (var candidate in Actors.Values)
-                if ("id:" + candidate.Character == reference) return candidate;
-            return Actors.GetValueOrDefault("slot:1");
-        }
-        return null;
-    }
-
-    /// <summary>Presents one translated command. Retail positions are map units (x right, y down, z forward).</summary>
-    private Error Present(PresentationReceipt id, string type, GDictionary args, bool awaited)
-    {
-        switch (type)
-        {
-            case "actor.spawn":
-                return Spawn(args);
-            case "actor.flags":
-                // Retail 23 (0x800A087C) keeps bit 0 inverted as the actor's hidden bit and bits 1 and 2 as they are: an
-                // actor is drawn with bits 0 and 1 both set. Its second byte, with bit 1 clear, shows (bit 0) or hides
-                // the weapon in the actor's hand: op 23 hands it on as bit 11 of the flags, which the weapon pass reads.
-                foreach (var actor in Targets(args))
-                {
-                    actor.Flags = args["flags"].AsInt32();
-                    actor.Visible = (actor.Flags & 3) == 3;
-                    // Bit 2 (kept at +8 bit 2) lets the actor run its frame: with it clear retail skips its animation
-                    // and motion step (0x800AF064 takes 0x800AEAE8 instead), so it holds where it is (MAP017's knights
-                    // stand through "Now, go!" until 71 lets them turn and go).
-                    if (actor.Player != null) actor.Player.SpeedScale = (actor.Flags & 4) != 0 ? 1 : 0;
-                    // Bit 6 draws its shadow (MAP172's dead man on the floor, 7, has none).
-                    actor.ShadowShown = (actor.Flags & 0x40) != 0;
-                    int weapon = args.GetValueOrDefault("weapon", 2).AsInt32();
-                    if ((weapon & 2) == 0) actor.WeaponOut = (weapon & 1) != 0;
-                }
-                Battle?.ShowWeapons();
+            case PadVibrate vibrate:
+                if (vibrate.Envelope == null) Vibration.Stop(2);
+                else Vibration.Start(vibrate.Envelope, 2);
                 return Error.Ok;
-            case "room.cutaway":
-                _cutaway = args["enabled"].AsBool();
+            case HudVisibility hud:
+                HudShown = hud.Visible;
+                Battle?.ShowHud(HudShown);
+                if (hud.Awaited) _events.Complete(receipt);
                 return Error.Ok;
-            case "room.first_person":
-                _hideFirstPerson = args["enabled"].AsBool();
-                return Error.Ok;
-            case "palette.transform":
+            case FlagItemCount count:
             {
-                // Retail 70: a colour transform of the room's palettes or of actors' palettes.
-                int op = args["op"].AsInt32(), fade = args["fade"].AsInt32();
-                var delta = Retail(args["delta"].AsGodotArray()) / args.GetValueOrDefault("unit", 31).AsSingle();
-                if (args["scope"].AsString() is "room" or "sky") TransformPalette(args["scope"].AsString(), op, delta, fade);
-                else foreach (var actor in Targets(args)) TransformPalette(actor.Id, op, delta, fade);
+                // How many of the item Ashley carries (item 0 always counts as held): a stack's count, or each piece
+                // of equipment that is the item, at most a byte's worth.
+                int held = count.Item == 0 ? 1 : Items.GetValueOrDefault(count.Item);
+                foreach (var value in Equipment)
+                    if (value.AsGodotDictionary()["record"].AsGodotDictionary().GetValueOrDefault("id", -1).AsInt32() == count.Item) held++;
+                SetFlag(count.Flag, Math.Min(255, held));
+                _events.Complete(receipt);
                 return Error.Ok;
             }
-            case "actor.look":
-                foreach (var looking in Targets(args))
-                {
-                    looking.LookSpeed = args["speed"].AsInt32() == 0 ? 0x1000 : args["speed"].AsInt32();
-                    looking.LookPoint = args.ContainsKey("point") ? Retail(args["point"].AsGodotArray()) : null;
-                    looking.LookTarget = args.ContainsKey("target") ? Actor(args, "target") : null;
-                }
+            case BattleEnemyCount:
+                SetFlag(0xB1, Battle?.Combatants.Values.Count(c => c.Side == 4) ?? 0);
                 return Error.Ok;
-            case "room.animation":
+            case BattleSuspend suspend:
+                if (Battle != null)
+                    foreach (var fighter in Battle.Combatants.Values) if (fighter != Battle.Ashley) fighter.Suspended = suspend.Suspended;
+                return Error.Ok;
+            case AbilityLearn learn:
             {
-                // A swinging group starts (or swings back), or holds where it is; the other kinds run on their own.
-                int index = args["index"].AsInt32();
-                foreach (var script in _groupScripts)
-                    if (script.Index == index)
+                bool known = Abilities.Contains(learn.Action);
+                if (learn.Learn)
+                {
+                    if (!known)
                     {
-                        if (args["start"].AsBool()) { script.Running = true; script.Counter = 0; }
-                        else script.Paused = !script.Paused;
+                        Abilities.Add(learn.Action);
+                        Battle?.Assign(Abilities, ChainButtons, DefenseButtons);
                     }
-                foreach (var swing in _swings)
-                    if (swing.Index == index)
-                    {
-                        if (args["start"].AsBool()) { swing.Running = true; swing.Fresh = true; }
-                        else swing.Paused = !swing.Paused;
-                    }
+                    SetFlag(0xB1, known ? 0 : 1);
+                }
+                else SetFlag(0xB1, known ? 1 : 0);
+                _events.Complete(receipt);
                 return Error.Ok;
             }
-            case "map.unvisited":
+            case EnemiesForget forget:
+                ForgetEnemies(forget.Zone, forget.Map);
+                return Error.Ok;
+            case MapEntered entered:
+                EnteredMarker = entered.Marker;
+                return Error.Ok;
+            case MapUnvisited:
                 _unmapped = true;
                 Visited.Remove((Zone, Map));
                 return Error.Ok;
-            case "actors.shown":
-                // Retail b7 5: bit 0 of every actor's flags but Ashley's (slots 1 to 15), set or cleared.
-                foreach (var actor in Actors.Values)
-                {
-                    if (actor.Id == "slot:0" || actor.Character == 0) continue;
-                    actor.Flags = args["shown"].AsBool() ? actor.Flags | 1 : actor.Flags & ~1;
-                    actor.Visible = (actor.Flags & 3) == 3;
-                }
-                return Error.Ok;
-            case "room.platforms":
-                if (args.ContainsKey("frozen")) _platformsFrozen = args["frozen"].AsInt32() != 0;
-                if (args.ContainsKey("hold")) _platformHold = args["hold"].AsInt32();
-                return Error.Ok;
-            case "room.platform":
-            {
-                // A platform switched off hides its geometry group.
-                var platforms = Document.GetValueOrDefault("platforms", new GArray()).AsGodotArray();
-                int platform = args["platform"].AsInt32();
-                if (platform >= platforms.Count) return Error.Ok;
-                int group = platforms[platform].AsGodotDictionary()["group"].AsInt32();
-                if (args["on"].AsBool()) _hiddenGroups.Remove(group); else _hiddenGroups.Add(group);
-                if (platform < _platforms.Count) _platforms[platform].Off = !args["on"].AsBool();
-                return Error.Ok;
-            }
-            case "room.group":
-                if (args["hidden"].AsBool()) _hiddenGroups.Add(args["group"].AsInt32());
-                else _hiddenGroups.Remove(args["group"].AsInt32());
-                return Error.Ok;
-            case "actor.delete":
-                // The retail target list ends at slot 1, so a reference that resolves to slot 1 deletes nothing.
-                foreach (var actor in new List<EventActor>(Targets(args)))
-                {
-                    if (actor.Id == "slot:1") continue;
-                    var removed = DeleteActor(actor);
-                    if (removed != Error.Ok) return removed;
-                }
-                return Error.Ok;
-            case "actor.attach":
-            {
-                if (Actor(args) is not { } actor) return Error.Ok;
-                // Its facing carries on, now about the bone.
-                float facing = actor.Facing;
-                actor.Parent = Actor(args, "target");
-                actor.Facing = facing;
-                actor.ParentBone = args["bone"].AsInt32();
-                actor.Position = Vector3.Zero;
-                actor.Angles = Vector3.Zero;
-                return Error.Ok;
-            }
-            case "actor.tint":
-                if (Actor(args) is { } tinted) Tint(tinted, Retail(args["color"].AsGodotArray()));
-                return Error.Ok;
-            case "actor.trail":
-                SetTrail(Actor(args), args["part"].AsInt32(), 0, args["on"].AsBool());
-                return Error.Ok;
-            case "weather.drift":
-                _rain.Drifting = args["on"].AsBool();
-                return Error.Ok;
-            case "weather.set":
-                _rain.Set(args["type"].AsInt32(), args["intensity"].AsInt32(), args["direction"].AsInt32(), args.GetValueOrDefault("strength", 1024).AsInt32(), args["frames"].AsInt32());
-                return Error.Ok;
-            case "frame.step":
-                FrameStep = args["blanks"].AsInt32();
-                return Error.Ok;
-            case "pad.vibrate":
-            {
-                if (args["pattern"].AsInt32() < 0) Vibration.Stop(2);
-                else
-                {
-                    var values = args["envelope"].AsGodotArray();
-                    var envelope = new byte[values.Count];
-                    for (int i = 0; i < envelope.Length; i++) envelope[i] = (byte)values[i].AsInt32();
-                    Vibration.Start(envelope, 2);
-                }
-                return Error.Ok;
-            }
-            case "effect.play":
-                // The event's effect request replaces the last (0x800CF0E8 copies it into the one request slot).
-                if (_eventEffect is { Armed: true } replaced && _effects.Remove(replaced)) replaced.QueueFree();
-                if (Actor(args) is { } struck) _eventEffect = PlayEffect(args["effect"].AsInt32(), struck, struck, fromOrigin: true);
-                return Error.Ok;
-            case "effect.part":
-                _eventEffect?.StartPart(args["part"].AsInt32());
-                return Error.Ok;
-            case "effect.wait":
-                _events.WaitFor(id, () => _effects.TrueForAll(effect => effect.Idle));
-                return Error.Ok;
-            case "effect.stop":
-                // Every effect is cleared; the event's request stays loaded, so a later part can still start.
-                foreach (var effect in _effects)
-                    if (effect == _eventEffect && effect.Armed) effect.Clear();
-                    else effect.QueueFree();
-                _effects.RemoveAll(effect => effect != _eventEffect || !effect.Armed);
-                if (_eventEffect is { Armed: false }) _eventEffect = null;
-                return Error.Ok;
-            case "map.entered":
-                EnteredMarker = args["marker"].AsInt32();
-                return Error.Ok;
-            case "enemies.forget":
-                ForgetEnemies(args["zone"].AsInt32(), args["map"].AsInt32());
-                return Error.Ok;
-            case "sky.show":
-                _skyVisible = args["visible"].AsBool();
-                return Error.Ok;
-            case "sky.offset":
-                _skyOffset = new Vector2(args["x"].AsSingle(), args["y"].AsSingle());
-                return Error.Ok;
-            case "sky.parallax":
-                _skyParallax = new Vector2(args["x"].AsSingle(), args["y"].AsSingle());
-                return Error.Ok;
-
-            case "overlay.load":
+            case OverlayLoad overlay:
                 try
                 {
-                    Field.LoadScreenPictures(_content.Overlay(args["overlay"].AsInt32()));
+                    Field.LoadScreenPictures(_content.Overlay(overlay.Overlay));
                 }
                 catch (Exception error) when (error is System.IO.IOException or System.IO.InvalidDataException or System.Collections.Generic.KeyNotFoundException)
                 {
                     Fail(error.Message);
                 }
                 return Error.Ok;
-            case "menu.results":
+            case ResultsMenu results:
             {
-                // State flag 0xB6 names MENUF's screen; 0xAB below 3 (the opening) shows none of them.
-                int op = args["op"].AsInt32();
-                if (op is >= 10 and <= 12) SetFlag(0xB6, new[] { 6, 4, 5 }[op - 10]);
-                else if (op == 13) SetFlag(0xB6, 1);
-                else if (op == 14 && FlagValue(0xB6) == 1)
+                if (results.RecordTimeTrial && TimeTrials.Count < 8) TimeTrials.Add(Zone * 256 + Map);
+                bool opened = results.ShowResults && OpenResults();
+                if (!opened)
                 {
-                    // A time attack's end records the trial (the score's boss time-trial records, eight at most).
-                    SetFlag(0xB6, 2);
-                    if (TimeTrials.Count < 8) TimeTrials.Add(Zone * 256 + Map);
+                    if (results.Awaited) _events.Complete(receipt);
+                    return Error.Ok;
                 }
-                // A press from before the screen opened is not one it takes.
-                _events.ClearButtons(EventButtons.Circle);
-                bool results = op is not (13 or 15) && FlagValue(0xAB) >= 3 && FlagValue(0xB6) == 0 && OpenResults();
                 int dim = 0;
+                var id = receipt;
                 _events.WaitFor(id, () =>
                 {
-                    if (results && _results!.Showing)
+                    if (_results!.Showing)
                     {
                         _dim.Color = new Color(0, 0, 0, ResultsDim * Math.Min(1, ++dim / 8f));
                         bool circle = _events.IsButtonPressed(EventButtons.Circle);
@@ -1717,75 +1556,12 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                         if (_results.Step(circle)) return false;
                         Gain(_results.Result);
                     }
-                    if (results && _dim.Color.A > 0) { _dim.Color = _dim.Color with { A = Math.Max(0, _dim.Color.A - ResultsDim / 8) }; return false; }
-                    if (op is not (13 or 15)) SetFlag(0xB6, 0);
+                    if (_dim.Color.A > 0) { _dim.Color = _dim.Color with { A = Math.Max(0, _dim.Color.A - ResultsDim / 8) }; return false; }
                     return true;
                 });
                 return Error.Ok;
             }
-            case "actor.collapse":
-                foreach (var falling in Targets(args))
-                {
-                    if (falling.Id == "slot:1") continue;
-                    FieldBattle.Combatant? fighter = null;
-                    Battle?.Combatants.TryGetValue(falling.Id, out fighter);
-                    string set = fighter?.Set ?? "base";
-                    if (args["animate"].AsBool()) falling.Animate($"{set}_{FieldBattle.Death}", 6, once: true);
-                    if (fighter != null) fighter.Dead = true;
-                }
-                return Error.Ok;
-            case "actor.tile_flags":
-            {
-                // Tile x, floor level and tile z, into three flags; a missing actor sets only the first, to 0xff.
-                int flag = args["flag"].AsInt32();
-                var values = Actor(args) is { } placed ? new[] { (int)Mathf.Floor(placed.Position.X / 128), 0, (int)Mathf.Floor(placed.Position.Z / 128) } : new[] { 0xFF };
-                for (int i = 0; i < values.Length; i++) SetFlag(flag + i, values[i]);
-                _events.Complete(id);
-                return Error.Ok;
-            }
-            case "actor.measure":
-            {
-                if (Actor(args) is { } from && Actor(args, "target") is { } to)
-                {
-                    float dx = from.Position.X - to.Position.X, dz = from.Position.Z - to.Position.Z;
-                    int distance = (int)(Mathf.Sqrt(dx * dx + dz * dz) / args["unit"].AsInt32());
-                    int flag = args["flag"].AsInt32();
-                    SetFlag(flag, args["bearing"].AsBool() ? Math.Min(255, distance) : distance);
-                    if (args["bearing"].AsBool()) SetFlag(flag + 1, (int)(Mathf.PosMod(from.FacingToward(to.Position), 4096) / 16));
-                }
-                _events.Complete(id);
-                return Error.Ok;
-            }
-            case "battle.count":
-                SetFlag(0xB1, Battle?.Combatants.Values.Count(c => c.Side == 4) ?? 0);
-                return Error.Ok;
-            case "ability.learn":
-            {
-                int action = args["action"].AsInt32();
-                bool known = Abilities.Contains(action);
-                if (args["learn"].AsBool())
-                {
-                    if (!known)
-                    {
-                        Abilities.Add(action);
-                        Battle?.Assign(Abilities, ChainButtons, DefenseButtons);
-                    }
-                    SetFlag(0xB1, known ? 0 : 1);
-                }
-                else SetFlag(0xB1, known ? 1 : 0);
-                _events.Complete(id);
-                return Error.Ok;
-            }
-            case "timer":
-            {
-                var time = args["time"].AsGodotArray();
-                _timer = !args["running"].AsBool() ? 0 : args["count_up"].AsBool() ? 1 : 2;
-                (_timerHours, _timerMinutes, _timerSeconds, _timerTicks) = _timer == 2 ? (time[0].AsInt32(), time[1].AsInt32(), time[2].AsInt32(), 0) : (0, 0, 0, 0);
-                ShowTimer();
-                _events.Complete(id);
-                return Error.Ok;
-            }
-            case "game.ending":
+            case GameEnding:
             {
                 // The story is over: ENDING.PRG runs over the field (its credits, then its CONGRATULATIONS on the
                 // rank's picture, reckoning the field's record as MENUF does), then the title. The clear counts
@@ -1808,139 +1584,314 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 Screen.AddChild(ending);
                 return Error.Ok;
             }
-            case "timer.hold":
-                // Holds the timer where it stands (its mode kept aside) or lets it run on again.
-                if (args["held"].AsBool()) { if (_timer != 0) { _heldTimer = _timer; _timer = 0; } }
-                else if (_heldTimer != 0) { _timer = _heldTimer; _heldTimer = 0; }
-                _events.Complete(id);
+            default:
+                return Error.Unavailable;
+        }
+    }
+
+    /// <summary>A flow let go of what it waited on (a skip, or the flow ending): the wait is dropped.</summary>
+    void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt)
+    {
+        if (_choice is { } choice && choice.Id == receipt)
+        {
+            foreach (int box in choice.Boxes) Field.SetDialogueShade("box" + box, Colors.White);
+            _choice = null;
+        }
+        Field.CancelDialogueWait(receipt);
+        Field.CancelCommand(receipt);
+    }
+
+    private static Vector3 Retail(GArray point) => new(point[0].AsSingle(), point[1].AsSingle(), point[2].AsSingle());
+
+    /// <summary>
+    /// Resolves an actor reference: a slot names the actor created in it; a character id names the actor created with
+    /// that character, falling back to slot 1 as the retail lookup does.
+    /// </summary>
+    private EventActor? Actor(string reference)
+    {
+        if (Actors.TryGetValue(reference, out var actor)) return actor;
+        if (reference.StartsWith("id:", StringComparison.Ordinal))
+        {
+            foreach (var candidate in Actors.Values)
+                if ("id:" + candidate.Character == reference) return candidate;
+            return Actors.GetValueOrDefault("slot:1");
+        }
+        return null;
+    }
+
+    private Error PresentWorld(in PresentationReceipt receipt, EventWorldCommand command)
+    {
+        switch (command)
+        {
+            case RoomCutaway cutaway:
+                _cutaway = cutaway.Enabled;
                 return Error.Ok;
-            case "hud.show":
-                HudShown = args["visible"].AsBool();
-                Battle?.ShowHud(HudShown);
-                _events.Complete(id);
+            case RoomFirstPerson firstPerson:
+                _hideFirstPerson = firstPerson.Enabled;
                 return Error.Ok;
-            case "actor.weapon_model":
-                // An event puts a weapon model in a character's hand, takes it away (no asset), or gives back its own.
-                foreach (var armed in Targets(args))
-                    if (Battle != null && Battle.Combatants.TryGetValue(armed.Id, out var holder))
-                        Arm(holder, args["own"].AsBool() ? holder.OwnWeapon : args.GetValueOrDefault("asset", "").AsString());
-                Battle?.ShowWeapons();
-                _events.Complete(id);
-                return Error.Ok;
-            case "flag.set":
-                SetFlag(args["flag"].AsInt32(), args["value"].AsInt32());
-                _events.Complete(id);
-                return Error.Ok;
-            case "flag.combine":
+            case PaletteTransform palette:
             {
-                int a = args["flag"].AsInt32(), b = args["other"].AsInt32(), left = FlagValue(a), right = FlagValue(b);
-                switch (args["operation"].AsInt32())
-                {
-                    case 0: SetFlag(a, left + right); break;
-                    case 1: SetFlag(a, left - right); break;
-                    case 2: SetFlag(a, left * right); break;
-                    case 3: if (right != 0) SetFlag(a, left / right); break;
-                    case 4: if (right != 0) SetFlag(a, left % right); break;
-                    case 5: SetFlag(a, left & right); break;
-                    case 6: SetFlag(a, left | right); break;
-                    case 7: SetFlag(a, right); break;
-                    case 8: SetFlag(a, Math.Abs(left - right)); break;
-                    case 9: SetFlag(a, right); SetFlag(b, left); break;
-                }
-                _events.Complete(id);
+                // Retail 70: a colour transform of the room's palettes or of actors' palettes.
+                var delta = new Vector3(palette.Delta.X, palette.Delta.Y, palette.Delta.Z);
+                if (palette.Scope is "room" or "sky") TransformPalette(palette.Scope, palette.Op, delta, palette.Fade);
+                else foreach (var actor in Targets(palette.Actor)) TransformPalette(actor.Id, palette.Op, delta, palette.Fade);
                 return Error.Ok;
             }
-            case "flag.item":
+            case RoomAnimation animation:
+                // A swinging group starts (or swings back), or holds where it is; the other kinds run on their own.
+                foreach (var script in _groupScripts)
+                    if (script.Index == animation.Index)
+                    {
+                        if (animation.Start) { script.Running = true; script.Counter = 0; }
+                        else script.Paused = !script.Paused;
+                    }
+                foreach (var swing in _swings)
+                    if (swing.Index == animation.Index)
+                    {
+                        if (animation.Start) { swing.Running = true; swing.Fresh = true; }
+                        else swing.Paused = !swing.Paused;
+                    }
+                return Error.Ok;
+            case RoomPlatforms platforms:
+                if (platforms.Frozen is bool frozen) _platformsFrozen = frozen;
+                if (platforms.Hold is int hold) _platformHold = hold;
+                return Error.Ok;
+            case RoomPlatform platform:
             {
-                // How many of the item Ashley carries (item 0 always counts as held): a stack's count, or each piece
-                // of equipment that is the item, at most a byte's worth.
-                int item = args["item"].AsInt32(), held = item == 0 ? 1 : Items.GetValueOrDefault(item);
-                foreach (var value in Equipment)
-                    if (value.AsGodotDictionary()["record"].AsGodotDictionary().GetValueOrDefault("id", -1).AsInt32() == item) held++;
-                SetFlag(args["flag"].AsInt32(), Math.Min(255, held));
-                _events.Complete(id);
+                // A platform switched off hides its geometry group.
+                var platforms = Document.GetValueOrDefault("platforms", new GArray()).AsGodotArray();
+                if (platform.Platform >= platforms.Count) return Error.Ok;
+                int group = platforms[platform.Platform].AsGodotDictionary()["group"].AsInt32();
+                if (platform.On) _hiddenGroups.Remove(group); else _hiddenGroups.Add(group);
+                if (platform.Platform < _platforms.Count) _platforms[platform.Platform].Off = !platform.On;
                 return Error.Ok;
             }
-            case "battle.suspend":
-                if (Battle != null)
-                    foreach (var fighter in Battle.Combatants.Values) if (fighter != Battle.Ashley) fighter.Suspended = args["suspended"].AsBool();
+            case RoomGroup group:
+                if (group.Hidden) _hiddenGroups.Add(group.Group);
+                else _hiddenGroups.Remove(group.Group);
                 return Error.Ok;
-            case "actor.face_actor":
-            {
-                if (Actor(args) is not { } turner || Actor(args, "target") is not { } faced) return Error.Ok;
-                var centre = new Vector3(Mathf.Floor(faced.Position.X / 128) * 128 + 64, 0, Mathf.Floor(faced.Position.Z / 128) * 128 + 64);
-                turner.TurnTo(turner.FacingToward(centre), 0, args["speed"].AsSingle());
-                return Error.Ok;
-            }
-            case "room.swap_groups":
+            case RoomSwapGroups swap:
             {
                 // Swaps two geometry groups' state, which carries whether each is hidden.
-                int first = args["first"].AsInt32(), second = args["second"].AsInt32();
-                bool firstHidden = _hiddenGroups.Contains(first), secondHidden = _hiddenGroups.Contains(second);
-                if (secondHidden) _hiddenGroups.Add(first); else _hiddenGroups.Remove(first);
-                if (firstHidden) _hiddenGroups.Add(second); else _hiddenGroups.Remove(second);
+                bool firstHidden = _hiddenGroups.Contains(swap.First), secondHidden = _hiddenGroups.Contains(swap.Second);
+                if (secondHidden) _hiddenGroups.Add(swap.First); else _hiddenGroups.Remove(swap.First);
+                if (firstHidden) _hiddenGroups.Add(swap.Second); else _hiddenGroups.Remove(swap.Second);
                 var groups = Document.GetValueOrDefault("room_groups", new GArray()).AsGodotArray();
-                if (first < groups.Count && second < groups.Count) (groups[first], groups[second]) = (groups[second], groups[first]);
+                if (swap.First < groups.Count && swap.Second < groups.Count) (groups[swap.First], groups[swap.Second]) = (groups[swap.Second], groups[swap.First]);
                 _roomGroups = null;
                 return Error.Ok;
             }
-            case "tile.block":
+            case TileBlock block:
             {
                 // A blocked tile has blocking class 5 (bits 10 to 12 of its attributes); unblocking makes it plain floor.
-                var tile = args["tile"].AsGodotArray();
-                int width = _columns / 4, index = tile[1].AsInt32() * width + tile[0].AsInt32();
-                if (index >= 0 && index < _attributes.Length) _attributes[index] = (_attributes[index] & ~(7L << 10)) | (args["blocked"].AsBool() ? 5L << 10 : 0);
+                int width = _columns / 4, index = block.TileZ * width + block.TileX;
+                if (index >= 0 && index < _attributes.Length) _attributes[index] = (_attributes[index] & ~(7L << 10)) | (block.Blocked ? 5L << 10 : 0);
                 return Error.Ok;
             }
-            case "actor.materialise":
-                if (Actor(args) is { } shown && args["state"].AsInt32() is 1 or 2) Materialise(shown, args["state"].AsInt32() == 2);
+            case WeatherDrift drift:
+                _rain.Drifting = drift.On;
                 return Error.Ok;
-            case "actor.redraw":
+            case WeatherSet weather:
+                _rain.Set(weather.Type, weather.Intensity, weather.Direction, weather.Strength, weather.Frames);
+                return Error.Ok;
+            case EffectPlay play:
+                // The event's effect request replaces the last (0x800CF0E8 copies it into the one request slot).
+                if (_eventEffect is { Armed: true } replaced && _effects.Remove(replaced)) replaced.QueueFree();
+                if (Actor(play.Actor) is { } struck) _eventEffect = PlayEffect(play.Effect, struck, struck, fromOrigin: true);
+                return Error.Ok;
+            case EffectPart part:
+                _eventEffect?.StartPart(part.Part);
+                return Error.Ok;
+            case EffectWait:
+                _events.WaitFor(receipt, () => _effects.TrueForAll(effect => effect.Idle));
+                return Error.Ok;
+            case EffectStop:
+                // Every effect is cleared; the event's request stays loaded, so a later part can still start.
+                foreach (var effect in _effects)
+                    if (effect == _eventEffect && effect.Armed) effect.Clear();
+                    else effect.QueueFree();
+                _effects.RemoveAll(effect => effect != _eventEffect || !effect.Armed);
+                if (_eventEffect is { Armed: false }) _eventEffect = null;
+                return Error.Ok;
+            case SkyShow sky:
+                _skyVisible = sky.Visible;
+                return Error.Ok;
+            case SkyOffset offset:
+                _skyOffset = new Vector2(offset.Offset.X, offset.Offset.Y);
+                return Error.Ok;
+            case SkyParallax parallax:
+                _skyParallax = new Vector2(parallax.Parallax.X, parallax.Parallax.Y);
+                return Error.Ok;
+            default:
+                return Error.Unavailable;
+        }
+    }
+
+    private Error PresentEventActor(in PresentationReceipt receipt, EventActorCommand command)
+    {
+        switch (command)
+        {
+            case ActorSpawn spawn:
+                return Spawn(spawn.Actor, spawn.Character, spawn.TileX, spawn.TileZ, spawn.Virtual);
+            case ActorFlags flags:
+                // Retail 23 (0x800A087C) keeps bit 0 inverted as the actor's hidden bit and bits 1 and 2 as they are: an
+                // actor is drawn with bits 0 and 1 both set. Its second byte, with bit 1 clear, shows (bit 0) or hides
+                // the weapon in the actor's hand: op 23 hands it on as bit 11 of the flags, which the weapon pass reads.
+                foreach (var actor in Targets(flags.Actor))
+                {
+                    actor.Flags = flags.Flags;
+                    actor.Visible = (actor.Flags & 3) == 3;
+                    // Bit 2 (kept at +8 bit 2) lets the actor run its frame: with it clear retail skips its animation
+                    // and motion step (0x800AF064 takes 0x800AEAE8 instead), so it holds where it is (MAP017's knights
+                    // stand through "Now, go!" until 71 lets them turn and go).
+                    if (actor.Player != null) actor.Player.SpeedScale = (actor.Flags & 4) != 0 ? 1 : 0;
+                    // Bit 6 draws its shadow (MAP172's dead man on the floor, 7, has none).
+                    actor.ShadowShown = (actor.Flags & 0x40) != 0;
+                    if ((flags.Weapon & 2) == 0) actor.WeaponOut = (flags.Weapon & 1) != 0;
+                }
+                Battle?.ShowWeapons();
+                return Error.Ok;
+            case ActorsShown shown:
+                // Retail b7 5: bit 0 of every actor's flags but Ashley's (slots 1 to 15), set or cleared.
+                foreach (var actor in Actors.Values)
+                {
+                    if (actor.Id == "slot:0" || actor.Character == 0) continue;
+                    actor.Flags = shown.Shown ? actor.Flags | 1 : actor.Flags & ~1;
+                    actor.Visible = (actor.Flags & 3) == 3;
+                }
+                return Error.Ok;
+            case ActorLook look:
+                foreach (var looking in Targets(look.Actor))
+                {
+                    looking.LookSpeed = look.Speed;
+                    looking.LookPoint = look.Point is { } p ? new Vector3(p.X, p.Y, p.Z) : null;
+                    looking.LookTarget = look.Target is { } target ? Actor(target) : null;
+                }
+                return Error.Ok;
+            case ActorDelete delete:
+                // The retail target list ends at slot 1, so a reference that resolves to slot 1 deletes nothing.
+                foreach (var actor in new List<EventActor>(Targets(delete.Actor)))
+                {
+                    if (actor.Id == "slot:1") continue;
+                    var removed = DeleteActor(actor);
+                    if (removed != Error.Ok) return removed;
+                }
+                return Error.Ok;
+            case ActorAttach attach:
             {
-                // Only when Ashley's weapon was out as the event began; set 0 changes it at once.
-                if (FlagValue(172) == 0 || Player is not { } ashley || Battle == null) { _events.Complete(id); return Error.Ok; }
-                bool drawn = args["drawn"].AsBool();
-                Battle.SetWeapon(ashley.Id, drawn ? 1 : 0);
-                int set = args["set"].AsInt32();
+                if (Actor(attach.Actor) is not { } actor) return Error.Ok;
+                // Its facing carries on, now about the bone.
+                float facing = actor.Facing;
+                actor.Parent = Actor(attach.Target);
+                actor.Facing = facing;
+                actor.ParentBone = attach.Bone;
+                actor.Position = Vector3.Zero;
+                actor.Angles = Vector3.Zero;
+                return Error.Ok;
+            }
+            case ActorTint tint:
+                if (Actor(tint.Actor) is { } tinted) Tint(tinted, new Vector3(tint.Color.X, tint.Color.Y, tint.Color.Z));
+                return Error.Ok;
+            case ActorTrail trail:
+                SetTrail(Actor(trail.Actor), trail.Part, 0, trail.On);
+                return Error.Ok;
+            case ActorCollapse collapse:
+                foreach (var falling in Targets(collapse.Actor))
+                {
+                    if (falling.Id == "slot:1") continue;
+                    FieldBattle.Combatant? fighter = null;
+                    Battle?.Combatants.TryGetValue(falling.Id, out fighter);
+                    string set = fighter?.Set ?? "base";
+                    if (collapse.Animate) falling.Animate($"{set}_{FieldBattle.Death}", 6, once: true);
+                    if (fighter != null) fighter.Dead = true;
+                }
+                return Error.Ok;
+            case ActorTileFlags tileFlags:
+            {
+                // Tile x, floor level and tile z, into three flags; a missing actor sets only the first, to 0xff.
+                var values = Actor(tileFlags.Actor) is { } placed
+                    ? new[] { (int)Mathf.Floor(placed.Position.X / 128), 0, (int)Mathf.Floor(placed.Position.Z / 128) }
+                    : new[] { 0xFF };
+                for (int i = 0; i < values.Length; i++) SetFlag(tileFlags.Flag + i, values[i]);
+                _events.Complete(receipt);
+                return Error.Ok;
+            }
+            case ActorMeasure measure:
+            {
+                if (Actor(measure.Actor) is { } from && Actor(measure.Target) is { } to)
+                {
+                    float dx = from.Position.X - to.Position.X, dz = from.Position.Z - to.Position.Z;
+                    int distance = (int)(Mathf.Sqrt(dx * dx + dz * dz) / measure.Unit);
+                    SetFlag(measure.Flag, measure.Bearing ? Math.Min(255, distance) : distance);
+                    if (measure.Bearing) SetFlag(measure.Flag + 1, (int)(Mathf.PosMod(from.FacingToward(to.Position), 4096) / 16));
+                }
+                _events.Complete(receipt);
+                return Error.Ok;
+            }
+            case ActorWeaponModel weaponModel:
+                // An event puts a weapon model in a character's hand, takes it away (no asset), or gives back its own.
+                foreach (var armed in Targets(weaponModel.Actor))
+                    if (Battle != null && Battle.Combatants.TryGetValue(armed.Id, out var holder))
+                        Arm(holder, weaponModel.Own ? holder.OwnWeapon : weaponModel.Asset);
+                Battle?.ShowWeapons();
+                if (weaponModel.Awaited) _events.Complete(receipt);
+                return Error.Ok;
+            case ActorFaceActor faceActor:
+            {
+                if (Actor(faceActor.Actor) is not { } turner || Actor(faceActor.Target) is not { } faced) return Error.Ok;
+                var centre = new Vector3(Mathf.Floor(faced.Position.X / 128) * 128 + 64, 0, Mathf.Floor(faced.Position.Z / 128) * 128 + 64);
+                turner.TurnTo(turner.FacingToward(centre), 0, faceActor.Speed);
+                return Error.Ok;
+            }
+            case ActorMaterialise materialise:
+                if (Actor(materialise.Actor) is { } materialised && materialise.State is 1 or 2) Materialise(materialised, materialise.State == 2);
+                return Error.Ok;
+            case ActorRedraw redraw:
+            {
+                if (Player is not { } ashley || Battle == null) { _events.Complete(receipt); return Error.Ok; }
+                Battle.SetWeapon(ashley.Id, redraw.Drawn ? 1 : 0);
                 string battleSet = Battle.Ashley?.BattleSet ?? "battle";
-                if (set == 0 || !ashley.Animate($"{battleSet}_{FieldBattle.Draw + (set - 1) * 2 + (drawn ? 0 : 1)}", 10, once: true)) { _events.Complete(id); return Error.Ok; }
-                _events.WaitFor(id, () =>
+                if (redraw.Set == 0 || !ashley.Animate($"{battleSet}_{FieldBattle.Draw + (redraw.Set - 1) * 2 + (redraw.Drawn ? 0 : 1)}", 10, once: true))
+                {
+                    _events.Complete(receipt);
+                    return Error.Ok;
+                }
+                _events.WaitFor(receipt, () =>
                 {
                     if ((ashley.Waiting & EventActor.Animating) != 0) return false;
-                    ashley.Animate((drawn ? battleSet + "_" : "base_") + FieldPlayer.Idle, 6);
+                    ashley.Animate((redraw.Drawn ? battleSet + "_" : "base_") + FieldPlayer.Idle, 6);
                     return true;
                 });
                 return Error.Ok;
             }
-            case "actor.path":
+            case ActorPath path:
             {
-                if (Actor(args) is not { } walker) return Error.Ok;
-                var point = args["position"].AsGodotArray();
-                // Being skipped (BATTLE.PRG [0x800f4c2c] = 2), the actor is put on the point at once, at height 0
-                // (0x800a9d90); otherwise only an actor with an AI record walks there, by its AI's scripted walk
-                // (0x8007cff8), and any other does not move.
-                if (_events.SkipRequested) walker.Position = new Vector3(point[0].AsInt32(), 0, point[1].AsInt32());
-                else Battle?.ScriptedWalk(walker.Id, point[0].AsInt32(), point[1].AsInt32());
+                if (Actor(path.Actor) is not { } walker) return Error.Ok;
+                if (path.Snap) walker.Position = new Vector3(path.X, 0, path.Z);
+                else Battle?.ScriptedWalk(walker.Id, path.X, path.Z);
                 return Error.Ok;
             }
-            case "actor.face_tile":
+            case ActorFaceTile faceTile:
             {
-                if (Actor(args) is not { } turner) return Error.Ok;
-                var tile = args["tile"].AsGodotArray();
-                var centre = new Vector3(tile[0].AsInt32() * 128 + 64, 0, tile[1].AsInt32() * 128 + 64);
-                turner.TurnTo(turner.FacingToward(centre), 0, args["speed"].AsSingle());
+                if (Actor(faceTile.Actor) is not { } turner) return Error.Ok;
+                var centre = new Vector3(faceTile.TileX * 128 + 64, 0, faceTile.TileZ * 128 + 64);
+                turner.TurnTo(turner.FacingToward(centre), 0, faceTile.Speed);
                 return Error.Ok;
             }
-            case "actor.weapon":
-                foreach (var armed in Targets(args)) Battle?.SetWeapon(armed.Id, args["mode"].AsInt32());
+            case ActorWeaponMode weapon:
+                foreach (var armed in Targets(weapon.Actor)) Battle?.SetWeapon(armed.Id, weapon.Mode);
                 if (_control != null && Battle?.Ashley is { } wielder) _control.Set = Battle.Drawn ? wielder.BattleSet : "base";
                 return Error.Ok;
-            case "actor.restore":
-                if (Actor(args) is { } restored && Battle != null && Battle.Combatants.TryGetValue(restored.Id, out var healed)) { healed.Hp = healed.MaxHp; healed.Mp = healed.MaxMp; }
+            case ActorRestore restore:
+                if (Actor(restore.Actor) is { } restored && Battle != null && Battle.Combatants.TryGetValue(restored.Id, out var healed))
+                {
+                    healed.Hp = healed.MaxHp;
+                    healed.Mp = healed.MaxMp;
+                }
                 return Error.Ok;
-            case "actor.defeated":
-                foreach (var fallen in Targets(args))
-                    if (Battle != null && Battle.Combatants.TryGetValue(fallen.Id, out var out_)) out_.Dead = args["defeated"].AsBool() || out_.Hp == 0;
+            case ActorDefeated defeated:
+                foreach (var fallen in Targets(defeated.Actor))
+                    if (Battle != null && Battle.Combatants.TryGetValue(fallen.Id, out var out_)) out_.Dead = defeated.Defeated || out_.Hp == 0;
                 return Error.Ok;
             default:
                 return Error.Unavailable;
@@ -2318,8 +2269,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The ambience a hold stopped, to start again when it is let go.</summary>
     private readonly List<string> _heldAmbience = new();
 
-    private IEnumerable<EventActor> Targets(GDictionary args) => Targets(args["actor"].AsString());
-
     private IEnumerable<EventActor> Targets(string reference)
     {
         if (reference == "all") return Actors.Values;
@@ -2348,24 +2297,21 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>Retail 20: creates an actor from a character's rig. It stays hidden until a flags command shows it.</summary>
-    private Error Spawn(GDictionary args)
+    private Error Spawn(string reference, int character, int tileX, int tileZ, bool virtualActor = false)
     {
-        string reference = args["actor"].AsString();
-        int character = args["character"].AsInt32();
         if (Actors.TryGetValue(reference, out var replaced))
         {
             var deleted = DeleteActor(replaced);
             if (deleted != Error.Ok) return deleted;
         }
-        if (character == 0x7F || args.GetValueOrDefault("virtual", false).AsBool())
+        if (character == 0x7F || virtualActor)
         {
             // BATTLE.PRG 0x80077330 skips model and animation loading for template 0x7f.
             if (Field.Actors.ContainsKey(reference)) Field.RemoveActor(reference);
             var anchor = new Node3D { Name = "Interaction_" + reference.Replace(':', '_') };
             Field.Geometry.AddChild(anchor); Field.Actors[reference] = anchor;
             var target = new EventActor(reference, character, anchor) { Scene = Field, Flags = 1 };
-            var at = args["tile"].AsGodotArray();
-            target.Position = new Vector3(at[0].AsInt32() * 128 + 64, 0, at[1].AsInt32() * 128 + 64);
+            target.Position = new Vector3(tileX * 128 + 64, 0, tileZ * 128 + 64);
             target.Position = target.Position with { Y = FloorHeight(target.Position) };
             Actors[reference] = target;
             return Error.Ok;
@@ -2400,8 +2346,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         // Its head can turn: a modifier on its rig after the animation.
         int head = _content.Character(character).GetValueOrDefault("head_bone", -1).AsInt32();
         if (actor.SkeletonBone(head) is >= 0 and var headIndex) { actor.Head = new HeadTurn { Bone = headIndex }; actor.Skeleton!.AddChild(actor.Head); }
-        var tile = args["tile"].AsGodotArray();
-        actor.Position = new Vector3(tile[0].AsInt32() * 128 + 64, 0, tile[1].AsInt32() * 128 + 64);
+        actor.Position = new Vector3(tileX * 128 + 64, 0, tileZ * 128 + 64);
         actor.Position = actor.Position with { Y = FloorHeight(actor.Position) };
         Tint(actor, Vector3.Zero);
         Actors[reference] = actor;
@@ -2499,7 +2444,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             if (slot >= 10) break;
             string reference = "slot:" + slot;
             bool virtualActor = entry.GetValueOrDefault("virtual", false).AsBool();
-            var result = Spawn(new GDictionary { ["actor"] = reference, ["character"] = entry["character"], ["tile"] = entry["tile"], ["virtual"] = virtualActor });
+            var spawnTile = entry["tile"].AsGodotArray();
+            var result = Spawn(reference, entry["character"].AsInt32(), spawnTile[0].AsInt32(), spawnTile[1].AsInt32(), virtualActor);
             if (result != Error.Ok) return result;
             if (!Actors.TryGetValue(reference, out var actor)) continue;
             actor.Facing = entry["facing"].AsSingle();
@@ -3006,7 +2952,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                         script.Rotation = new Vector3I(Arg(6) & 0xFFF, Arg(8) & 0xFFF, Arg(10) & 0xFFF);
                         break;
                     case 9:
-                        Present(new PresentationReceipt(0, 0, 0, -1), "room.animation", new GDictionary { ["index"] = Arg(0), ["start"] = true }, false);
+                        PresentWorld(new PresentationReceipt(0, 0, 0, -1), new RoomAnimation(Arg(0), true));
                         break;
                     case 6:
                         // A sound from the room's own bank (BATTLE.PRG 0x8009352c, on the room's voice 0x200).
@@ -5383,48 +5329,22 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// sets 4 (0x8007c36c takes only 2 or 4); an action's end and a room's start put it back to 2 (0x8006fc90,
     /// 0x800742c4). The port draws at its own rate; the battle's clocks keep to this one.
     /// </summary>
-    public int FrameStep = 2;
+    public int FrameStep { get => _events.FrameStep; set => _events.FrameStep = value; }
 
-    /// <summary>Whether the HUD shows (58): scenes hide it and bring it back, and the setting carries from room to room.</summary>
     /// <summary>Whether the HUD is drawn (opcode 58). A new game starts with it off, as the field engine clears it; the opening scene turns it on.</summary>
     public bool HudShown { get; private set; }
 
-    /// <summary>
-    /// The puzzle timer (opcode 5a): 0 stopped, 1 counting up, 2 counting down. It counts in sixtieths of a second,
-    /// two a frame of play, then seconds, minutes and hours, and writes them into flags 0xa0 (as hundredths) to
-    /// 0xa3 for scripts to test. A count down that reaches zero tests the room's conditions of type 0x10, once.
-    /// </summary>
-    private int _heldTimer, _timer, _timerTicks, _timerSeconds, _timerMinutes, _timerHours;
-
     private void StepTimer()
     {
-        if (_timer == 0) return;
-        if (_timer == 1)
-        {
-            if ((_timerTicks += 2) >= 60) { _timerTicks -= 60; if (++_timerSeconds >= 60) { _timerSeconds = 0; if (++_timerMinutes >= 60) { _timerMinutes = 0; _timerHours = Math.Min(127, _timerHours + 1); } } }
-        }
-        else if ((_timerTicks -= 2) < 0)
-        {
-            _timerTicks += 60;
-            if (--_timerSeconds < 0) { _timerSeconds = 59; if (--_timerMinutes < 0) { _timerMinutes = 59; if (--_timerHours < 0) (_timerHours, _timerMinutes, _timerSeconds, _timerTicks) = (0, 0, 0, 0); } }
-        }
-        SetFlag(0xA0, _timerTicks * 5 / 3);
-        SetFlag(0xA1, _timerSeconds);
-        SetFlag(0xA2, _timerMinutes);
-        SetFlag(0xA3, _timerHours);
+        bool expired = _events.StepTimer();
         ShowTimer();
-        if (_timer == 2 && _timerTicks == 0 && _timerSeconds == 0 && _timerMinutes == 0 && _timerHours == 0)
-        {
-            _timer = 0;
-            CheckConditions(0x10);
-        }
+        if (expired) CheckConditions(0x10);
     }
 
     private void ShowTimer()
     {
-        // Count-ups time boss battles for the Score's records and are not shown; count-downs are puzzles against the clock.
         if (Battle?.Hud is not { } hud) return;
-        hud.Timer = _timer != 2 ? null : _timerHours > 0 ? (59, 59, 99) : (_timerMinutes, _timerSeconds, _timerTicks * 5 / 3);
+        hud.Timer = _events.CountdownDisplay;
     }
 
     /// <summary>

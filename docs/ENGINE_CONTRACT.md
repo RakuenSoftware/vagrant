@@ -83,6 +83,13 @@ belong to the interpreter. It emits text and controls as portable
 `DialogueText`, with box geometry and timing as typed data. The Godot host
 projects anchors, shapes fonts, displays choices and reports their receipts.
 
+Flag arithmetic (`flag.set`, `flag.combine`), puzzle timer state (`timer`,
+`timer.hold`), frame step (`frame.step`), results-menu flag gates and
+`actor.redraw`/`actor.path` script conditions run inside `EventInterpreter`.
+All remaining actor lifecycle, room, tile, palette, weather, sky, effect and
+field rule commands bind to typed `FieldCommand` records at load time;
+`FieldView` no longer parses `JsonElement` or `GDictionary` event arguments.
+
 The matching wol-engine source revision is
 `cc66d222e3d7ac17feec68340b01d4136790b19f` on `refactor/portable-flow-runtime`.
 Use a locally built SDK from that revision for development. The default build
@@ -136,9 +143,9 @@ They do not need a universal game class or title-specific code inside wol-engine
 1. Move shared title drawing, resource composition and input/device operations
    from the Godot host into engine presentation owners. The title rules and
    timing already live in the portable gameplay library.
-2. Separate authoritative actors, battle rules, movement and event state from
-   `scenes/field` presentation. The field interpreter now owns the event control
-   path. Actor lifecycle and several field rule commands still use host-side adapters.
+2. Separate authoritative actors, battle rules and field movement from
+   `scenes/field` presentation. The field interpreter now owns the entire
+   event control path and emits only typed commands over `IFlowPresentation`.
 3. Move reusable settings, audio output, camera/UI drawing and remaining Godot
    scene composition into engine owners. Keep the choices, layouts and other game
    information in Vagrant as typed data.

@@ -115,6 +115,8 @@ internal static class EventInterpreterContracts
         CheckRoomTransitions();
         CheckAudio();
         CheckDialogue();
+        CheckStateAndRules();
+        CheckWorld();
         Console.WriteLine("EVENT_INTERPRETER_CONTRACTS_OK: source ticks, thread join and restart, flags, skip, cancellation and stale receipts");
     }
 
@@ -275,7 +277,74 @@ internal static class EventInterpreterContracts
         scene.Complete(host.Commands[^1].Receipt);
         scene.Step();
         if (scene.MainActive) throw new InvalidOperationException("Completing the actor wait did not resume the scene.");
-        Console.WriteLine("ACTOR_EVENT_CONTRACTS_OK: typed movement, animation, body, rim, selectors and waits");
+
+        host.Commands.Clear();
+        scene.Flags[172] = 0;
+        scene.Load("actor_lifecycle", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"entry","nodes":{
+              "entry":{"transitions":[{"automatic":true,"commands":[
+                {"type":"actor.spawn","args":{"actor":"slot:2","character":5,"tile":[3,4]}},
+                {"type":"actor.flags","args":{"actor":"slot:2","flags":71,"weapon":1}},
+                {"type":"actors.shown","args":{"shown":false}},
+                {"type":"actor.look","args":{"actor":"slot:2","target":"slot:0","speed":0}},
+                {"type":"actor.attach","args":{"actor":"slot:2","target":"slot:0","bone":6}},
+                {"type":"actor.tint","args":{"actor":"slot:2","color":[16,8,4]}},
+                {"type":"actor.trail","args":{"actor":"slot:2","part":1,"on":true}},
+                {"type":"actor.materialise","args":{"actor":"slot:2","state":2}},
+                {"type":"actor.face_actor","args":{"actor":"slot:2","target":"slot:0","speed":12}},
+                {"type":"actor.face_tile","args":{"actor":"slot:2","tile":[7,9],"speed":-1}},
+                {"type":"actor.path","args":{"actor":"slot:2","position":[256,384]}},
+                {"type":"actor.tile_flags","args":{"actor":"slot:2","flag":40},"await":true},
+                {"type":"actor.measure","args":{"actor":"slot:2","target":"slot:0","unit":64,"flag":44,"bearing":true},"await":true},
+                {"type":"actor.collapse","args":{"actor":"slot:2","animate":true}},
+                {"type":"actor.weapon_model","args":{"actor":"slot:2","own":false,"asset":"weapon_01"}},
+                {"type":"actor.weapon","args":{"actor":"slot:2","mode":1}},
+                {"type":"actor.restore","args":{"actor":"slot:2"}},
+                {"type":"actor.defeated","args":{"actor":"slot:2","defeated":true}},
+                {"type":"actor.delete","args":{"actor":"slot:2"}},
+                {"type":"actor.redraw","args":{"drawn":true,"set":1},"await":true}
+              ],"to":"after_skip"}]},
+              "after_skip":{"transitions":[{"automatic":true,"commands":[
+                {"type":"skip.request","args":{}},
+                {"type":"actor.path","args":{"actor":"slot:0","position":[512,640]}},
+                {"type":"actor.redraw","args":{"drawn":false,"set":2},"await":true}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Start();
+        if (host.Commands.Count != 19 ||
+            host.Commands[0].Command.Field is not ActorSpawn { Actor: "slot:2", Character: 5, TileX: 3, TileZ: 4, Virtual: false } ||
+            host.Commands[1].Command.Field is not ActorFlags { Flags: 71, Weapon: 1 } ||
+            host.Commands[2].Command.Field is not ActorsShown { Shown: false } ||
+            host.Commands[3].Command.Field is not ActorLook { Target: "slot:0", Point: null, Speed: 0x1000 } ||
+            host.Commands[4].Command.Field is not ActorAttach { Target: "slot:0", Bone: 6 } ||
+            host.Commands[5].Command.Field is not ActorTint tint || tint.Color != new Vector3(16, 8, 4) ||
+            host.Commands[6].Command.Field is not ActorTrail { Part: 1, On: true } ||
+            host.Commands[7].Command.Field is not ActorMaterialise { State: 2 } ||
+            host.Commands[8].Command.Field is not ActorFaceActor { Target: "slot:0", Speed: 12 } ||
+            host.Commands[9].Command.Field is not ActorFaceTile { TileX: 7, TileZ: 9, Speed: -1 } ||
+            host.Commands[10].Command.Field is not ActorPath { X: 256, Z: 384, Snap: false } ||
+            host.Commands[11].Command.Field is not ActorTileFlags { Flag: 40, Awaited: true } ||
+            host.Commands[12].Command.Field is not ActorMeasure { Target: "slot:0", Unit: 64, Flag: 44, Bearing: true, Awaited: true } ||
+            host.Commands[13].Command.Field is not ActorCollapse { Animate: true } ||
+            host.Commands[14].Command.Field is not ActorWeaponModel { Own: false, Asset: "weapon_01" } ||
+            host.Commands[15].Command.Field is not ActorWeaponMode { Mode: 1 } ||
+            host.Commands[16].Command.Field is not ActorRestore { Actor: "slot:2" } ||
+            host.Commands[17].Command.Field is not ActorDefeated { Defeated: true } ||
+            host.Commands[18].Command.Field is not ActorDelete { Actor: "slot:2" })
+            throw new InvalidOperationException("Actor lifecycle commands did not bind cleanly or actor.redraw escaped when flag 172 was 0.");
+        scene.Flags[172] = 1;
+        scene.Complete(host.Commands[11].Receipt);
+        scene.Complete(host.Commands[12].Receipt);
+        scene.Step();
+        if (host.Commands.Count != 21 ||
+            host.Commands[19].Command.Field is not ActorPath { X: 512, Z: 640, Snap: true } ||
+            host.Commands[20].Command.Field is not ActorRedraw { Drawn: false, Set: 2, Awaited: true })
+            throw new InvalidOperationException("Skip snap on actor.path or active actor.redraw did not reach the host.");
+        scene.Complete(host.Commands[20].Receipt);
+        scene.Step();
+        if (scene.MainActive) throw new InvalidOperationException("Completing actor.redraw did not finish the scene.");
+        Console.WriteLine("ACTOR_EVENT_CONTRACTS_OK: typed movement, animation, body, rim, lifecycle, selectors and waits");
     }
 
     private static void CheckRoomTransitions()
@@ -437,6 +506,153 @@ internal static class EventInterpreterContracts
         if (scene.Flags[16] != beforeCancel || host.Cancelled.Count != 1 || host.Cancelled[0] != cancelled)
             throw new InvalidOperationException("A cancelled dialogue choice stayed active.");
         Console.WriteLine("DIALOGUE_EVENT_CONTRACTS_OK: typed layout, numbers, controls, button edges and timeouts, choice receipts");
+    }
+
+    private static void CheckStateAndRules()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        scene.Flags[0xAB] = 3;
+        var script = JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start","nodes":{
+              "start":{"transitions":[{"automatic":true,"commands":[
+                {"type":"flag.set","args":{"flag":32,"value":10}},
+                {"type":"flag.set","args":{"flag":33,"value":3}},
+                {"type":"flag.combine","args":{"flag":32,"other":33,"operation":0},"await":true}
+              ],"to":"swap"}]},
+              "swap":{"transitions":[{"automatic":true,"commands":[
+                {"type":"flag.combine","args":{"flag":32,"other":33,"operation":9},"await":true},
+                {"type":"frame.step","args":{"blanks":4}},
+                {"type":"timer","args":{"running":true,"count_up":false,"time":[0,0,1]}},
+                {"type":"timer.hold","args":{"held":true}},
+                {"type":"pad.vibrate","args":{"pattern":1,"envelope":[40,0]}},
+                {"type":"pad.vibrate","args":{"pattern":-1,"envelope":[]}},
+                {"type":"hud.show","args":{"visible":true}},
+                {"type":"flag.item","args":{"item":12,"flag":34},"await":true},
+                {"type":"battle.count","args":{}},
+                {"type":"battle.suspend","args":{"suspended":true}},
+                {"type":"ability.learn","args":{"action":7,"learn":true},"await":true},
+                {"type":"enemies.forget","args":{"zone":9,"map":4}},
+                {"type":"map.entered","args":{"marker":2}},
+                {"type":"map.unvisited","args":{}},
+                {"type":"overlay.load","args":{"overlay":5}},
+                {"type":"menu.results","args":{"op":13},"await":true}
+              ],"to":"trial"}]},
+              "trial":{"transitions":[{"automatic":true,"commands":[
+                {"type":"menu.results","args":{"op":14},"await":true}
+              ],"to":"results"}]},
+              "results":{"transitions":[{"automatic":true,"commands":[
+                {"type":"menu.results","args":{"op":0},"await":true}
+              ],"to":"end"}]},
+              "end":{"transitions":[{"automatic":true,"commands":[
+                {"type":"timer.hold","args":{"held":false}},
+                {"type":"game.ending","args":{}}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray();
+        scene.Load("state", script);
+        scene.Start();
+        if (scene.Flags[32] != 13 || scene.Flags[33] != 3 || host.Commands.Count != 0)
+            throw new InvalidOperationException("Flag set/combine did not stay inside the interpreter.");
+        scene.Step();
+        if (scene.Flags[32] != 3 || scene.Flags[33] != 13 || scene.FrameStep != 4)
+            throw new InvalidOperationException("Flag swap or frame step did not apply.");
+        if (scene.CountdownDisplay != null)
+            throw new InvalidOperationException("Held timer still reported an active countdown.");
+        if (host.Commands[0].Command.Field is not PadVibrate { Envelope: [40, 0] } ||
+            host.Commands[1].Command.Field is not PadVibrate { Envelope: null } ||
+            host.Commands[2].Command.Field is not HudVisibility { Visible: true } ||
+            host.Commands[3].Command.Field is not FlagItemCount { Item: 12, Flag: 34, Awaited: true } ||
+            host.Commands[4].Command.Field is not BattleEnemyCount ||
+            host.Commands[5].Command.Field is not BattleSuspend { Suspended: true } ||
+            host.Commands[6].Command.Field is not AbilityLearn { Action: 7, Learn: true, Awaited: true } ||
+            host.Commands[7].Command.Field is not EnemiesForget { Zone: 9, Map: 4 } ||
+            host.Commands[8].Command.Field is not MapEntered { Marker: 2 } ||
+            host.Commands[9].Command.Field is not MapUnvisited ||
+            host.Commands[10].Command.Field is not OverlayLoad { Overlay: 5 })
+            throw new InvalidOperationException("State/rule commands did not bind to typed records.");
+        if (scene.Flags[0xB6] != 1 || host.Commands.Count != 11)
+            throw new InvalidOperationException("Time-attack start (op 13) did not set flag 0xB6 internally without opening results.");
+        scene.Complete(host.Commands[3].Receipt);
+        scene.Complete(host.Commands[6].Receipt);
+        scene.Step();
+        if (host.Commands.Count != 12 || host.Commands[11].Command.Field is not ResultsMenu { Op: 14, ShowResults: false, RecordTimeTrial: true } || scene.Flags[0xB6] != 2)
+            throw new InvalidOperationException("Time-attack end (op 14) did not request trial recording.");
+        scene.Complete(host.Commands[11].Receipt);
+        scene.Step();
+        if (scene.Flags[0xB6] != 0 || host.Commands.Count != 13 || host.Commands[12].Command.Field is not ResultsMenu { Op: 0, ShowResults: true, RecordTimeTrial: false })
+            throw new InvalidOperationException("Completing op 14 did not clear flag 0xB6 or open the results screen.");
+        scene.Complete(host.Commands[12].Receipt);
+        scene.Step();
+        if (scene.MainActive || host.Commands[^1].Command.Field is not GameEnding)
+            throw new InvalidOperationException("Resuming after results did not unhold the timer and emit GameEnding.");
+        if (scene.CountdownDisplay != (0, 1, 0))
+            throw new InvalidOperationException("Resumed countdown did not preserve its authored time.");
+        bool expired = false;
+        for (int i = 0; i < 30; i++) expired |= scene.StepTimer();
+        if (!expired || scene.CountdownDisplay != null || scene.Flags[0xA1] != 0)
+            throw new InvalidOperationException("Countdown timer did not expire after 30 frames.");
+        scene.BeginRoom(resume: false);
+        if (scene.FrameStep != 2) throw new InvalidOperationException("BeginRoom did not reset FrameStep to 2.");
+        Console.WriteLine("STATE_RULE_EVENT_CONTRACTS_OK: flags, timer, frame step, vibration, HUD, results and game rules");
+    }
+
+    private static void CheckWorld()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        scene.Load("world", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"entry","nodes":{
+              "entry":{"transitions":[{"automatic":true,"commands":[
+                {"type":"room.cutaway","args":{"enabled":true}},
+                {"type":"room.first_person","args":{"enabled":true}},
+                {"type":"room.animation","args":{"index":3,"start":true}},
+                {"type":"room.platforms","args":{"frozen":1}},
+                {"type":"room.platforms","args":{"hold":12}},
+                {"type":"room.platform","args":{"platform":2,"on":false}},
+                {"type":"room.group","args":{"group":5,"hidden":true}},
+                {"type":"room.swap_groups","args":{"first":1,"second":4}},
+                {"type":"tile.block","args":{"tile":[6,7],"blocked":true}},
+                {"type":"palette.transform","args":{"scope":"room","op":2,"delta":[31,0,-31],"fade":10}},
+                {"type":"weather.drift","args":{"on":true}},
+                {"type":"weather.set","args":{"type":1,"intensity":8,"direction":2,"frames":16}},
+                {"type":"sky.show","args":{"visible":true}},
+                {"type":"sky.offset","args":{"x":12,"y":-4}},
+                {"type":"sky.parallax","args":{"x":128,"y":-256}},
+                {"type":"effect.play","args":{"actor":"slot:0","effect":42}},
+                {"type":"effect.part","args":{"part":1}},
+                {"type":"effect.wait","args":{},"await":true},
+                {"type":"effect.stop","args":{}}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Start();
+        if (host.Commands.Count != 19 ||
+            host.Commands.Exists(item => item.Command.Args.ValueKind != JsonValueKind.Undefined) ||
+            host.Commands[0].Command.Field is not RoomCutaway { Enabled: true } ||
+            host.Commands[1].Command.Field is not RoomFirstPerson { Enabled: true } ||
+            host.Commands[2].Command.Field is not RoomAnimation { Index: 3, Start: true } ||
+            host.Commands[3].Command.Field is not RoomPlatforms { Frozen: true, Hold: null } ||
+            host.Commands[4].Command.Field is not RoomPlatforms { Frozen: null, Hold: 12 } ||
+            host.Commands[5].Command.Field is not RoomPlatform { Platform: 2, On: false } ||
+            host.Commands[6].Command.Field is not RoomGroup { Group: 5, Hidden: true } ||
+            host.Commands[7].Command.Field is not RoomSwapGroups { First: 1, Second: 4 } ||
+            host.Commands[8].Command.Field is not TileBlock { TileX: 6, TileZ: 7, Blocked: true } ||
+            host.Commands[9].Command.Field is not PaletteTransform { Scope: "room", Op: 2, Fade: 10 } pal || pal.Delta != new Vector3(1, 0, -1) ||
+            host.Commands[10].Command.Field is not WeatherDrift { On: true } ||
+            host.Commands[11].Command.Field is not WeatherSet { Type: 1, Intensity: 8, Direction: 2, Strength: 1024, Frames: 16 } ||
+            host.Commands[12].Command.Field is not SkyShow { Visible: true } ||
+            host.Commands[13].Command.Field is not SkyOffset skyOff || skyOff.Offset != new Vector2(12, -4) ||
+            host.Commands[14].Command.Field is not SkyParallax skyPar || skyPar.Parallax != new Vector2(128, -256) ||
+            host.Commands[15].Command.Field is not EffectPlay { Actor: "slot:0", Effect: 42 } ||
+            host.Commands[16].Command.Field is not EffectPart { Part: 1 } ||
+            host.Commands[17].Command.Field is not EffectWait { Awaited: true } ||
+            host.Commands[18].Command.Field is not EffectStop)
+            throw new InvalidOperationException("Room, palette, weather, sky or effect commands did not bind cleanly.");
+        scene.Complete(host.Commands[17].Receipt);
+        scene.Step();
+        if (scene.MainActive) throw new InvalidOperationException("Completing effect.wait did not finish the scene.");
+        Console.WriteLine("WORLD_EVENT_CONTRACTS_OK: room, tile, palette, weather, sky and effect commands");
     }
 
     private sealed class Host : IFlowPresentation<EventCommand>
