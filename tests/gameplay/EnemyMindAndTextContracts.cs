@@ -46,6 +46,43 @@ internal static class EnemyMindAndTextContracts
         if (plan.Weight != 96 || !ReferenceEquals(copy.Target, target))
             throw new InvalidOperationException("EnemyPlanEntry.Copy() did not produce an independent copy.");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText token substitution, EnemyMind.Walker cloning and EnemyPlanEntry without Godot");
+        // WrapAngle, SetTwist, AimTurn/StepTurn, Pace.
+        if (EnemyMind.WrapAngle(3000) != -1096 || EnemyMind.WrapAngle(-3000) != 1096 || EnemyMind.Apart((1, 2), (4, 6)) != 25)
+            throw new InvalidOperationException("WrapAngle or Apart mismatch.");
+        mind.Twists = false;
+        mind.SetTwist(1, 10, 20, 40);
+        if (mind.TwistMode != -2) throw new InvalidOperationException("SetTwist modified state when Twists is false.");
+        mind.Twists = true;
+        mind.SetTwist(1, 10, 20, 40);
+        if (mind.TwistMode != 1 || mind.PitchTarget != 10 || mind.TwistTarget != 20 || mind.TwistRate != 40)
+            throw new InvalidOperationException("SetTwist did not update targets when Twists is true.");
+
+        float facing = mind.AimTurn(100, 200, 0, 1);
+        if (facing != 300) throw new InvalidOperationException("Immediate AimTurn (0 frames) mismatch.");
+        facing = mind.AimTurn(0, 1024, 4, 1);
+        for (int i = 0; i < 4; i++) facing = mind.StepTurn(facing);
+        if (facing != 1024 || mind.TurnFrames != 0 || mind.TurnLeft != 0)
+            throw new InvalidOperationException("Multi-frame StepTurn did not reach target facing.");
+
+        mind.FlagsA = 0x10; mind.SpeedA = 12; mind.FlagsB = 0x20; mind.SpeedB = 24;
+        mind.Run = true;
+        if (mind.Pace() != (24, 10)) throw new InvalidOperationException("Flyer Pace(Run=true) mismatch.");
+        mind.Run = false;
+        if (mind.Pace() != (12, 9)) throw new InvalidOperationException("Flyer Pace(Run=false) mismatch.");
+
+        // Detour state machine: DetourExact, 5-start pause, FollowDetour, EndDetour.
+        var detourMind = new EnemyMind { Tile = (2, 2), Goal = (2, 5) };
+        int looks = 0;
+        bool started = detourMind.DetourExact(0, d => d == 2 || d == 6, _ => 0, () => looks++);
+        if (!started || looks != 1 || (detourMind.Detour & 1) == 0 || ((detourMind.Detour >> 1) & 7) != 2)
+            throw new InvalidOperationException("DetourExact did not commit expected side direction.");
+        for (int i = 0; i < 5; i++) detourMind.CommitDetour(detourMind.Detour, 2);
+        if (detourMind.Pause != 120)
+            throw new InvalidOperationException("Five consecutive detour starts on one tile did not trigger 120-frame pause.");
+        detourMind.EndDetour();
+        if ((detourMind.Detour & 1) != 0 || ((detourMind.Detour >> 5) & 0x7F) != 30)
+            throw new InvalidOperationException("EndDetour did not clear active bit and retain 30-frame side hold.");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours) and EnemyPlanEntry without Godot");
     }
 }

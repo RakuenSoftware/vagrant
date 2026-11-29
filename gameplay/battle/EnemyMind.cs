@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+using System;
 using System.Numerics;
 
 namespace Wol.Games.Vagrant.Battle;
@@ -167,5 +168,256 @@ public sealed class EnemyMind
         (r.StepHeight, r.StepReach, r.Routes, r.Detour) = (320, 3, true, 0);
         r.Script = r;
         return r;
+    }
+
+    /// <summary>Squared distance between two tiles in tile units (BATTLE.PRG 0x800e45f4).</summary>
+    public static int Apart((int X, int Z) a, (int X, int Z) b) =>
+        (a.X - b.X) * (a.X - b.X) + (a.Z - b.Z) * (a.Z - b.Z);
+
+    /// <summary>Angle difference wrapped to [-2048, 2048] (BATTLE.PRG 0x800a9eb4, 0x800aa850).</summary>
+    public static int WrapAngle(int d)
+    {
+        d = (short)d;
+        if (d > 2048) d -= 4096;
+        if (d < -2048) d += 4096;
+        return d;
+    }
+
+    /// <summary>Sets upper-body twist target and rate if the model supports twisting (0x8009fc60).</summary>
+    public void SetTwist(int mode, int pitch, int twist, int rate)
+    {
+        if (!Twists) return;
+        (TwistMode, PitchTarget, TwistTarget, TwistRate) = (mode, pitch, twist, rate);
+    }
+
+    /// <summary>
+    /// Arms a body turn (BATTLE.PRG 0x800aa984) and returns the new facing (changed immediately when frames == 0).
+    /// </summary>
+    public float AimTurn(float currentFacing, int delta, int frames, int rate)
+    {
+        TurnLeft = delta;
+        if (frames == -1)
+        {
+            long p = (long)Math.Abs(delta) * rate;
+            frames = (int)(p >> 12) + ((p & 0xFFF) != 0 ? 1 : 0);
+        }
+        TurnFrames = frames;
+        if (frames != 0) return currentFacing;
+        int v = (short)((int)MathF.Round(currentFacing) + delta);
+        int rem = v - v / 4096 * 4096;
+        return rem < 0 ? rem + 4096 : rem;
+    }
+
+    /// <summary>Advances a body turn by one frame (BATTLE.PRG 0x800b002c) and returns the new facing.</summary>
+    public float StepTurn(float currentFacing)
+    {
+        if (TurnFrames == 0) return currentFacing;
+        int step = (short)TurnLeft / TurnFrames;
+        TurnLeft -= step;
+        TurnFrames--;
+        return ((int)MathF.Round(currentFacing) + step) & 0xFFF;
+    }
+
+    /// <summary>Flyer speed and command code from movement profiles (BATTLE.PRG 0x800e4764).</summary>
+    public (int Speed, int Code)? Pace()
+    {
+        if (Run)
+        {
+            if ((FlagsA & 0x20) != 0) return (SpeedA, 10);
+            if ((FlagsB & 0x20) != 0) return (SpeedB, 10);
+            if ((FlagsA & 0x10) != 0) return (SpeedA, 9);
+            if ((FlagsB & 0x10) != 0) return (SpeedB, 9);
+            return null;
+        }
+        if ((FlagsA & 0x10) != 0) return (SpeedA, 9);
+        if ((FlagsB & 0x10) != 0) return (SpeedB, 9);
+        if ((FlagsA & 0x20) != 0) return (SpeedA, 10);
+        if ((FlagsB & 0x20) != 0) return (SpeedB, 10);
+        return null;
+    }
+
+    /// <summary>The side a detour keeps (bit 4): +1 or -1.</summary>
+    public static int DetourSide(uint w) => (w & 0x10) != 0 ? 1 : -1;
+
+    /// <summary>Free cardinals bitmask (BATTLE.PRG 0x800e3d5c): 0 as bit 3, 2 as 2, 4 as 1, 6 as 0.</summary>
+    public static int Around(Func<int, bool> isFree) =>
+        (isFree(0) ? 8 : 0) | (isFree(2) ? 4 : 0) | (isFree(4) ? 2 : 0) | (isFree(6) ? 1 : 0);
+
+    /// <summary>Begins a detour (BATTLE.PRG 0x800e3ddc).</summary>
+    public uint BeginDetour(Func<int, bool> isFree, Func<int, int> roll, Action onLook)
+    {
+        DetourRun = Run;
+        uint w = Detour;
+        if ((w >> 5 & 0x7F) == 0 || (w & 0x10000) != 0 || Away)
+        {
+            w &= ~0x10000u;
+            w = w & ~0x10u | (uint)roll(2) << 4;
+            onLook();
+        }
+        w &= 0xFFC30FFF;
+        return w | (uint)Around(isFree) << 18;
+    }
+
+    /// <summary>Commits a detour direction (BATTLE.PRG 0x800e3cdc); 5 consecutive starts on one tile pauses 120 frames.</summary>
+    public uint CommitDetour(uint w, int d)
+    {
+        DetourStarts = Tile == DetourTile ? DetourStarts + 1 : 0;
+        if (DetourStarts >= 5) { Pause = 120; DetourStarts = 0; }
+        DetourTile = Tile;
+        LeapHold = 0;
+        return w & ~0xFEEu | (uint)(d & 7) << 1 | 126u << 5;
+    }
+
+    /// <summary>Lays the crossing line for a one-way detour (row or column one past toward goal).</summary>
+    public void LayDetour(uint w, int way)
+    {
+        int x = 0, z = 0;
+        if ((way & 2) != 0) z = Tile.Z + (Tile.Z < Goal.Z ? 1 : 0);
+        else x = Tile.X + (Tile.X < Goal.X ? 1 : 0);
+        Detour = w & 0x3FFFFF | (uint)((x | z << 5) & 0x3FF) << 22 | 1;
+    }
+
+    /// <summary>Ends a detour (BATTLE.PRG 0x800e4bb8), keeping 30 frames so its side holds.</summary>
+    public void EndDetour() => Detour = Detour & ~0x0FE1u | 0x3C0;
+
+    /// <summary>Starts a detour when both cardinals about the heading are blocked (BATTLE.PRG 0x800e3eac).</summary>
+    public bool DetourBoth(int c1, int c0, Func<int, bool> isFree, Func<int, int> roll, Action onLook)
+    {
+        uint w = BeginDetour(isFree, roll, onLook);
+        int t = 2 * DetourSide(w), d = ((c1 + t) & 7) == c0 ? c0 + t : c0 + 4;
+        if (!isFree(d & 7))
+        {
+            d = (int)(w >> 1 & 7) + t;
+            if (!isFree(d & 7)) { Detour = w; return false; }
+        }
+        w = CommitDetour(w, d);
+        int z = Tile.Z != Goal.Z ? Tile.Z + (Tile.Z < Goal.Z ? 1 : 0) : 0;
+        int x = Tile.X != Goal.X ? Tile.X + (Tile.X < Goal.X ? 1 : 0) : 0;
+        Detour = w & 0x3FFFFF | (uint)z << 27 | (uint)x << 22 | 1;
+        return true;
+    }
+
+    /// <summary>Starts a detour when one cardinal is free (BATTLE.PRG 0x800e3ff4).</summary>
+    public bool DetourOne(int d, int side, Func<int, bool> isFree, Func<int, int> roll, Action onLook)
+    {
+        uint w = BeginDetour(isFree, roll, onLook);
+        int s = DetourSide(w), way = d;
+        if (s != side)
+        {
+            way = (d + 4) & 7;
+            if (!isFree(way))
+            {
+                way = (way - 2 * s) & 7;
+                if (!isFree(way)) { Detour = w; return false; }
+            }
+        }
+        LayDetour(CommitDetour(w, way), way);
+        return true;
+    }
+
+    /// <summary>Starts a detour when an exact cardinal heading is blocked (BATTLE.PRG 0x800e40f0).</summary>
+    public bool DetourExact(int cardinal, Func<int, bool> isFree, Func<int, int> roll, Action onLook)
+    {
+        uint w = BeginDetour(isFree, roll, onLook);
+        int s = DetourSide(w), way = (cardinal - 2 * s) & 7;
+        if (!isFree(way))
+        {
+            way = (way + 4) & 7;
+            if (!isFree(way))
+            {
+                way = (cardinal + 4) & 7;
+                if (!isFree(way)) { Detour = w; return false; }
+            }
+        }
+        LayDetour(CommitDetour(w, way), way);
+        return true;
+    }
+
+    /// <summary>
+    /// Follows an active detour (BATTLE.PRG 0x800e2f5c): returns 5 to step along direction, 14 to leap, or -1 when ended.
+    /// </summary>
+    public int FollowDetour(
+        int k,
+        int posX,
+        int posZ,
+        BattleNavGrid nav,
+        Func<int, bool> isFree,
+        Func<int, EnemyMind?> aheadMind,
+        Func<(int X, int Z), (int X, int Z), int, int> legal,
+        Func<(int X, int Z), int> tileFree,
+        Func<int, int> roll)
+    {
+        uint w = Detour;
+        Nearer = false;
+        Run = DetourRun;
+        if ((w >> 5 & 0x7F) == 0) { Detour = w; return -1; }
+        int d = (int)(w >> 1 & 7), s = DetourSide(w), wall = (d - 2 * s) & 7;
+        if (aheadMind(wall) is { } other && (other.Moves & 0x30) == 0 && other.Pause == 0) other.Pause = roll(4) + 4;
+        if (!Away && (w & 0x20000) == 0 && !isFree(d))
+        {
+            var n = BattleNavGrid.Step(Tile, d);
+            if (legal(Tile, n, d) == 0 || tileFree(n) <= 0)
+            {
+                w |= 0x20000;
+                w ^= 0x10;
+                w &= 0xFFFF0FFF;
+                d = (d + 4) & 7;
+                w = w & ~0xEu | (uint)d << 1;
+                s = DetourSide(w);
+            }
+        }
+        int lx = (int)(w >> 15 & 0xF80), lz = (int)(w >> 27) << 7;
+        int x = (short)posX, z = (short)posZ, gx = Goal.X * 128 + 64, gz = Goal.Z * 128 + 64;
+        if (!Away)
+        {
+            var side = BattleNavGrid.Step(Tile, wall);
+            if ((nav.Cell(side) >> k & 1) != 0 || !nav.InBounds(side))
+            {
+                FaceLatch = false;
+                Searching = false;
+                Detour = w | 0x10000;
+                return -1;
+            }
+            if (lz > 0 && (gz < lz && z < lz || lz < gz && lz < z)) { Detour = w; return -1; }
+            if (lx > 0 && (gx < lx && x < lx || lx < gx && lx < x)) { Detour = w; return -1; }
+        }
+        else
+        {
+            if (lz > 0 && (lz < gz && z < lz || gz < lz && lz < z)) { Detour = w; return -1; }
+            if (lx > 0 && (lx < gx && x < lx || gx < lx && lx < x)) { Detour = w; return -1; }
+        }
+        int free = Around(isFree);
+        if (free == (int)(w >> 18 & 15)) { Detour = w; return 5; }
+        w = w & 0xFFC3FFFF | (uint)free << 18;
+        s = DetourSide(w);
+        if (isFree((d - 3 * s) & 7) && isFree((d - 2 * s) & 7))
+        {
+            if ((Moves & 0x30) == 0 && Pause == 0) Pause = roll(4) + 4;
+            Detour = w | 0x10000;
+            return -1;
+        }
+        uint taken = ((w >> 12) | 1u << (int)(w >> 2 & 3)) & 15;
+        w = w & 0xFFFF0FFF | taken << 12;
+        if (taken == 15) { Detour = w | 0x10000; return -1; }
+        int way = (d - 2 * s) & 7;
+        for (int i = 0; i < 4; i++, way = (way + 2 * s) & 7)
+        {
+            if (isFree(way))
+            {
+                if (way != d) w |= 0x20000;
+                Detour = w & ~0xEu | (uint)way << 1;
+                return 5;
+            }
+            var n = BattleNavGrid.Step(Tile, way);
+            if (legal(Tile, n, way) != 0 && tileFree(n) > 0)
+            {
+                LeapTile = n;
+                if (way != d) w |= 0x20000;
+                Detour = w & ~0xEu | (uint)way << 1;
+                return 14;
+            }
+        }
+        Detour = w;
+        return -1;
     }
 }

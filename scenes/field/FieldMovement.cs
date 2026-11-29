@@ -283,7 +283,7 @@ public sealed partial class FieldBattle
     }
 
     /// <summary>The squared distance between two tiles in tiles (BATTLE.PRG 0x800e45f4).</summary>
-    private static int Apart((int X, int Z) a, (int X, int Z) b) => (a.X - b.X) * (a.X - b.X) + (a.Z - b.Z) * (a.Z - b.Z);
+    private static int Apart((int X, int Z) a, (int X, int Z) b) => Mind.Apart(a, b);
 
     /// <summary>
     /// A leap across a drop ahead (BATTLE.PRG 0x800e49d8), in a room with walls: where the tile ahead is lower than its
@@ -501,208 +501,28 @@ public sealed partial class FieldBattle
         return looking;
     }
 
-    /// <summary>
-    /// Begins a detour (BATTLE.PRG 0x800e3ddc): its run kept; on its first, after one that ended, or moving away, a side
-    /// at random and a look about (8 in 128); the cardinals taken forgotten and the free ones noted.
-    /// </summary>
-    private uint Begin(Combatant c, bool flyer)
-    {
-        var m = c.Mind!;
-        m.DetourRun = m.Run;
-        uint w = m.Detour;
-        if ((w >> 5 & 0x7F) == 0 || (w & 0x10000) != 0 || m.Away)
-        {
-            w &= ~0x10000u;
-            w = w & ~0x10u | (uint)Roll(2) << 4;
-            Look(c, 8, 1);
-        }
-        w &= 0xFFC30FFF;
-        return w | (uint)Around(c, flyer) << 18;
-    }
+    private bool Both(Combatant c, int c1, int c0, bool flyer) =>
+        c.Mind!.DetourBoth(c1, c0, d => Free(c, d, flyer), Roll, () => Look(c, 8, 1));
 
-    /// <summary>The free cardinals (BATTLE.PRG 0x800e3d5c): 0 as bit 3, 2 as 2, 4 as 1, 6 as 0.</summary>
-    private int Around(Combatant c, bool flyer) =>
-        (Free(c, 0, flyer) ? 8 : 0) | (Free(c, 2, flyer) ? 4 : 0) | (Free(c, 4, flyer) ? 2 : 0) | (Free(c, 6, flyer) ? 1 : 0);
+    private bool One(Combatant c, int d, int side, bool flyer) =>
+        c.Mind!.DetourOne(d, side, dir => Free(c, dir, flyer), Roll, () => Look(c, 8, 1));
 
-    /// <summary>
-    /// Commits a detour's direction (BATTLE.PRG 0x800e3cdc): five begun on one tile in a row make it wait 120 frames;
-    /// its leap search starts again; it lasts 126 frames.
-    /// </summary>
-    private static uint Commit(Mind m, uint w, int d)
-    {
-        m.DetourStarts = m.Tile == m.DetourTile ? m.DetourStarts + 1 : 0;
-        if (m.DetourStarts >= 5) { m.Pause = 120; m.DetourStarts = 0; }
-        m.DetourTile = m.Tile;
-        m.LeapHold = 0;
-        return w & ~0xFEEu | (uint)(d & 7) << 1 | 126u << 5;
-    }
+    private bool Exact(Combatant c, int cardinal, bool flyer) =>
+        c.Mind!.DetourExact(cardinal, d => Free(c, d, flyer), Roll, () => Look(c, 8, 1));
 
-    /// <summary>The side a detour keeps (bit 4): +1 or -1.</summary>
-    private static int Side(uint w) => (w & 0x10) != 0 ? 1 : -1;
+    private static void EndDetour(Mind m) => m.EndDetour();
 
-    /// <summary>
-    /// A detour where both cardinals about the heading are blocked (BATTLE.PRG 0x800e3eac): the cardinal outside them
-    /// on its side, else its old direction turned that way (retail's stale direction, kept); the lines it must cross
-    /// are its row and column, one past toward the goal.
-    /// </summary>
-    private bool Both(Combatant c, int c1, int c0, bool flyer)
-    {
-        var m = c.Mind!;
-        uint w = Begin(c, flyer);
-        int t = 2 * Side(w), d = ((c1 + t) & 7) == c0 ? c0 + t : c0 + 4;
-        if (!Free(c, d & 7, flyer))
-        {
-            d = (int)(w >> 1 & 7) + t;
-            if (!Free(c, d & 7, flyer)) { m.Detour = w; return false; }
-        }
-        w = Commit(m, w, d);
-        int z = m.Tile.Z != m.Goal.Z ? m.Tile.Z + (m.Tile.Z < m.Goal.Z ? 1 : 0) : 0, x = m.Tile.X != m.Goal.X ? m.Tile.X + (m.Tile.X < m.Goal.X ? 1 : 0) : 0;
-        m.Detour = w & 0x3FFFFF | (uint)z << 27 | (uint)x << 22 | 1;
-        return true;
-    }
-
-    /// <summary>
-    /// A detour where one cardinal is free (BATTLE.PRG 0x800e3ff4): along it when its side is the free one's, else the
-    /// way back, else that turned toward its side; one line, across its way.
-    /// </summary>
-    private bool One(Combatant c, int d, int side, bool flyer)
-    {
-        var m = c.Mind!;
-        uint w = Begin(c, flyer);
-        int s = Side(w), way = d;
-        if (s != side)
-        {
-            way = (d + 4) & 7;
-            if (!Free(c, way, flyer))
-            {
-                way = (way - 2 * s) & 7;
-                if (!Free(c, way, flyer)) { m.Detour = w; return false; }
-            }
-        }
-        Lay(m, Commit(m, w, way), way);
-        return true;
-    }
-
-    /// <summary>
-    /// A detour where the heading is an exact cardinal, blocked (BATTLE.PRG 0x800e40f0): the cardinal against its
-    /// side, else the one opposite that, else the way back; one line, across its way.
-    /// </summary>
-    private bool Exact(Combatant c, int cardinal, bool flyer)
-    {
-        var m = c.Mind!;
-        uint w = Begin(c, flyer);
-        int s = Side(w), way = (cardinal - 2 * s) & 7;
-        if (!Free(c, way, flyer))
-        {
-            way = (way + 4) & 7;
-            if (!Free(c, way, flyer))
-            {
-                way = (cardinal + 4) & 7;
-                if (!Free(c, way, flyer)) { m.Detour = w; return false; }
-            }
-        }
-        Lay(m, Commit(m, w, way), way);
-        return true;
-    }
-
-    /// <summary>The line a one-way detour must cross: its row (moving in x) or column, one past toward the goal.</summary>
-    private static void Lay(Mind m, uint w, int way)
-    {
-        int x = 0, z = 0;
-        if ((way & 2) != 0) z = m.Tile.Z + (m.Tile.Z < m.Goal.Z ? 1 : 0);
-        else x = m.Tile.X + (m.Tile.X < m.Goal.X ? 1 : 0);
-        m.Detour = w & 0x3FFFFF | (uint)((x | z << 5) & 0x3FF) << 22 | 1;
-    }
-
-    /// <summary>Ends a detour (BATTLE.PRG 0x800e4bb8): not under way and its life gone, 30 frames kept so its side holds.</summary>
-    private static void EndDetour(Mind m) => m.Detour = m.Detour & ~0x0FE1u | 0x3C0;
-
-    /// <summary>
-    /// Follows a detour (BATTLE.PRG 0x800e2f5c): 5 to step on along its direction, 14 to leap, -1 when it ends. An
-    /// actor in the wall's side, idle, stands 4 to 7 frames; not moving away, a blocked way that cannot be stepped or
-    /// stood on turns it back once, the other side; it ends where the wall's side is a wall marked K or past the
-    /// bounds (its chase latches cleared), once across its lines, after 126 frames, where the wall ends (it stands 4
-    /// to 7 frames), or once it has gone all four ways; else, the free ways changed, it turns to the first free of the
-    /// way into the wall, its own and the way from it, or leaps where it may.
-    /// </summary>
-    private int Follow(Combatant c, bool flyer, int k)
-    {
-        var m = c.Mind!;
-        uint w = m.Detour;
-        m.Nearer = false;
-        m.Run = m.DetourRun;
-        if ((w >> 5 & 0x7F) == 0) { m.Detour = w; return -1; }
-        int d = (int)(w >> 1 & 7), s = Side(w), wall = (d - 2 * s) & 7;
-        int ahead = Ahead(c, wall);
-        if (ahead != 0 && At(ahead - 1)?.Mind is { } other && (other.Moves & 0x30) == 0 && other.Pause == 0) other.Pause = Roll(4) + 4;
-        if (!m.Away && (w & 0x20000) == 0 && !Free(c, d, flyer))
-        {
-            var n = Step(m.Tile, d);
-            if (Legal(c, m.Tile, n, d) == 0 || TileFree(c, n) <= 0)
-            {
-                w |= 0x20000;
-                w ^= 0x10;
-                w &= 0xFFFF0FFF;
-                d = (d + 4) & 7;
-                w = w & ~0xEu | (uint)d << 1;
-                s = Side(w);
-            }
-        }
-        int lx = (int)(w >> 15 & 0xF80), lz = (int)(w >> 27) << 7;
-        var p = c.Actor.Position;
-        int x = (short)(int)p.X, z = (short)(int)p.Z, gx = m.Goal.X * 128 + 64, gz = m.Goal.Z * 128 + 64;
-        if (!m.Away)
-        {
-            var side = Step(m.Tile, wall);
-            if ((Cell(side) >> k & 1) != 0 || !_nav.InBounds(side))
-            {
-                m.FaceLatch = false;
-                m.Searching = false;
-                m.Detour = w | 0x10000;
-                return -1;
-            }
-            if (lz > 0 && (gz < lz && z < lz || lz < gz && lz < z)) { m.Detour = w; return -1; }
-            if (lx > 0 && (gx < lx && x < lx || lx < gx && lx < x)) { m.Detour = w; return -1; }
-        }
-        else
-        {
-            if (lz > 0 && (lz < gz && z < lz || gz < lz && lz < z)) { m.Detour = w; return -1; }
-            if (lx > 0 && (lx < gx && x < lx || gx < lx && lx < x)) { m.Detour = w; return -1; }
-        }
-        int free = Around(c, flyer);
-        if (free == (int)(w >> 18 & 15)) { m.Detour = w; return 5; }
-        w = w & 0xFFC3FFFF | (uint)free << 18;
-        s = Side(w);
-        if (Free(c, (d - 3 * s) & 7, flyer) && Free(c, (d - 2 * s) & 7, flyer))
-        {
-            if ((m.Moves & 0x30) == 0 && m.Pause == 0) m.Pause = Roll(4) + 4;
-            m.Detour = w | 0x10000;
-            return -1;
-        }
-        uint taken = ((w >> 12) | 1u << (int)(w >> 2 & 3)) & 15;
-        w = w & 0xFFFF0FFF | taken << 12;
-        if (taken == 15) { m.Detour = w | 0x10000; return -1; }
-        int way = (d - 2 * s) & 7;
-        for (int i = 0; i < 4; i++, way = (way + 2 * s) & 7)
-        {
-            if (Free(c, way, flyer))
-            {
-                if (way != d) w |= 0x20000;
-                m.Detour = w & ~0xEu | (uint)way << 1;
-                return 5;
-            }
-            var n = Step(m.Tile, way);
-            if (Legal(c, m.Tile, n, way) != 0 && TileFree(c, n) > 0)
-            {
-                m.LeapTile = n;
-                if (way != d) w |= 0x20000;
-                m.Detour = w & ~0xEu | (uint)way << 1;
-                return 14;
-            }
-        }
-        m.Detour = w;
-        return -1;
-    }
+    private int Follow(Combatant c, bool flyer, int k) =>
+        c.Mind!.FollowDetour(
+            k,
+            (int)c.Actor.Position.X,
+            (int)c.Actor.Position.Z,
+            _nav,
+            d => Free(c, d, flyer),
+            wall => Ahead(c, wall) is var a && a != 0 ? At(a - 1)?.Mind : null,
+            (from, to, d) => Legal(c, from, to, d),
+            t => TileFree(c, t),
+            Roll);
 
     /// <summary>
     /// Gives an enemy's body a command (BATTLE.PRG 0x800deefc, by its table at 0x800f16f8): 0 stand, 5 step along a
@@ -823,22 +643,7 @@ public sealed partial class FieldBattle
     /// whose two profile flag bytes (fixed as its AI record is made, 0x800e6350) hold 0x30 between them (0x800e6828),
     /// so one of the four always answers and the null is never returned.
     /// </summary>
-    private static (int Speed, int Code)? Pace(Mind m)
-    {
-        if (m.Run)
-        {
-            if ((m.FlagsA & 0x20) != 0) return (m.SpeedA, 10);
-            if ((m.FlagsB & 0x20) != 0) return (m.SpeedB, 10);
-            if ((m.FlagsA & 0x10) != 0) return (m.SpeedA, 9);
-            if ((m.FlagsB & 0x10) != 0) return (m.SpeedB, 9);
-            return null;
-        }
-        if ((m.FlagsA & 0x10) != 0) return (m.SpeedA, 9);
-        if ((m.FlagsB & 0x10) != 0) return (m.SpeedB, 9);
-        if ((m.FlagsA & 0x20) != 0) return (m.SpeedA, 10);
-        if ((m.FlagsB & 0x20) != 0) return (m.SpeedB, 10);
-        return null;
-    }
+    private static (int Speed, int Code)? Pace(Mind m) => m.Pace();
 
     /// <summary>The highest floor of the free steps about a heading (BATTLE.PRG 0x800e0850): one on a cardinal, else three; 0 at the lowest.</summary>
     private int StepFloor(Combatant c, int h)
@@ -1460,51 +1265,12 @@ public sealed partial class FieldBattle
         return false;
     }
 
-    /// <summary>The upper body's mode, values and rate set (BATTLE.PRG 0x8009fc60), which does nothing for a model without a twist; a rate of 0 or below keeps 30 (20 for one over 128 wide) only where retail passes -1.</summary>
-    private static void Twist(Mind m, int mode, int pitch, int twist, int rate)
-    {
-        if (!m.Twists) return;
-        (m.TwistMode, m.PitchTarget, m.TwistTarget, m.TwistRate) = (mode, pitch, twist, rate);
-    }
-
-    /// <summary>An angle difference wrapped as BATTLE.PRG's turns take it (0x800a9eb4, 0x800aa850): from -2048 to 2048.</summary>
-    private static int Wrap(int d)
-    {
-        d = (short)d;
-        if (d > 2048) d -= 4096;
-        if (d < -2048) d += 4096;
-        return d;
-    }
-
-    /// <summary>
-    /// Arms the body's turn (BATTLE.PRG 0x800aa984): the angle left, and over the frames given, or with -1 over
-    /// ceil(|angle| * rate / 4096) frames (the rate R of 0x800a9eb4); 0 frames turns it at once.
-    /// </summary>
-    private static void AimTurn(Combatant enemy, int delta, int frames, int rate)
-    {
-        var m = enemy.Mind!;
-        m.TurnLeft = delta;
-        if (frames == -1)
-        {
-            long p = (long)Math.Abs(delta) * rate;
-            frames = (int)(p >> 12) + ((p & 0xFFF) != 0 ? 1 : 0);
-        }
-        m.TurnFrames = frames;
-        if (frames != 0) return;
-        int v = (short)((int)MathF.Round(enemy.Actor.Facing) + delta);
-        enemy.Actor.Facing = Mathf.PosMod(v - v / 4096 * 4096, 4096);
-    }
-
-    /// <summary>A frame of the body's turn (BATTLE.PRG 0x800b002c): a share of the angle left, truncated, so the last frame takes the rest.</summary>
-    private static void StepTurn(Combatant enemy)
-    {
-        var m = enemy.Mind!;
-        if (m.TurnFrames == 0) return;
-        int step = (short)m.TurnLeft / m.TurnFrames;
-        enemy.Actor.Facing = ((int)MathF.Round(enemy.Actor.Facing) + step) & 0xFFF;
-        m.TurnLeft -= step;
-        m.TurnFrames--;
-    }
+    private static void Twist(Mind m, int mode, int pitch, int twist, int rate) => m.SetTwist(mode, pitch, twist, rate);
+    private static int Wrap(int d) => Mind.WrapAngle(d);
+    private static void AimTurn(Combatant enemy, int delta, int frames, int rate) =>
+        enemy.Actor.Facing = enemy.Mind!.AimTurn(enemy.Actor.Facing, delta, frames, rate);
+    private static void StepTurn(Combatant enemy) =>
+        enemy.Actor.Facing = enemy.Mind!.StepTurn(enemy.Actor.Facing);
 
     /// <summary>
     /// The turn in place's animation (BATTLE.PRG 0x800a249c), not aloft and not when already facing the angle: the
