@@ -71,6 +71,38 @@ internal static class WorkshopRulesContracts
             || WorkshopRules.TeleportCost(4, 1, new[] { 2, 3, 5, 7, 11 }) != 15 + 3 + 5 + 7)
             throw new InvalidOperationException("TeleportCost mismatch.");
 
-        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing, grip/material/teleport rules and MAINMENU ranking without Godot");
+        // WorkshopMenuState (MENU12/MENUC) stage transitions.
+        var wm = new WorkshopMenuState();
+        wm.Open();
+        if (wm.Stage != 0 || !WorkshopMenuState.IsWorkshopOnly(WorkshopMenuState.Assemble) || WorkshopMenuState.IsWorkshopOnly(WorkshopMenuState.Rename))
+            throw new InvalidOperationException("WorkshopMenuState.Open / IsWorkshopOnly mismatch.");
+        // Repair flow: stage 0 -> 4 -> 5 (RepairAll) -> 0.
+        wm.Cursor = WorkshopMenuState.Repair;
+        wm.Step(a => a == "ps_circle", 0, 6, _ => false, false, false, 0, false, "", () => 0);
+        if (wm.Stage != 4) throw new InvalidOperationException("WorkshopMenuState did not enter Repair confirm stage 4.");
+        var rep = wm.Step(a => a == "ps_circle", 0, 2, _ => false, false, false, 0, false, "", () => 0);
+        if (rep.Event != WorkshopEvent.RepairAll || !rep.RepairSound || wm.Stage != 5)
+            throw new InvalidOperationException("WorkshopMenuState did not trigger RepairAll -> stage 5.");
+        wm.Step(a => a == "ps_circle", 0, 1, _ => false, false, false, 0, false, "", () => 0);
+        if (wm.Stage != 0 || wm.Cursor != WorkshopMenuState.Repair)
+            throw new InvalidOperationException("WorkshopMenuState stage 5 dismiss did not return to Repair.");
+        // Assemble flow: stage 0 -> 10 -> 11 (PickBlade) -> 10 -> Start (14) -> CommitAssemble.
+        wm.Cursor = WorkshopMenuState.Assemble;
+        wm.Step(a => a == "ps_circle", 0, 6, _ => false, false, false, 0, false, "", () => 0);
+        if (wm.Stage != 10) throw new InvalidOperationException("WorkshopMenuState did not enter Assemble stage 10.");
+        wm.Step(a => a == "ps_circle", 0, 3, _ => false, false, false, 0, false, "", () => 0);
+        if (wm.Stage != 11) throw new InvalidOperationException("WorkshopMenuState did not enter blade picker stage 11.");
+        var bladePick = wm.Step(a => a == "ps_circle", 0, 2, _ => false, false, false, 0, false, "", () => 0);
+        if (bladePick.Event != WorkshopEvent.PickBlade || wm.Stage != 10)
+            throw new InvalidOperationException("WorkshopMenuState blade pick did not return to stage 10.");
+        wm.Step(a => a == "ps_start", 0, 3, _ => false, true, true, 0, false, "", () => 0);
+        if (wm.Stage != 14 || wm.Cursor != 1)
+            throw new InvalidOperationException("WorkshopMenuState Start with blade+grip did not open confirm stage 14.");
+        wm.Cursor = 0;
+        var asm = wm.Step(a => a == "ps_circle", 0, 3, _ => false, true, true, 0, false, "", () => 0);
+        if (asm.Event != WorkshopEvent.CommitAssemble || wm.Stage != 0)
+            throw new InvalidOperationException("WorkshopMenuState confirm did not emit CommitAssemble.");
+
+        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing/menu, grip/material/teleport rules and MAINMENU ranking without Godot");
     }
 }

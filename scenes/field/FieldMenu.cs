@@ -40,7 +40,6 @@ public sealed partial class FieldMenu : PanelContainer
     /// <summary>In a workshop, the blade picked to fit a grip to.</summary>
     private GDictionary? _blade, _grip;
     private readonly List<GDictionary?> _assemblyGems = new();
-    private int _assemblySlot;
     /// <summary>In the Combine tab, the first blade picked (null while choosing it).</summary>
     private GDictionary? _combining;
     private GDictionary? _combineSecond, _combineResult;
@@ -857,25 +856,23 @@ public sealed partial class FieldMenu : PanelContainer
     /// <summary>The chosen thing's action, while its actions are open (MISC: 0 USE, 1 DISCARD, 2 DISCARD ALL, 3 SORT; equipment: 0 SEARCH, 1 DISCARD, 2 SORT), or -1.</summary>
     private int _itemAction = -1;
 
-    /// <summary>
-    /// SETUP's page (MENU12.BIN): -1 when not open; 0 its commands; 1 WEAPONS or SHIELDS, for ATTACH GEMS or
-    /// DISASSEMBLE; 2 the weapons or shields (or, for RENAME, the weapons); 3 the gems to set in the chosen one; 4 YES
-    /// or NO to take it apart.
-    /// </summary>
-    private int _setup = -1;
-    private int _setupCommand, _setupKind, _setupCursor;
+    // Workshop SETUP state (MENU12/MENUC).
+    private readonly WorkshopMenuState _workshop = new();
+    private int _setup { get => _workshop.Stage; set => _workshop.Stage = value; }
+    private int _setupCommand { get => _workshop.Command; set => _workshop.Command = value; }
+    private int _setupKind { get => _workshop.Kind; set => _workshop.Kind = value; }
+    private int _setupCursor { get => _workshop.Cursor; set => _workshop.Cursor = value; }
+    private string _setupNote { get => _workshop.Note; set => _workshop.Note = value; }
     private GDictionary? _setupTarget;
-    /// <summary>What the last setup did, shown as the information until the cursor moves.</summary>
-    private string _setupNote = "";
 
     private string SetupString(int index, params string[] values) =>
         SystemBox.Entry(_view.Content.Has("setup_menu") ? _view.Content.Data("setup_menu")["list"].AsGodotArray() : new Godot.Collections.Array(), index, values);
 
     /// <summary>SETUP's commands: ASSEMBLE WEAPONS, ATTACH GEMS, DISASSEMBLE, RENAME, REPAIR and COMBINE (MENU12 words 1 to 11, each with its help after).</summary>
-    private const int Assemble = 0, AttachGems = 1, Disassemble = 2, Rename = 3, Repair = 4, Combine = 5;
+    private const int Assemble = WorkshopMenuState.Assemble, AttachGems = WorkshopMenuState.AttachGems, Disassemble = WorkshopMenuState.Disassemble, Rename = WorkshopMenuState.Rename, Repair = WorkshopMenuState.Repair, Combine = WorkshopMenuState.Combine;
 
     /// <summary>ASSEMBLE, REPAIR and COMBINE need a workshop: elsewhere they stand greyed, "This command can only be used at a workshop." (50) under CAUTION.</summary>
-    private bool SetupGreyed(int command) => command is Assemble or Repair or Combine && !_view.Workshop;
+    private bool SetupGreyed(int command) => WorkshopMenuState.IsWorkshopOnly(command) && !_view.Workshop;
 
     /// <summary>The weapons or shields SETUP's lists show.</summary>
     private List<GDictionary> SetupHolders() => _setupKind == 0 ? _view.Weapons() : GemHolders().FindAll(holder => holder.ContainsKey("shield"));
@@ -1016,166 +1013,102 @@ public sealed partial class FieldMenu : PanelContainer
     /// </summary>
     private bool StepSetup(Func<string, bool> pressed, int step)
     {
-        if (_setup == 10)
-        {
-            if (pressed("ps_triangle")) { _setup = 0; _setupCursor = Assemble; _blade = _grip = null; _assemblyGems.Clear(); _view.MenuSound(FieldView.MenuLeave); RefreshPage(); return true; }
-            if (pressed("ps_cross"))
-            {
-                if (_setupCursor == 0) _blade = null;
-                else if (_setupCursor == 1) { _grip = null; _assemblyGems.Clear(); }
-                else if (_setupCursor - 2 < _assemblyGems.Count) _assemblyGems[_setupCursor - 2] = null;
-                else { _setup = 0; _setupCursor = Assemble; }
-                _view.MenuSound(FieldView.MenuLeave); RefreshPage(); return true;
-            }
-            if (pressed("ps_start"))
-            {
-                if (_blade != null && _grip != null) { _setup = 14; _setupCursor = 1; _view.MenuSound(FieldView.MenuSelect); }
-                else _view.MenuSound(FieldView.MenuInvalid);
-                RefreshPage(); return true;
-            }
-        }
-        if ((_setup is >= 7 and <= 9 || _setup is >= 11 and <= 13) && pressed("ps_square"))
-        { _statPage = (_statPage + 1) % 3; _view.MenuSound(FieldView.MenuChange); RefreshPage(); return true; }
-        if (_setup == 5)
-        {
-            if (pressed("ps_circle") || pressed("ps_cross") || pressed("ps_triangle")) { _view.MenuSound(FieldView.MenuLeave); _setup = 0; _setupCursor = Repair; }
-            RefreshPage();
-            return true;
-        }
         var (_, rows, _) = SetupPage();
-        if (rows.Count > 1 && step != 0) { _setupCursor = (_setupCursor + step + rows.Count) % rows.Count; _setupNote = ""; _view.MenuSound(FieldView.MenuChange); }
-        if (pressed("ps_triangle") || pressed("ps_cross"))
+        var result = _workshop.Step(
+            pressed, step, rows.Count, i => rows[i].Greyed,
+            _blade != null, _grip != null, _assemblyGems.Count,
+            _view.BagCounts()[0] >= GadgetBag.Limits[0], SetupString(51),
+            () => SetupHolders().IndexOf(_setupTarget!));
+        PlaySound(result.Sound);
+        if (result.RepairSound) _view.MenuSound(13);
+        if (result.CycleStatPage) _statPage = (_statPage + 1) % 3;
+        switch (result.Event)
         {
-            _view.MenuSound(FieldView.MenuLeave);
-            _setupNote = "";
-            switch (_setup)
+            case WorkshopEvent.Closed:
+                _cursor = 1;
+                _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1");
+                break;
+            case WorkshopEvent.ClearAssembly:
+                _blade = _grip = null;
+                _assemblyGems.Clear();
+                break;
+            case WorkshopEvent.ClearBlade:
+                _blade = null;
+                break;
+            case WorkshopEvent.ClearGrip:
+                _grip = null;
+                _assemblyGems.Clear();
+                break;
+            case WorkshopEvent.ClearGemSlot:
+                _assemblyGems[result.Index] = null;
+                break;
+            case WorkshopEvent.PickBlade:
+                _blade = _view.Parts(null)[result.Index];
+                break;
+            case WorkshopEvent.PickGrip:
             {
-                case 0: _setup = -1; _cursor = 1; _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); break;
-                case 1: _setup = 0; _setupCursor = _setupCommand; break;
-                case 2: _setup = _setupCommand == Rename ? 0 : 1; _setupCursor = _setupCommand == Rename ? Rename : _setupKind; break;
-                case 4 when _setupCommand == Repair: _setup = 0; _setupCursor = Repair; break;
-                case 11: case 12: case 13: case 14: _setup = 10; _setupCursor = _assemblySlot; break;
-                case 6: _setup = 0; _setupCursor = Combine; break;
-                case 7: _setup = 6; _setupCursor = _setupKind; _combining = null; break;
-                case 8: _setup = 7; _setupCursor = 0; _combining = null; break;
-                case 9: _setup = 8; _setupCursor = 0; _combineSecond = _combineResult = null; break;
-                default: _setup = 2; _setupCursor = Math.Max(0, SetupHolders().IndexOf(_setupTarget!)); _setupTarget = null; break;
-            }
-            RefreshPage();
-            return true;
-        }
-        if (!pressed("ps_circle") || rows.Count == 0) { RefreshPage(); return true; }
-        int chosen = Math.Min(_setupCursor, rows.Count - 1);
-        if (rows[chosen].Greyed) { _view.MenuSound(FieldView.MenuInvalid); RefreshPage(); return true; }
-        _view.MenuSound(FieldView.MenuSelect);
-        _setupNote = "";
-        switch (_setup)
-        {
-            case 0:
-                _setupCommand = chosen;
-                if (chosen is AttachGems or Disassemble) { _setup = 1; _setupCursor = 0; }
-                else if (chosen == Rename) { _setup = 2; _setupKind = 0; _setupCursor = 0; }
-                else if (chosen == Repair) { _setup = 4; _setupCursor = 0; }
-                else if (chosen == Combine) { _setup = 6; _setupCursor = 0; _combining = _combineSecond = _combineResult = null; }
-                else if (chosen == Assemble)
-                {
-                    if (_view.BagCounts()[0] >= GadgetBag.Limits[0]) { _setupNote = SetupString(51); _view.MenuSound(FieldView.MenuInvalid); }
-                    else { _setup = 10; _setupCursor = 0; _blade = _grip = null; _assemblyGems.Clear(); }
-                }
-                break;
-            case 10:
-                _assemblySlot = chosen;
-                if (chosen == 2 + _assemblyGems.Count) { _setup = 14; _setupCursor = 1; }
-                else { _setup = chosen == 0 ? 11 : chosen == 1 ? 12 : 13; _setupCursor = 0; }
-                break;
-            case 11:
-                _blade = _view.Parts(null)[chosen]; _setup = 10; _setupCursor = 0;
-                break;
-            case 12:
-                _grip = _view.Parts(null, grips: true)[chosen];
+                _grip = _view.Parts(null, grips: true)[result.Index];
                 int slots = _grip["record"].AsGodotDictionary().GetValueOrDefault("gem_slots", 0).AsInt32();
                 while (_assemblyGems.Count > slots) _assemblyGems.RemoveAt(_assemblyGems.Count - 1);
                 while (_assemblyGems.Count < slots) _assemblyGems.Add(null);
-                _setup = 10; _setupCursor = 1;
                 break;
-            case 13:
-                _assemblyGems[_assemblySlot - 2] = _view.Gems().FindAll(g => !_assemblyGems.Exists(selected => selected != null && selected.RecursiveEqual(g)))[chosen];
-                _setup = 10; _setupCursor = _assemblySlot;
+            }
+            case WorkshopEvent.PickGem:
+                _assemblyGems[_workshop.AssemblySlot - 2] = _view.Gems().FindAll(g => !_assemblyGems.Exists(selected => selected != null && selected.RecursiveEqual(g)))[result.Index];
                 break;
-            case 14:
-                if (chosen == 0)
-                {
-                    _view.Assemble(_blade!, _grip!);
-                    var weapon = _view.Weapons().Find(w => w["blade"].AsGodotDictionary().RecursiveEqual(_blade!["record"].AsGodotDictionary()))!;
-                    foreach (var gem in _assemblyGems) if (gem != null) _view.Attach(weapon, gem);
-                    _setup = 0; _setupCursor = Assemble; _blade = _grip = null; _assemblyGems.Clear();
-                    NameWeapon(weapon, assembled: true);
-                }
-                else if (chosen == 1) { _setup = 10; _setupCursor = _assemblySlot; }
-                else { _setup = 0; _setupCursor = Assemble; _blade = _grip = null; _assemblyGems.Clear(); }
+            case WorkshopEvent.CommitAssemble:
+            {
+                _view.Assemble(_blade!, _grip!);
+                var weapon = _view.Weapons().Find(w => w["blade"].AsGodotDictionary().RecursiveEqual(_blade!["record"].AsGodotDictionary()))!;
+                foreach (var gem in _assemblyGems) if (gem != null) _view.Attach(weapon, gem);
+                _blade = _grip = null;
+                _assemblyGems.Clear();
+                NameWeapon(weapon, assembled: true);
                 break;
-            case 1:
-                _setupKind = chosen;
-                _setup = 2;
-                _setupCursor = 0;
+            }
+            case WorkshopEvent.ClearCombineFirst:
+                _combining = _combineSecond = _combineResult = null;
                 break;
-            case 6:
-                _setupKind = chosen; _setup = 7; _setupCursor = 0;
+            case WorkshopEvent.ClearCombineSecond:
+                _combineSecond = _combineResult = null;
                 break;
-            case 7:
-                _combining = CombineList()[chosen]; _setup = 8; _setupCursor = 0;
+            case WorkshopEvent.PickCombineFirst:
+                _combining = CombineList()[result.Index];
                 break;
-            case 8:
-                _combineSecond = CombineList()[chosen];
+            case WorkshopEvent.PreviewCombineSecond:
+                _combineSecond = CombineList()[result.Index];
                 _setupNote = _view.Combine(_combining!, _combineSecond, out _combineResult, commit: false);
                 if (_combineResult != null) { _setup = 9; _setupCursor = 1; _setupNote = ""; }
                 else _view.MenuSound(FieldView.MenuInvalid);
                 break;
-            case 9:
-                if (chosen == 0)
-                {
-                    _setupNote = _view.Combine(_combining!, _combineSecond!, out _);
-                    _setup = 7; _setupCursor = 0; _combining = null;
-                }
-                else if (chosen == 1) { _setup = 8; _setupCursor = 0; }
-                else { _setup = 6; _setupCursor = _setupKind; _combining = null; }
-                _combineSecond = _combineResult = null;
+            case WorkshopEvent.CommitCombine:
+                _setupNote = _view.Combine(_combining!, _combineSecond!, out _);
+                _combining = _combineSecond = _combineResult = null;
                 break;
-            case 2:
-                _setupTarget = SetupHolders()[chosen];
-                if (_setupCommand == AttachGems) { _setup = 3; _setupCursor = 0; }
-                else if (_setupCommand == Disassemble) { _setup = 4; _setupCursor = 1; }
-                else
-                {
-                    NameWeapon(_setupTarget!);
-                    _setupTarget = null;
-                }
+            case WorkshopEvent.PickTarget:
+                _setupTarget = SetupHolders()[result.Index];
                 break;
-            case 3:
-                _setupNote = _view.Attach(_setupTarget!, _view.Gems()[chosen]);
-                _setup = 2;
-                _setupCursor = Math.Max(0, SetupHolders().IndexOf(_setupTarget!));
+            case WorkshopEvent.ClearTarget:
                 _setupTarget = null;
                 break;
-            case 4:
-                if (_setupCommand == Repair)
+            case WorkshopEvent.RenameTarget:
+                NameWeapon(SetupHolders()[result.Index]);
+                _setupTarget = null;
+                break;
+            case WorkshopEvent.AttachGem:
+                _setupNote = _view.Attach(_setupTarget!, _view.Gems()[result.Index]);
+                _setupTarget = null;
+                break;
+            case WorkshopEvent.RepairAll:
+                _view.RepairAll();
+                break;
+            case WorkshopEvent.Disassemble:
+                if (_setupKind == 0) _setupNote = _view.Disassemble(_setupTarget!);
+                else
                 {
-                    if (chosen == 0) { _view.MenuSound(13); _view.RepairAll(); _setup = 5; _setupCursor = 0; }
-                    else { _setup = 0; _setupCursor = Repair; }
-                    break;
+                    while (_view.Detach(_setupTarget!) is var taken && taken.StartsWith("The ", StringComparison.Ordinal)) _setupNote = taken;
+                    if (_setupNote.Length == 0) _setupNote = SetupString(25);
                 }
-                if (chosen == 0)
-                {
-                    if (_setupKind == 0) _setupNote = _view.Disassemble(_setupTarget!);
-                    else
-                    {
-                        // A shield comes apart by giving up its gems.
-                        while (_view.Detach(_setupTarget!) is var taken && taken.StartsWith("The ", StringComparison.Ordinal)) _setupNote = taken;
-                        if (_setupNote.Length == 0) _setupNote = SetupString(25);
-                    }
-                }
-                _setup = 2;
-                _setupCursor = 0;
                 _setupTarget = null;
                 break;
         }

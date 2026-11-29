@@ -157,7 +157,8 @@ fighter cycling and L2 model-rotation state machine, and
 reclaim progression state machine, `gameplay/field/MagicAndArtsState.cs`
 owns the MENU0 Magic/Teleport and MENU1 Break Arts selection state machines, and
 `gameplay/field/ContainerMenuState.cs` owns the MENU/MENUD container transfer
-and pending-queue state machine.
+and pending-queue state machine, and `gameplay/field/WorkshopMenuState.cs` owns
+the MENU12/MENUC workshop SETUP/ASSEMBLE/COMBINE/REPAIR/RENAME state machine.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
