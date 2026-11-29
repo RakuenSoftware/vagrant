@@ -1057,4 +1057,54 @@ public sealed class EnemyMind
         fighter.HopCount = 0;
         return 13;
     }
+
+    public const int FlyClearance = -256;
+
+    /// <summary>
+    /// Computes the flyer parabolic arc course over the highest floor along a straight route (BATTLE.PRG 0x800e0a68).
+    /// Returns the command code to issue (8 glide, paceCode fly, or -1 to fall back to FlyAlong).
+    /// </summary>
+    public int ComputeFlyArc(
+        int x, int y, int z,
+        int gx, int gz,
+        int toward,
+        int spd,
+        int paceCode,
+        int stepFloor,
+        BattleNavGrid nav,
+        IBattlePlannerRules rules)
+    {
+        int end = nav.FloorOf(Goal) + BattleNavGrid.Cruise;
+        int top = nav.RouteFloor(x, z, gx, gz) + FlyClearance;
+        if (nav.Ceiling != 0) top = Math.Max(top, nav.Ceiling);
+        int step = stepFloor + BattleNavGrid.Cruise;
+        top = Math.Min(top, step);
+        int dist = rules.Root((long)(gx - x) * (gx - x) + (long)(gz - z) * (gz - z));
+        if (y + spd < top)
+        {
+            Course = new Vector3(gx - x, spd < end - y ? end - y : 0, gz - z);
+            Aground = 0;
+            return paceCode;
+        }
+        if (spd >= dist) return -1;
+        long k = end + top == 0 ? 0 : rules.Root(((long)end << 12) / (end + top) << 12);
+        if (k + 4096 == 0) return -1;
+        long reach = ((long)dist << 12) / (k + 4096);
+        if (reach <= 0) return -1;
+        long ahead = spd - reach;
+        int arc = (int)(Math.Abs(y - top) * ahead * ahead / (reach * reach)) + top;
+        int bearing = (3072 - toward) & 0xFFF;
+        int ax = (x << 12) + spd * rules.Cos(bearing), az = (z << 12) + spd * rules.Sin(bearing);
+        if (arc < top) arc = top;
+        else if (step < arc)
+        {
+            if (top < y) { Course = new Vector3(0, -4096, 0); return paceCode; }
+            arc = step;
+        }
+        Aground = 0;
+        int dy = arc - y;
+        if (spd < Math.Abs(dy)) { Course = new Vector3((ax >> 12) - x, dy, (az >> 12) - z); return paceCode; }
+        Course = new Vector3(ax / 4096, arc, az / 4096);
+        return 8;
+    }
 }

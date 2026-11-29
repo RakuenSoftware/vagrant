@@ -30,7 +30,7 @@ public sealed partial class FieldBattle
     private readonly BattleNavGrid _nav = new();
     private int _claimed;
     /// <summary>The height a flyer cruises above the floor (+0xbe) and its clearance over a straight route (+0xbc).</summary>
-    private const int Cruise = BattleNavGrid.Cruise, Clearance = -256;
+    private const int Cruise = BattleNavGrid.Cruise;
 
     /// <summary>Reads the room for the enemies' movement as the room loads (BATTLE.PRG 0x800e6f9c).</summary>
     private void Survey()
@@ -288,27 +288,7 @@ public sealed partial class FieldBattle
     private static (int Speed, int Code)? Pace(Mind m) => m.Pace();
 
     /// <summary>The highest floor of the free steps about a heading (BATTLE.PRG 0x800e0850): one on a cardinal, else three; 0 at the lowest.</summary>
-    private int StepFloor(Combatant c, int h)
-    {
-        var m = c.Mind!;
-        int d = (h >> 9) & 6, low = 0;
-        for (int i = 0; i < ((h & 0x3FF) == 0 ? 1 : 3); i++)
-            if (FlyFree(c, (d + i) & 7)) low = Math.Min(low, FloorOf(Step(m.Tile, (d + i) & 7)));
-        return low;
-    }
-
-    /// <summary>The highest floor along a straight route, at sixteen points (BATTLE.PRG 0x800e6a6c); 0 at the lowest.</summary>
-    private int RouteFloor(int x0, int z0, int x1, int z1)
-    {
-        int sx = (x1 - x0) >> 4, sz = (z1 - z0) >> 4, low = 0;
-        for (int i = 0; i < 16; i++)
-        {
-            x0 += sx;
-            z0 += sz;
-            low = Math.Min(low, FloorOf((x0 >> 7, z0 >> 7)));
-        }
-        return low;
-    }
+    private int StepFloor(Combatant c, int h) => _nav.StepFloor(c.Mind!.Tile, h, d => FlyFree(c, d));
 
     /// <summary>
     /// When a flyer that can walk goes on foot (BATTLE.PRG 0x800e0918): near its goal, grounded, it walks; where its
@@ -445,37 +425,9 @@ public sealed partial class FieldBattle
             return;
         }
         if (_issued != 7) return;
-        int end = FloorOf(m.Goal) + Cruise, top = RouteFloor(x, z, gx, gz) + Clearance;
-        if (_nav.Ceiling != 0) top = Math.Max(top, _nav.Ceiling);
-        int step = StepFloor(c, toward) + Cruise;
-        top = Math.Min(top, step);
-        int dist = Root((long)(gx - x) * (gx - x) + (long)(gz - z) * (gz - z));
-        if (y + spd < top)
-        {
-            m.Course = new System.Numerics.Vector3(gx - x, spd < end - y ? end - y : 0, gz - z);
-            m.Aground = 0;
-            Issue(c, pace.Code);
-            return;
-        }
-        if (spd >= dist) { FlyAlong(c, toward); return; }
-        long k = end + top == 0 ? 0 : Root(((long)end << 12) / (end + top) << 12);
-        if (k + 4096 == 0) { FlyAlong(c, toward); return; }
-        long reach = ((long)dist << 12) / (k + 4096);
-        if (reach <= 0) { FlyAlong(c, toward); return; }
-        long ahead = spd - reach;
-        int arc = (int)(Math.Abs(y - top) * ahead * ahead / (reach * reach)) + top;
-        int bearing = (3072 - toward) & 0xFFF;
-        int ax = (x << 12) + spd * Cos(bearing), az = (z << 12) + spd * Sin(bearing);
-        if (arc < top) arc = top;
-        else if (step < arc)
-        {
-            if (top < y) { m.Course = new System.Numerics.Vector3(0, -4096, 0); Issue(c, pace.Code); return; }
-            arc = step;
-        }
-        m.Aground = 0;
-        int dy = arc - y;
-        if (spd < Math.Abs(dy)) { m.Course = new System.Numerics.Vector3((ax >> 12) - x, dy, (az >> 12) - z); Issue(c, pace.Code); }
-        else { m.Course = new System.Numerics.Vector3(ax / 4096, arc, az / 4096); Issue(c, 8); }
+        int arcCode = m.ComputeFlyArc(x, y, z, gx, gz, toward, spd, pace.Code, StepFloor(c, toward), _nav, _view.Content.Field);
+        if (arcCode < 0) FlyAlong(c, toward);
+        else Issue(c, arcCode);
     }
 
     /// <summary>

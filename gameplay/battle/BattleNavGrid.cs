@@ -354,4 +354,26 @@ public sealed class BattleNavGrid
         _free = blocked ? _free & ~(1 << d) : _free | 1 << d;
         return !blocked;
     }
+
+    /// <summary>Highest floor (most negative Y) of the free flyer steps about heading <paramref name="h"/> (0x800e0850); 0 at lowest.</summary>
+    public int StepFloor((int X, int Z) tile, int h, Func<int, bool> flyFree)
+    {
+        int d = (h >> 9) & 6, low = 0;
+        for (int i = 0; i < ((h & 0x3FF) == 0 ? 1 : 3); i++)
+            if (flyFree((d + i) & 7)) low = Math.Min(low, FloorOf(Step(tile, (d + i) & 7)));
+        return low;
+    }
+
+    /// <summary>Highest floor (most negative Y) sampled at 16 points along a straight route (0x800e6a6c); 0 at lowest.</summary>
+    public int RouteFloor(int x0, int z0, int x1, int z1)
+    {
+        int sx = (x1 - x0) >> 4, sz = (z1 - z0) >> 4, low = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            x0 += sx;
+            z0 += sz;
+            low = Math.Min(low, FloorOf((x0 >> 7, z0 >> 7)));
+        }
+        return low;
+    }
 }
