@@ -26,6 +26,7 @@ ResultsStateContracts.Check();
 WeatherAndCanvasContracts.Check();
 RoomCollisionContracts.Check();
 RoomMechanicsContracts.Check();
+RoomCratesContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

@@ -86,9 +86,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public readonly GameplayCamera Gameplay = new();
     private readonly RoomCollision _collision = new();
     private readonly RoomMechanics _mechanics = new();
+    private readonly RoomCrates _crates = new();
+    private readonly Dictionary<string, (Node3D Node, Vector3 RestPosition)> _crateNodes = new();
     private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
     private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
-    public float? FloorAt(System.Numerics.Vector3 point) => _collision.FloorAt(point, _mechanics.PlatformTop, p => CrateTop(ToGodot(p)));
+    public float? FloorAt(System.Numerics.Vector3 point) => _collision.FloorAt(point, _mechanics.PlatformTop, _crates.CrateTop);
     public bool Stairs(System.Numerics.Vector3 point) => _collision.Stairs(point);
     /// <summary>Whether Ashley is under the player's control: no event runs and the camera is back on her.</summary>
     public bool Controlled { get; private set; }
@@ -2784,7 +2786,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     /// <summary>The room's floor height (retail y) under a map position, from the collision map's 32-unit sub-cells.</summary>
     public float FloorHeight(Vector3 position) =>
-        _collision.FloorHeight(ToNumeric(position), _mechanics.PlatformTop, p => CrateTop(ToGodot(p)));
+        _collision.FloorHeight(ToNumeric(position), _mechanics.PlatformTop, _crates.CrateTop);
 
     private void ReadGroupScripts()
     {
@@ -2950,251 +2952,127 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         }, (group, position) => Field?.SetActorPosition(group.ToString(), EventActor.RetailSpace * ToGodot(position)));
     }
 
-    /// <summary>A crate or block standing in the room: its kind, tile, the height of its base (y down), and its node.</summary>
-    private sealed class Crate
-    {
-        public string Id = "";
-        public int Kind, X, Z, Moves, Orientation = -1;
-        public float Bottom;
-        public Node3D Node = null!;
-        public bool Carried, Broken, Gone;
-        /// <summary>A broken crate's collapse step (BATTLE.PRG motion 247), -1 when not collapsing.</summary>
-        public int Collapse = -1;
-        /// <summary>A matching magnetic block repels over native motion 253's fourteen steps.</summary>
-        public int Repel = -1;
-        public Vector3 Twist;
-        public Vector3 Rest;
-        /// <summary>A crate falling after the one under it broke (motion 252): its speed, the base it lands at, and whether its landing sounds.</summary>
-        public float FallSpeed, FallTo = float.NaN;
-        public bool Leads;
-    }
-
-    private readonly List<Crate> _crates = new();
-
-    /// <summary>
-    /// Breaks a crate struck down (kinds 2 and 4; BATTLE.PRG 0x80074a20 then 0x8009f314): resident sound 50 at it
-    /// (0x800ae7d8), then its collapse (<see cref="FieldContent.CrateCollapseSteps"/>), a step a frame, after which it
-    /// is gone (0x80099d6c) and the crates stacked on it fall onto what is below (0x8009f530, motion 252: 3 faster a
-    /// frame, all of them together), the lowest sounding as it lands, 48 on a crate and 49 otherwise (0x800b0d60).
-    /// </summary>
     public void BreakCrate(string id)
     {
-        if (_crates.Find(crate => crate.Id == id) is not { Broken: false } crate) return;
-        crate.Broken = true;
-        crate.Collapse = 0;
-        crate.Rest = crate.Node.Position;
-        PlaySound("effect_50_p128", 127, PlacedPan(crate.Node.GlobalPosition));
+        if (_crates.Break(id) is not { } crate || !_crateNodes.TryGetValue(id, out var entry)) return;
+        _crateNodes[id] = (entry.Node, entry.Node.Position);
+        PlaySound("effect_50_p128", 127, PlacedPan(entry.Node.GlobalPosition));
     }
 
-    /// <summary>Steps the crates collapsing.</summary>
+    /// <summary>Steps the crates repelling, collapsing and falling.</summary>
     private void StepCollapses()
     {
-        foreach (var crate in _crates)
-        {
-            if (crate.Repel < 0) continue;
-            var steps = _content.Field.CrateRepulsionSteps();
-            var (down, x, y, z) = steps[crate.Repel];
-            crate.Bottom += down;
-            crate.Twist += new Vector3(x, y, z) * (Mathf.Tau / 4096);
-            ShowCrate(crate);
-            var flip = new Basis(Vector3.Right, new Vector3(0, -1, 0), new Vector3(0, 0, -1));
-            crate.Node.Basis = flip * (new Basis(Vector3.Up, crate.Twist.Y) * new Basis(Vector3.Right, crate.Twist.X)
-                * new Basis(Vector3.Back, crate.Twist.Z)) * flip;
-            if (++crate.Repel == steps.Length) { crate.Repel = -1; crate.Twist = Vector3.Zero; crate.Node.Basis = Basis.Identity; }
-        }
-        foreach (var crate in _crates)
-        {
-            if (crate.Collapse < 0) continue;
-            var steps = _content.Field.CrateCollapseSteps();
-            int down = 0;
-            for (int i = 0; i <= crate.Collapse; i++) down += steps[i].Down;
-            var (_, x, y, z) = steps[crate.Collapse];
-            crate.Node.Position = crate.Rest + EventActor.RetailSpace.Basis * new Vector3(0, down, 0);
-            // Scale 0 is taken as a sliver, which a transform can still invert; it is hidden at the end.
-            crate.Node.Scale = new Vector3(Math.Max(0.1f, x), Math.Max(0.1f, y), Math.Max(0.1f, z)) / 64f;
-            if (++crate.Collapse < steps.Length) continue;
-            crate.Collapse = -1;
-            crate.Node.Visible = false;
-            crate.Gone = true;
-            Crate? lowest = null;
-            foreach (var above in _crates)
+        _crates.Step(
+            _content.Field.CrateRepulsionSteps(),
+            _content.Field.CrateCollapseSteps(),
+            (crate, finished) =>
             {
-                if (above.Gone || above.Carried || above.X != crate.X || above.Z != crate.Z || above.Bottom >= crate.Bottom) continue;
-                above.FallTo = above.Bottom + 128;
-                above.FallSpeed = 0;
-                if (lowest == null || above.Bottom > lowest.Bottom) lowest = above;
-            }
-            if (lowest != null) lowest.Leads = true;
-        }
-        foreach (var crate in _crates)
-        {
-            if (float.IsNaN(crate.FallTo)) continue;
-            crate.FallSpeed += 3;
-            crate.Bottom = Math.Min(crate.Bottom + crate.FallSpeed, crate.FallTo);
-            ShowCrate(crate);
-            if (crate.Bottom < crate.FallTo) continue;
-            crate.FallTo = float.NaN;
-            crate.FallSpeed = 0;
-            if (!crate.Leads) continue;
-            crate.Leads = false;
-            bool onCrate = _crates.Exists(under => under != crate && !under.Gone && !under.Carried && under.X == crate.X && under.Z == crate.Z && under.Bottom > crate.Bottom);
-            PlaySound(onCrate ? "effect_48_p128" : "effect_49_p128", 127, PlacedPan(crate.Node.GlobalPosition));
-        }
+                if (!_crateNodes.TryGetValue(crate.Id, out var entry)) return;
+                ShowCrate(crate);
+                if (finished) entry.Node.Basis = Basis.Identity;
+                else
+                {
+                    var flip = new Basis(Vector3.Right, new Vector3(0, -1, 0), new Vector3(0, 0, -1));
+                    entry.Node.Basis = flip * (new Basis(Vector3.Up, crate.Twist.Y) * new Basis(Vector3.Right, crate.Twist.X)
+                        * new Basis(Vector3.Back, crate.Twist.Z)) * flip;
+                }
+            },
+            (crate, down, scale) =>
+            {
+                if (!_crateNodes.TryGetValue(crate.Id, out var entry)) return;
+                entry.Node.Position = entry.RestPosition + EventActor.RetailSpace.Basis * new Vector3(0, down, 0);
+                entry.Node.Scale = ToGodot(scale);
+            },
+            crate => { if (_crateNodes.TryGetValue(crate.Id, out var entry)) entry.Node.Visible = false; },
+            ShowCrate,
+            (crate, sound) =>
+            {
+                if (_crateNodes.TryGetValue(crate.Id, out var entry))
+                    PlaySound($"effect_{sound}_p128", 127, PlacedPan(entry.Node.GlobalPosition));
+            });
     }
 
-    /// <summary>The crates standing in the room: their id, kind, tile, base height (y down) and orientation (-1 none).</summary>
-    public IEnumerable<(string Id, int Kind, int X, int Z, float Bottom, int Orientation)> Crates
-    {
-        get { foreach (var crate in _crates) if (!crate.Carried && !crate.Broken && !crate.Gone) yield return (crate.Id, crate.Kind, crate.X, crate.Z, crate.Bottom, crate.Orientation); }
-    }
-    private Crate? _carried;
-    /// <summary>Holding a block extends Ashley's body contact above her head by 128 native units.</summary>
-    public bool Carrying => _carried != null;
-
-    /// <summary>
-    /// Every crate the room still holds, as BATTLE.PRG keeps them among its objects (0x800f45e0, until 0x80099d6c
-    /// takes one away): its id, kind, tile and base, and whether it rests (its motion, the object's +26, at 0: not
-    /// carried, breaking or falling).
-    /// </summary>
-    public IEnumerable<(string Id, int Kind, int X, int Z, float Bottom, bool Resting)> CrateObjects
-    {
-        get { foreach (var crate in _crates) if (!crate.Gone) yield return (crate.Id, crate.Kind, crate.X, crate.Z, crate.Bottom, !crate.Carried && !crate.Broken && crate.Repel < 0 && float.IsNaN(crate.FallTo)); }
-    }
-
-    /// <summary>The tile of the room's crate <paramref name="index"/> (in the room's order), or null while carried or past the last.</summary>
-
-    /// <summary>The top of the highest crate on a position's tile, which is floor there; null without one.</summary>
-    private float? CrateTop(Vector3 position)
-    {
-        int x = (int)Mathf.Floor(position.X / 128), z = (int)Mathf.Floor(position.Z / 128);
-        float? top = null;
-        foreach (var crate in _crates)
-            if (!crate.Carried && !crate.Gone && crate.X == x && crate.Z == z && (top == null || crate.Bottom - 128 < top)) top = crate.Bottom - 128;
-        return top;
-    }
+    public IEnumerable<(string Id, int Kind, int X, int Z, float Bottom, int Orientation)> Crates => _crates.Standing;
+    public bool Carrying => _crates.Carrying;
+    public IEnumerable<(string Id, int Kind, int X, int Z, float Bottom, bool Resting)> CrateObjects => _crates.Objects;
 
     /// <summary>The room's crates, where their flag allows: on their tile's floor, as many crates up as they stand.</summary>
     private void PlaceCrates()
     {
         _crates.Clear();
-        _carried = null;
+        _crateNodes.Clear();
         foreach (var value in Document.GetValueOrDefault("crates", new GArray()).AsGodotArray())
         {
             var record = value.AsGodotDictionary();
-            if (!Field.Actors.TryGetValue(record["id"].AsInt32().ToString(), out var node)) continue;
+            string id = record["id"].AsInt32().ToString();
+            if (!Field.Actors.TryGetValue(id, out var node)) continue;
             int flag = FlagValue(record["flag"].AsInt32());
             bool present = flag >= record["flag_min"].AsInt32() && flag <= record["flag_max"].AsInt32();
-            Field.SetActorVisible(record["id"].AsInt32().ToString(), present);
+            Field.SetActorVisible(id, present);
             if (!present) continue;
             var tile = record["tile"].AsGodotArray();
-            var crate = new Crate
-            {
-                Id = record["id"].AsInt32().ToString(), Kind = record["kind"].AsInt32(), X = tile[0].AsInt32(), Z = tile[1].AsInt32(), Moves = record["moves"].AsInt32(),
-                Orientation = record.GetValueOrDefault("orientation", -1).AsInt32(), Node = node,
-            };
             int x = tile[0].AsInt32(), z = tile[1].AsInt32();
-            float ground = _collision.TileCentreHeight(x, z);
-            crate.Bottom = ground - record["stack"].AsInt32() * 128;
-            // 0x80099c78: an initial matching magnetic support raises this block by another cube.
-            if (crate.Kind >= 5 && _crates.Exists(lower => lower.Kind == crate.Kind && lower.X == x && lower.Z == z && lower.Bottom == crate.Bottom + 128))
-                crate.Bottom -= 128;
-            _crates.Add(crate);
+            var crate = _crates.Add(id, record["kind"].AsInt32(), x, z, record["moves"].AsInt32(),
+                record.GetValueOrDefault("orientation", -1).AsInt32(), record["stack"].AsInt32(), _collision.TileCentreHeight(x, z));
+            _crateNodes[id] = (node, node.Position);
             ShowCrate(crate);
         }
     }
 
+    private void ShowCrate(RoomCrate crate) => ShowCrate(crate, null);
+
     /// <summary>Puts a crate's node where it stands: its model is centred, so half a crate above its base.</summary>
-    private void ShowCrate(Crate crate, Vector3? at = null)
+    private void ShowCrate(RoomCrate crate, Vector3? at)
     {
-        var centre = at ?? new Vector3(crate.X * 128 + 64, crate.Bottom - 64, crate.Z * 128 + 64);
-        crate.Node.Position = EventActor.RetailSpace * centre;
-        // A crate of kind 0 or 1 stands in one of 24 orientations, quarter turns made in retail space.
+        if (!_crateNodes.TryGetValue(crate.Id, out var entry)) return;
+        var centre = at ?? ToGodot(crate.Centre);
+        entry.Node.Position = EventActor.RetailSpace * centre;
         var turns = Document.GetValueOrDefault("crate_turns", new GArray()).AsGodotArray();
         if (crate.Orientation < 0 || crate.Orientation >= turns.Count) return;
         var turn = turns[crate.Orientation].AsGodotArray();
         var retail = new Basis(Vector3.Up, turn[1].AsInt32() * Mathf.Pi / 2) * new Basis(Vector3.Right, turn[0].AsInt32() * Mathf.Pi / 2) * new Basis(Vector3.Back, turn[2].AsInt32() * Mathf.Pi / 2);
         var flip = new Basis(Vector3.Right, new Vector3(0, -1, 0), new Vector3(0, 0, -1));
-        crate.Node.Basis = flip * retail * flip;
+        entry.Node.Basis = flip * retail * flip;
     }
 
-    /// <summary>
-    /// Cross at a crate in front of Ashley, its base no more than 128 above her and 64 below. A crate (kinds 0 to 3)
-    /// is pushed one tile on, if the tile beyond is free and no higher than its base, and she steps after it; kinds 0
-    /// and 1 roll onto their next face as they go, kind 3 slides on while the next tile is level and free, and the
-    /// breaking crate (1) breaks after its set number of moves. A block (kinds 4 to 6) is lifted onto her head, and
-    /// Cross again sets it down in front of her, on whatever stands there.
-    /// </summary>
     private bool MoveCrate(EventActor ashley, (int X, int Z, int Quadrant) front)
     {
-        int dx = front.X - (int)Mathf.Floor(ashley.Position.X / 128), dz = front.Z - (int)Mathf.Floor(ashley.Position.Z / 128);
-        if (_carried is { } held)
-        {
-            var place = new Vector3(front.X * 128 + 64, 0, front.Z * 128 + 64);
-            float floor = FloorAt(place) ?? float.MaxValue;
-            if (floor == float.MaxValue || ashley.Position.Y - floor > 128) return true;
-            held.Carried = false;
-            held.X = front.X;
-            held.Z = front.Z;
-            held.Bottom = floor;
-            ShowCrate(held);
-            // 0x800b0cbc..0x800b0d78: matching polarities repel; opposite magnetic colours touch.
-            var support = _crates.Find(c => c != held && !c.Carried && !c.Gone && c.X == front.X && c.Z == front.Z && c.Bottom - 128 == floor);
-            if (held.Kind >= 5 && support is { Kind: >= 5 })
-            {
-                if (held.Kind == support.Kind) { held.Repel = 0; held.Twist = Vector3.Zero; }
-                PlaySound(held.Kind == support.Kind ? "effect_48_p128" : "effect_49_p128", 127, PlacedPan(held.Node.GlobalPosition));
-            }
-            _carried = null;
-            ashley.Animate("base_76", 4, once: true);
-            return true;
-        }
-        Crate? target = null;
-        foreach (var crate in _crates)
-            if (!crate.Carried && !crate.Broken && !crate.Gone && crate.Repel < 0 && float.IsNaN(crate.FallTo)
-                && crate.X == front.X && crate.Z == front.Z && (target == null || crate.Bottom < target.Bottom)) target = crate;
-        if (target == null || target.Bottom < ashley.Position.Y - 128 || target.Bottom > ashley.Position.Y + 64) return false;
-        int lift = (int)((ashley.Position.Y - target.Bottom) / 64) + 1;
-        if (target.Kind >= 4)
-        {
-            target.Carried = true;
-            _carried = target;
-            ashley.Animate($"base_{71 + Math.Clamp(lift, 0, 3)}", 4, once: true);
-            return true;
-        }
-        var beyond = new Vector3((front.X + dx) * 128 + 64, 0, (front.Z + dz) * 128 + 64);
-        if (FloorAt(beyond) is not { } next || next < target.Bottom) return true;
-        target.X += dx;
-        target.Z += dz;
-        target.Bottom = next;
-        var from = target.Node.Transform;
-        // A rolled crate's new orientation comes from the push's direction: 0 is -z, 1 -x, 2 +z and 3 +x.
+        Transform3D from = default;
         var rolls = Document.GetValueOrDefault("crate_rolls", new GArray()).AsGodotArray();
-        if (target.Orientation >= 0 && target.Orientation < rolls.Count)
-            target.Orientation = rolls[target.Orientation].AsGodotArray()[dz < 0 ? 0 : dx < 0 ? 1 : dz > 0 ? 2 : 3].AsInt32();
-        // A sliding block (3) carries on over level ground until something stops it.
-        while (target.Kind == 3 && FloorAt(new Vector3((target.X + dx) * 128 + 64, 0, (target.Z + dz) * 128 + 64)) is { } level && level == target.Bottom)
+        // Capture pre-push transform if a pushable crate stands on front.
+        RoomCrate? candidate = null;
+        foreach (var c in _crates.All)
+            if (!c.Carried && !c.Broken && !c.Gone && c.Repel < 0 && float.IsNaN(c.FallTo)
+                && c.X == front.X && c.Z == front.Z && (candidate == null || c.Bottom < candidate.Bottom)) candidate = c;
+        if (candidate != null && _crateNodes.TryGetValue(candidate.Id, out var pre)) from = pre.Node.Transform;
+
+        var result = _crates.Interact(
+            ashley, front.X, front.Z,
+            FloorAt, p => _collision.FloorHeight(p, _mechanics.PlatformTop, _crates.CrateTop),
+            (orientation, dir) => orientation < rolls.Count ? rolls[orientation].AsGodotArray()[dir].AsInt32() : orientation);
+        if (result.Action == CrateAction.None) return false;
+        if (result.Action == CrateAction.Blocked) return true;
+        if (result.Crate is not { } crate || !_crateNodes.TryGetValue(crate.Id, out var entry)) return true;
+
+        if (result.Action == CrateAction.Placed)
         {
-            target.X += dx;
-            target.Z += dz;
+            ShowCrate(crate);
+            if (result.SoundEffect != 0) PlaySound($"effect_{result.SoundEffect}_p128", 127, PlacedPan(entry.Node.GlobalPosition));
         }
-        ShowCrate(target);
-        // It moves over the retail motion's fourteen event frames; a rolling crate rises on its edge as it turns.
-        var to = target.Node.Transform;
-        bool rolling = target.Orientation >= 0;
-        target.Node.Transform = from;
-        var motion = CreateTween();
-        motion.TweenMethod(Callable.From<float>(t =>
+        else if (result.Action == CrateAction.Pushed)
         {
-            var at = from.InterpolateWith(to, t);
-            if (rolling) at.Origin += Vector3.Up * (0.21f * Mathf.Sin(t * Mathf.Pi));
-            target.Node.Transform = at;
-        }), 0f, 1f, 14 / 30.0);
-        ashley.Animate($"base_{79 + Math.Clamp(lift, 0, 3)}", 4, once: true);
-        ashley.Position = new Vector3(front.X * 128 + 64, FloorHeight(new Vector3(front.X * 128 + 64, 0, front.Z * 128 + 64)), front.Z * 128 + 64);
-        if (target.Kind == 1 && target.Moves > 0 && --target.Moves == 0)
-        {
-            target.Node.Visible = false;
-            _crates.Remove(target);
+            ShowCrate(crate);
+            var to = entry.Node.Transform;
+            bool rolling = crate.Orientation >= 0;
+            entry.Node.Transform = from;
+            var motion = CreateTween();
+            motion.TweenMethod(Callable.From<float>(t =>
+            {
+                var at = from.InterpolateWith(to, t);
+                if (rolling) at.Origin += Vector3.Up * (0.21f * Mathf.Sin(t * Mathf.Pi));
+                entry.Node.Transform = at;
+            }), 0f, 1f, 14 / 30.0);
+            if (result.Broke) entry.Node.Visible = false;
         }
         return true;
     }
@@ -3523,7 +3401,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             _presses.Clear();
             return;
         }
-        if (_presses.Contains("ps_start") && Battle is { Drawn: false, Busy: false } && !_control.Busy && _carried == null)
+        if (_presses.Contains("ps_start") && Battle is { Drawn: false, Busy: false } && !_control.Busy && !_crates.Carrying)
         {
             _presses.Clear();
             _control.Halt();
@@ -3558,8 +3436,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             _control.Pace = fighter == null ? 1 : (fighter.Status & 0x8010) != 0 ? 0.5f : fighter.Has(FieldBattle.Quicken) ? 1.25f : 1;
             if (fighter?.Has(FieldBattle.Paralysis) == true) stick = Vector2.Zero;
             // Carrying a block she walks, and does not jump; the block rides on her head.
-            _control.Step(stick.Length() > 0.25f ? Gameplay.Heading(new System.Numerics.Vector2(stick.X, stick.Y)) : null, Input.IsActionPressed("ps_r2") || _carried != null, _jumpPressed && _carried == null);
-            if (_carried != null) ShowCrate(_carried, player.Position + new Vector3(0, -460, 0));
+            _control.Step(stick.Length() > 0.25f ? Gameplay.Heading(new System.Numerics.Vector2(stick.X, stick.Y)) : null, Input.IsActionPressed("ps_r2") || _crates.Carrying, _jumpPressed && !_crates.Carrying);
+            if (_crates.Carried is { } carriedCrate) ShowCrate(carriedCrate, player.Position + new Vector3(0, -460, 0));
         }
         int turn = (Input.IsActionPressed("ps_l1") ? 1 : 0) - (Input.IsActionPressed("ps_r1") ? 1 : 0);
         Gameplay.Step(ToNumeric(player.Position), turn, _zoomPressed);
@@ -3585,7 +3463,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         // Retail checks a pit even without a tile change, once the body falls below Y = 16.
         // Crossing its tile in the air, or on a platform or block, does not fall (0x80074f20..0x80075184).
         if (Controlled && (attributes & 1 << 17) != 0 && player.Position.Y > 16
-            && _mechanics.PlatformTop(ToNumeric(player.Position)) == null && CrateTop(player.Position) == null) FallInPit();
+            && _mechanics.PlatformTop(ToNumeric(player.Position)) == null && _crates.CrateTop(ToNumeric(player.Position)) == null) FallInPit();
     }
 
     /// <summary>Stops or restarts every actor's animation.</summary>
@@ -4749,7 +4627,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         if (Field == null) return;
         // Crates are actors to retail, so they stay lit with the characters (Episode 4, 6:01).
-        Field.SetFieldLight(dim ? new Color(0.25f, 0.27f, 0.53f) : Colors.White, _crates.ConvertAll(crate => crate.Id));
+        var crateIds = new List<string>(_crates.All.Count);
+        foreach (var crate in _crates.All) crateIds.Add(crate.Id);
+        Field.SetFieldLight(dim ? new Color(0.25f, 0.27f, 0.53f) : Colors.White, crateIds);
         // A palette transform's stand-in shaders take the colour from their materials.
         foreach (var (target, palette) in _palettes) ShowPalette(target, palette);
     }

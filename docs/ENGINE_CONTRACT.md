@@ -94,7 +94,9 @@ VRAM/ordering-table rasterizer behind `RetailScreen`.
 tile attributes (stairs, pits, diagonal/full blocking), enemy tile sampling
 and A* pathfinding in portable `System.Numerics` coordinates.
 `gameplay/field/RoomMechanics.cs` owns scripted room geometry groups, swinging
-lids/doors and moving platforms/lifts.
+lids/doors and moving platforms/lifts. `gameplay/field/RoomCrates.cs` owns
+crate and magnetic block lifting, placing, repulsion, pushing, breaking,
+collapsing and stacked-crate falling.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
