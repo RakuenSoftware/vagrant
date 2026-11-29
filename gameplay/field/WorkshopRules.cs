@@ -110,4 +110,28 @@ public static class WorkshopRules
         int tier = highest < 50 ? 0 : highest < 95 ? 1 : 2;
         return (rank, tier, which);
     }
+
+    /// <summary>
+    /// Computes the MENUC combining table indices for two pieces (blade+blade, shield+shield, or armour+armour).
+    /// Returns (Table, ResultCell, MaterialCell, IdOffset), or null if the pair cannot be combined.
+    /// </summary>
+    public static (string Table, int ResultCell, int MaterialCell, int IdOffset)? CombineCells(
+        string kindA, int idA, int matA, int catA,
+        string kindB, int idB, int matB, int catB)
+    {
+        bool blades = kindA is "blade" or "blades", pieces = kindA is "armour" or "shield";
+        bool shields = idA is >= 127 and <= 142;
+        if (blades ? kindB is not ("blade" or "blades") : !pieces || kindB is not ("armour" or "shield") || shields != (idB is >= 127 and <= 142))
+            return null;
+        if (blades)
+        {
+            int cell = Math.Clamp(idA, 0, 95) * 96 + Math.Clamp(idB, 0, 95);
+            int matCell = (matA - 3) * 500 + catA * 50 + (matB - 3) * 10 + catB;
+            return ("blades", cell, matCell, 0);
+        }
+        int indexA = idA - 126, indexB = idB - 126;
+        int pCell = shields ? indexA * 17 + indexB : (indexA - 16) * 65 + (indexB - 16);
+        int pMatCell = shields ? matA * 8 + matB : matA * 128 + (catA - 2) * 32 + matB * 4 + (catB - 2);
+        return (shields ? "shields" : "armour", pCell, pMatCell, 126);
+    }
 }

@@ -45,6 +45,21 @@ internal static class WorkshopRulesContracts
         if (rank != 6 || tier != 2 || dominant != 6)
             throw new InvalidOperationException($"RankEquipment mismatch: rank={rank}, tier={tier}, dominant={dominant}.");
 
-        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC mixing and MAINMENU ranking without Godot");
+        // MENUC combining table cell math (blades, shields, armour, and invalid cross-kind rejection).
+        var bladeCells = WorkshopRules.CombineCells("blade", 5, 4, 2, "blades", 10, 3, 1);
+        if (bladeCells != ("blades", 5 * 96 + 10, 1 * 500 + 2 * 50 + 0 * 10 + 1, 0))
+            throw new InvalidOperationException($"CombineCells blade mismatch: {bladeCells}.");
+        var shieldCells = WorkshopRules.CombineCells("shield", 128, 3, 0, "shield", 130, 5, 0);
+        if (shieldCells != ("shields", 2 * 17 + 4, 3 * 8 + 5, 126))
+            throw new InvalidOperationException($"CombineCells shield mismatch: {shieldCells}.");
+        var armourCells = WorkshopRules.CombineCells("armour", 145, 2, 3, "armour", 146, 4, 5);
+        if (armourCells != ("armour", (19 - 16) * 65 + (20 - 16), 2 * 128 + 1 * 32 + 4 * 4 + 3, 126))
+            throw new InvalidOperationException($"CombineCells armour mismatch: {armourCells}.");
+        if (WorkshopRules.CombineCells("blade", 5, 4, 2, "shield", 128, 3, 0) != null)
+            throw new InvalidOperationException("CombineCells did not reject blade+shield.");
+        if (WorkshopRules.CombineCells("shield", 128, 3, 0, "armour", 145, 2, 3) != null)
+            throw new InvalidOperationException("CombineCells did not reject shield+armour.");
+
+        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing and MAINMENU ranking without Godot");
     }
 }

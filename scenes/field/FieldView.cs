@@ -3484,35 +3484,18 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         var b = second["record"].AsGodotDictionary();
         int Int(GDictionary d, string key) => d.GetValueOrDefault(key, 0).AsInt32();
         if (!Works(a) || !Works(b)) return "This workshop cannot work that material.";
-        string kindA = first["kind"].AsString(), kindB = second["kind"].AsString();
-        bool blades = kindA is "blade" or "blades", pieces = kindA is "armour" or "shield";
-        bool shields = Int(a, "id") is >= 127 and <= 142;
-        if (blades ? kindB is not ("blade" or "blades") : !pieces || kindB is not ("armour" or "shield") || shields != Int(b, "id") is >= 127 and <= 142)
+        if (WorkshopRules.CombineCells(
+            first["kind"].AsString(), Int(a, "id"), Int(a, "material"), Int(a, "category"),
+            second["kind"].AsString(), Int(b, "id"), Int(b, "material"), Int(b, "category")) is not var (subtable, cell, materialCell, idOffset))
             return "These cannot be combined.";
-
-        int id, materialCell;
-        GArray results, materials, kinds;
-        if (blades)
-        {
-            results = table["results"].AsGodotArray();
-            materials = table["materials"].AsGodotArray();
-            kinds = table["kinds"].AsGodotArray();
-            id = results[Math.Clamp(Int(a, "id"), 0, 95) * 96 + Math.Clamp(Int(b, "id"), 0, 95)].AsInt32();
-            if (id == 0) return "These blades cannot be combined.";
-            materialCell = (Int(a, "material") - 3) * 500 + Int(a, "category") * 50 + (Int(b, "material") - 3) * 10 + Int(b, "category");
-        }
-        else
-        {
-            var piece = table[shields ? "shields" : "armour"].AsGodotDictionary();
-            results = piece["results"].AsGodotArray();
-            materials = piece["materials"].AsGodotArray();
-            kinds = piece["kinds"].AsGodotArray();
-            int indexA = Int(a, "id") - 126, indexB = Int(b, "id") - 126;
-            int cell = shields ? indexA * 17 + indexB : (indexA - 16) * 65 + (indexB - 16);
-            if (cell < 0 || cell >= results.Count || results[cell].AsInt32() == 0) return "These cannot be combined.";
-            id = results[cell].AsInt32() + 126;
-            materialCell = shields ? Int(a, "material") * 8 + Int(b, "material") : Int(a, "material") * 128 + (Int(a, "category") - 2) * 32 + Int(b, "material") * 4 + (Int(b, "category") - 2);
-        }
+        bool blades = subtable == "blades", shields = subtable == "shields";
+        var source = blades ? table : table[subtable].AsGodotDictionary();
+        var results = source["results"].AsGodotArray();
+        var materials = source["materials"].AsGodotArray();
+        var kinds = source["kinds"].AsGodotArray();
+        if (cell < 0 || cell >= results.Count || results[cell].AsInt32() == 0)
+            return blades ? "These blades cannot be combined." : "These cannot be combined.";
+        int id = results[cell].AsInt32() + idOffset;
         int material = materialCell >= 0 && materialCell < materials.Count ? materials[materialCell].AsInt32() : Int(a, "material");
         var kind = kinds[Math.Clamp(blades ? id : id - 126, 0, kinds.Count - 1)].AsGodotDictionary();
         var bonus = table["material_stats"].AsGodotArray()[Math.Clamp(material, 0, 7)].AsGodotArray();
