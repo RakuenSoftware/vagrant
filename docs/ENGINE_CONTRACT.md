@@ -85,7 +85,8 @@ turning, near/far zoom, room-bounds clamping, action views and stick heading
 in portable `System.Numerics` coordinates. `gameplay/field/FieldPlayer.cs`
 owns 30 Hz on-foot locomotion (walking, running, wall sliding, climbing,
 ledge grabs, jumping, ceiling bounces and falling) over the engine-agnostic
-`IFieldActorBody` port.
+`IFieldActorBody` port. `gameplay/field/ResultsState.cs` owns MENUF/ENDING
+score reckoning, rank thresholds, bonus reel selection and 30 Hz timing.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
