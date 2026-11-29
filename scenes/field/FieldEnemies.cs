@@ -644,14 +644,7 @@ public sealed partial class FieldBattle
     /// <paramref name="odds"/>, so always), then, unless held or within 30 frames of the last, the cue its body cries
     /// out with its next order (<see cref="Gaze"/>): 1 alert, 2 calm.
     /// </summary>
-    private void Voice(Combatant c, int cue, int odds)
-    {
-        if (c.Mind is not { } m) return;
-        int roll = Roll(odds);
-        if (m.Held || m.VoiceLockout != 0 || roll >= odds) return;
-        m.VoiceLockout = 30;
-        m.Cue = cue;
-    }
+    private void Voice(Combatant c, int cue, int odds) => _planner.Voice(c, cue, odds);
 
     /// <summary>
     /// Remembers failing on its first planned move's target (BATTLE.PRG 0x800e4c8c: a token held out, or a move made):
@@ -1537,138 +1530,11 @@ public sealed partial class FieldBattle
         if (acted != null && acted.Caster != Ashley) ReleaseToken(acted.Caster);
     }
 
-    /// <summary>
-    /// Everyone heeds a move made (BATTLE.PRG 0x800dc810): each it was made on reacts (<see cref="Heed"/>), then each
-    /// takes sides (<see cref="TakeSides"/>).
-    /// </summary>
-    private void React(Acted? acted)
-    {
-        var fighters = Fighters();
-        foreach (var s in fighters) if (s.Mind != null) Heed(s, acted);
-        foreach (var s in fighters) if (s.Mind != null) TakeSides(s, fighters);
-    }
+    private void React(Acted? acted) =>
+        _planner.React(acted?.Caster, acted?.Action ?? 0, acted?.Target, acted?.TargetHp ?? 0, Fighters(), Ashley,
+            () => { if (_finalForm != null) _finalForm.Unhurt = false; });
 
-    /// <summary>
-    /// How an actor reacts to a move made on it (BATTLE.PRG 0x800dd000), not Ashley, not one it made, nor one of effect
-    /// class 3: help from Ashley may win over one that can be (two in 128-roll odds of 76); help from a foe calms one won
-    /// over; it keeps seeing the maker 28 updates; harm from Ashley calms one won over; harm turns one that retaliates
-    /// on its maker (Ashley only, with bit 26), or else, from one not yet a foe, ends the maker's override of it or
-    /// overrides its own relation for 127 frames, turning on the maker with bit 26.
-    /// </summary>
-    private void Heed(Combatant s, Acted? acted)
-    {
-        if (acted == null || s == Ashley || acted.Target != s || acted.Caster == s || acted.Caster.Mind is not { } ca) return;
-        if (_view.Content.Field.Unheeded(acted.Action)) return;
-        var m = s.Mind!;
-        var c = acted.Caster;
-        var record = _view.Content.Field.Action(acted.Action);
-        if (m.Dormant == 1) m.Dormant = 2;
-        if (Harms(record, acted.Action, s, help: true))
-        {
-            if (c == Ashley && !m.Converted && m.Convertible) Convert(s, false);
-            else if ((ca.Relations[s.Index] >> 6 & 3) == 3) Calm(s);
-        }
-        m.Relations[c.Index] = m.Relations[c.Index] & ~(0x1Fu << 15) | 28u << 15;
-        if (!Harms(record, acted.Action, s, help: false)) return;
-        // Harm from Ashley that costs hit points spoils Guildenstern's final form's swoop (0x800dd220).
-        if (_finalForm is { } form && c == Ashley && s.Hp < acted.TargetHp) form.Unhurt = false;
-        if (c == Ashley && m.Convertible) Calm(s);
-        if (m.Retaliates && (!m.Avenges || c == Ashley)) { Antagonise(s, c); return; }
-        uint own = m.Relations[c.Index];
-        if ((own >> 6 & 3) == 3) return;
-        uint theirs = ca.Relations[s.Index];
-        if ((theirs >> 20 & 0x7F) != 0)
-        {
-            ca.Relations[s.Index] = theirs & ~(0x7Fu << 20) & ~0xC0u | (theirs >> 28 & 3) << 6;
-            return;
-        }
-        m.Relations[c.Index] = own & ~(3u << 28) | 127u << 20 | (own >> 6 & 3) << 28;
-        if (m.Avenges) Antagonise(s, c);
-    }
-
-    /// <summary>Turns an actor on another (BATTLE.PRG 0x800dc784): from not yet a foe, with the alarm and a voiced reaction; its unseen count cleared.</summary>
-    private void Antagonise(Combatant s, Combatant c)
-    {
-        var m = s.Mind!;
-        if ((m.Relations[c.Index] >> 6 & 3) < 3)
-        {
-            m.Lost = true;
-            Flash(s, 6, 40);
-            Voice(s, 2, 128);
-        }
-        m.Relations[c.Index] = m.Relations[c.Index] & 0xFFFF803Fu | 0xC0;
-    }
-
-    /// <summary>
-    /// Takes sides (BATTLE.PRG 0x800dd344): one won over stands with Ashley and those of faction 3, against those hostile
-    /// to her, neither to the rest; one that defends allies turns on whoever its mutual allies are foes to and it sees
-    /// as neither, unless another mutual ally stands with them.
-    /// </summary>
-    private void TakeSides(Combatant s, List<Combatant> fighters)
-    {
-        var m = s.Mind!;
-        if (m.Converted)
-        {
-            foreach (var k in fighters)
-            {
-                if (k.Mind is not { } oa) continue;
-                int r = k == s || k == Ashley || k.Faction == 3 ? 2 : oa.Converted ? 1 : (oa.Relations[0] >> 6 & 3) == 3 ? 3 : 1;
-                if (r == 3) m.Relations[k.Index] &= ~(0x7Fu << 20);
-                m.Relations[k.Index] = m.Relations[k.Index] & ~0xC0u | (uint)r << 6;
-            }
-            return;
-        }
-        if (!m.Defends) return;
-        bool Mutual(Combatant k) => k.Mind is { } km && (m.Relations[k.Index] >> 6 & 3) == 2 && (km.Relations[s.Index] >> 6 & 3) == 2;
-        foreach (var k in fighters)
-        {
-            if (!Mutual(k)) continue;
-            foreach (var j in fighters)
-            {
-                if (j.Index >= 16 || (m.Relations[j.Index] >> 6 & 3) != 1 || (m.Relations[j.Index] & 1) == 0 || (k.Mind!.Relations[j.Index] >> 6 & 3) != 3) continue;
-                bool sided = fighters.Exists(q => Mutual(q) && ((q.Mind!.Relations[j.Index] >> 6 & 3) == 2 || (q.Mind.Relations[j.Index] >> 20 & 0x7F) != 0 && (q.Mind.Relations[j.Index] >> 28 & 3) == 2));
-                if (!sided) Antagonise(s, j);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Wins an actor over (BATTLE.PRG 0x800dc210): unless forced, on a roll under 76 of 128, the second such; then it
-    /// fights by the berserk routine, its own kept, with the won-over mark.
-    /// </summary>
-    private void Convert(Combatant s, bool force)
-    {
-        var m = s.Mind!;
-        if (!force)
-        {
-            if ((_random.Randi() & 0x7F) >= 76) return;
-            if (++m.Conversions < 2) return;
-        }
-        m.Converted = true;
-        m.Calmed = m.Behaviour;
-        m.Behaviour = Behaviour.Berserk;
-        Show(s, 0x80);
-    }
-
-    /// <summary>
-    /// Calms one won over (BATTLE.PRG 0x800dc19c): its count cleared; won over, the mark goes, its relations are set
-    /// anew from its faction and its own routine comes back; one that does not retaliate raises the alarm.
-    /// </summary>
-    private void Calm(Combatant s)
-    {
-        var m = s.Mind!;
-        m.Conversions = 0;
-        if (!m.Converted) return;
-        m.Converted = false;
-        Show(s, 0x40);
-        Relate(s);
-        if (m.Calmed is { } own) { m.Behaviour = own; m.Calmed = null; }
-        if (!m.Retaliates)
-        {
-            Flash(s, 6, 40);
-            Voice(s, 2, 128);
-        }
-    }
+    private void Convert(Combatant s, bool force) => _planner.Convert(s, force);
 
     /// <summary>
     /// Plays a reaction an enemy voiced (the cue in its node's +0x0b, 0x800e48a8) as the actor update takes the command

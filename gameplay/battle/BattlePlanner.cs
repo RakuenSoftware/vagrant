@@ -11,6 +11,7 @@ namespace Wol.Games.Vagrant.Battle;
 public interface IBattlePlannerRules : IBattleRules
 {
     int[] NearRange(int id);
+    bool Unheeded(int id);
     (int Horizon, int Keep)[] PlanPasses();
     int Relation(int faction, bool toPlayer);
     int Sin(int angle);
@@ -544,5 +545,149 @@ public sealed class BattlePlanner
         }
         else mind.Phase = PlanClock + 30 < enemy.Plans[0].Horizon ? 1 : 0;
         return dropped;
+    }
+
+    /// <summary>Voices an AI reaction cue (BATTLE.PRG 0x800e48a8): 1 alert, 2 calm.</summary>
+    public void Voice(BattleFighter c, int cue, int odds)
+    {
+        if (c.Mind is not { } m) return;
+        int roll = (int)(_nextRandom() & (uint)(odds - 1));
+        if (m.Held || m.VoiceLockout != 0 || roll >= odds) return;
+        m.VoiceLockout = 30;
+        m.Cue = cue;
+    }
+
+    /// <summary>Turns an actor hostile toward another (BATTLE.PRG 0x800dc784).</summary>
+    public void Antagonise(BattleFighter s, BattleFighter c)
+    {
+        var m = s.Mind!;
+        if ((m.Relations[c.Index] >> 6 & 3) < 3)
+        {
+            m.Lost = true;
+            Flash(s, 6, 40);
+            Voice(s, 2, 128);
+        }
+        m.Relations[c.Index] = m.Relations[c.Index] & 0xFFFF803Fu | 0xC0;
+    }
+
+    /// <summary>Wins an actor over to Ashley's side (BATTLE.PRG 0x800dc210).</summary>
+    public void Convert(BattleFighter s, bool force)
+    {
+        var m = s.Mind!;
+        if (!force)
+        {
+            if ((_nextRandom() & 0x7F) >= 76) return;
+            if (++m.Conversions < 2) return;
+        }
+        m.Converted = true;
+        m.Calmed = m.Behaviour;
+        m.Behaviour = EnemyBehaviour.Berserk;
+        Show(s, 0x80);
+    }
+
+    /// <summary>Calms a converted actor back to its faction relations and behaviour (BATTLE.PRG 0x800dc19c).</summary>
+    public void Calm(BattleFighter s, IReadOnlyList<BattleFighter> fighters, BattleFighter? ashley)
+    {
+        var m = s.Mind!;
+        m.Conversions = 0;
+        if (!m.Converted) return;
+        m.Converted = false;
+        Show(s, 0x40);
+        Relate(s, fighters, ashley);
+        if (m.Calmed is { } own) { m.Behaviour = own; m.Calmed = null; }
+        if (!m.Retaliates)
+        {
+            Flash(s, 6, 40);
+            Voice(s, 2, 128);
+        }
+    }
+
+    /// <summary>Updates faction alliances for converted actors and defenders (BATTLE.PRG 0x800dd344).</summary>
+    public void TakeSides(BattleFighter s, IReadOnlyList<BattleFighter> fighters, BattleFighter? ashley)
+    {
+        var m = s.Mind!;
+        if (m.Converted)
+        {
+            foreach (var k in fighters)
+            {
+                if (k.Mind is not { } oa) continue;
+                int r = k == s || k == ashley || k.Faction == 3 ? 2 : oa.Converted ? 1 : (oa.Relations[0] >> 6 & 3) == 3 ? 3 : 1;
+                if (r == 3) m.Relations[k.Index] &= ~(0x7Fu << 20);
+                m.Relations[k.Index] = m.Relations[k.Index] & ~0xC0u | (uint)r << 6;
+            }
+            return;
+        }
+        if (!m.Defends) return;
+        bool Mutual(BattleFighter k) => k.Mind is { } km && (m.Relations[k.Index] >> 6 & 3) == 2 && (km.Relations[s.Index] >> 6 & 3) == 2;
+        foreach (var k in fighters)
+        {
+            if (!Mutual(k)) continue;
+            foreach (var j in fighters)
+            {
+                if (j.Index >= 16 || (m.Relations[j.Index] >> 6 & 3) != 1 || (m.Relations[j.Index] & 1) == 0 || (k.Mind!.Relations[j.Index] >> 6 & 3) != 3) continue;
+                bool sided = false;
+                foreach (var q in fighters)
+                    if (Mutual(q) && ((q.Mind!.Relations[j.Index] >> 6 & 3) == 2 || (q.Mind.Relations[j.Index] >> 20 & 0x7F) != 0 && (q.Mind.Relations[j.Index] >> 28 & 3) == 2))
+                    {
+                        sided = true;
+                        break;
+                    }
+                if (!sided) Antagonise(s, j);
+            }
+        }
+    }
+
+    /// <summary>Reacts to an action made on <paramref name="s"/> (BATTLE.PRG 0x800dd000).</summary>
+    public void Heed(
+        BattleFighter s,
+        BattleFighter? caster,
+        int action,
+        BattleFighter? target,
+        int targetHpBefore,
+        IReadOnlyList<BattleFighter> fighters,
+        BattleFighter? ashley,
+        Action? onAshleyHurtTarget = null)
+    {
+        if (caster == null || s == ashley || target != s || caster == s || caster.Mind is not { } ca) return;
+        if (_field.Unheeded(action)) return;
+        var m = s.Mind!;
+        var record = _field.Action(action);
+        if (m.Dormant == 1) m.Dormant = 2;
+        if (Harms(record, action, s, help: true))
+        {
+            if (caster == ashley && !m.Converted && m.Convertible) Convert(s, false);
+            else if ((ca.Relations[s.Index] >> 6 & 3) == 3) Calm(s, fighters, ashley);
+        }
+        m.Relations[caster.Index] = m.Relations[caster.Index] & ~(0x1Fu << 15) | 28u << 15;
+        if (!Harms(record, action, s, help: false)) return;
+        if (caster == ashley && s.Hp < targetHpBefore) onAshleyHurtTarget?.Invoke();
+        if (caster == ashley && m.Convertible) Calm(s, fighters, ashley);
+        if (m.Retaliates && (!m.Avenges || caster == ashley)) { Antagonise(s, caster); return; }
+        uint own = m.Relations[caster.Index];
+        if ((own >> 6 & 3) == 3) return;
+        uint theirs = ca.Relations[s.Index];
+        if ((theirs >> 20 & 0x7F) != 0)
+        {
+            ca.Relations[s.Index] = theirs & ~(0x7Fu << 20) & ~0xC0u | (theirs >> 28 & 3) << 6;
+            return;
+        }
+        m.Relations[caster.Index] = own & ~(3u << 28) | 127u << 20 | (own >> 6 & 3) << 28;
+        if (m.Avenges) Antagonise(s, caster);
+    }
+
+    /// <summary>Everyone heeds an action and takes sides (BATTLE.PRG 0x800dc810).</summary>
+    public void React(
+        BattleFighter? caster,
+        int action,
+        BattleFighter? target,
+        int targetHpBefore,
+        IReadOnlyList<BattleFighter> fighters,
+        BattleFighter? ashley,
+        Action? onAshleyHurtTarget = null)
+    {
+        foreach (var s in fighters)
+            if (s.Mind != null) Heed(s, caster, action, target, targetHpBefore, fighters, ashley, onAshleyHurtTarget);
+        foreach (var s in fighters)
+            if (s.Mind != null) TakeSides(s, fighters, ashley);
     }
 }

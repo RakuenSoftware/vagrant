@@ -22,6 +22,7 @@ internal static class BattlePlannerContracts
         public int PhantomShare(int category) => 0;
         public int CrippledBit(int limb) => 0;
         public int[] NearRange(int id) => new[] { 2, 2, 2, 1 };
+        public bool Unheeded(int id) => false;
         public (int Horizon, int Keep)[] PlanPasses() => new[] { (0, 10), (455, 3), (2900, 3) };
         public int Relation(int faction, bool toPlayer) => faction == 0 ? (toPlayer ? 3 : 2) : 2;
         public int Sin(int angle) => (int)MathF.Round(MathF.Sin(angle * (MathF.PI * 2f) / 4096f) * 4096f);
@@ -139,6 +140,25 @@ internal static class BattlePlannerContracts
         if (enemy.Mind.Shown != 6)
             throw new InvalidOperationException("Show 0x40 did not clear won-over bit.");
 
-        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck and tokens without Godot");
+        // Convert, TakeSides, Heed/React, Calm, Antagonise, Voice.
+        var ally = new BattleFighter { Index = 2, Hp = 100, MaxHp = 100, Faction = 0, Hostile = true, Mind = new EnemyMind { Behaviour = EnemyBehaviour.Fighter } };
+        var trio = new List<BattleFighter> { ashley, enemy, ally };
+        planner.Relate(ally, trio, ashley);
+        enemy.Mind.Convertible = true;
+        enemy.Mind.Behaviour = EnemyBehaviour.Fighter;
+        planner.Convert(enemy, force: true);
+        planner.TakeSides(enemy, trio, ashley);
+        if (!enemy.Mind.Converted || enemy.Mind.Behaviour != EnemyBehaviour.Berserk
+            || BattlePlanner.Relation(enemy, ashley) != 2 || BattlePlanner.Relation(enemy, ally) != 3)
+            throw new InvalidOperationException("Convert + TakeSides did not align converted enemy with Ashley against hostile ally.");
+
+        // Harm from Ashley calms a converted enemy and invokes onAshleyHurtTarget.
+        bool hurtHook = false;
+        enemy.Hp = 90;
+        planner.React(ashley, 10, enemy, 120, trio, ashley, () => hurtHook = true);
+        if (!hurtHook || enemy.Mind.Converted || enemy.Mind.Behaviour != EnemyBehaviour.Fighter || enemy.Mind.Cue != 2)
+            throw new InvalidOperationException("React(harm from Ashley) did not calm converted enemy or fire hurt hook.");
+
+        Console.WriteLine("BATTLE_PLANNER_CONTRACTS_OK: relations, bearing/restore, harms, usability, measure, 3-pass planning, recheck, tokens and faction reactions without Godot");
     }
 }
