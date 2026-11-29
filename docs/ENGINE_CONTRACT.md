@@ -101,6 +101,12 @@ room event trigger evaluation over `IRoomConditionContext`, and
 `gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math.
 `gameplay/field/PlayRecord.cs` owns playthrough kill/attack counts, kill
 streaks, heal bonuses and ENDING/MENUF clear title bits.
+`gameplay/battle/BattleModels.cs` and `gameplay/battle/BattleResolver.cs` own
+the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
+`BattleFighter`, `BattleShape`, `BattleOutcome`, `BattleResolution`) and action
+resolver (hit rolls, physical/magic/healing/trap formulas, limb splits, gear
+wear/drift, status timers/settling, body collision and cost payment) over the
+read-only `IBattleRules` contract implemented by `FieldContent`.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable

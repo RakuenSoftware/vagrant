@@ -16,7 +16,7 @@ namespace Wol.Games.Vagrant.Runtime;
 /// chain to, characters with their animation sets, weapons, visual effects, overlays, the menus' data, and which
 /// bank each sound and music piece plays from. Everything is decoded once per session and kept.
 /// </summary>
-public sealed class FieldContent
+public sealed class FieldContent : Wol.Games.Vagrant.Battle.IBattleRules
 {
     /// <summary>The model-alias byte table in BATTLE.PRG (loaded at 0x80068800), one entry per model id.</summary>
     private const long ModelAliases = 0x800E8960;

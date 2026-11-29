@@ -811,8 +811,8 @@ public sealed partial class FieldBattle
         // It is resolved, and its cost paid, as it sets out (0x80072ec4 then 0x80070f28 with state+12 its index), on
         // what its kind takes: its target, or every fighter its area holds.
         c.Actor.Facing = c.Actor.FacingToward(e.Target.Actor.Position);
-        _links = 0;
-        _exchanges = 1;
+        _resolver.Links = 0;
+        _resolver.Exchanges = 1;
         var blow = Resolve(e.Action, c, Targets(record, c, e.Target, e.Limb), live: true);
         if (EnemySpell(c, e.Action, e.Target, blow)) return;
         _blow = blow;
