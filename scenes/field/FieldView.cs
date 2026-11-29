@@ -2463,11 +2463,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             }
             int frames = fade.Frames + 1;
             _fading[actor] = (frames, fade.Light);
-            var light = fade.Light;
-            float warm = Math.Max(0, 1 - frames * 2 / 31f), cool = frames <= 16 ? 1 : Math.Max(0, 1 - (frames - 16) * 4 / 31f);
+            var (lit, done) = PaletteTransforms.StepDeathFade(new System.Numerics.Vector3(fade.Light.X, fade.Light.Y, fade.Light.Z), frames);
             actor.Tinted = true;
-            Light(actor, new Vector3(light.X * warm * cool, light.Y * warm * cool, light.Z * cool));
-            if (frames >= 16 + 8)
+            Light(actor, new Vector3(lit.X, lit.Y, lit.Z));
+            if (done)
             {
                 actor.Visible = false;
                 actor.Flags &= ~1;
@@ -2511,46 +2510,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             if (!actor.Node.IsInsideTree()) { _materialising.Remove(actor); continue; }
             var palette = _palettes.GetOrCreate(actor.Id);
             var light = state.Tinted ? state.Light : actor.Parent != null ? actor.Parent.Light : FloorLight(actor);
-            int frames = state.Frames;
-            int mode = state.Mode;
-            float step(int fifths) => Math.Clamp(fifths, 0, 31) / 31f;
-            switch (mode)
+            var step = PaletteTransforms.StepMaterialise(palette, state.Mode, state.Frames, new System.Numerics.Vector3(light.X, light.Y, light.Z));
+            if (step.SetTinted) actor.Tinted = true;
+            if (step.Done)
             {
-                case 9:
-                    palette.Floor = System.Numerics.Vector3.One;
-                    actor.Tinted = true;
-                    Light(actor, new Vector3(255, 255, 255));
-                    mode = 10;
-                    frames = 0;
-                    break;
-                case 10:
-                {
-                    frames++;
-                    float floor = step(31 - 2 * frames);
-                    palette.Floor = new System.Numerics.Vector3(floor, floor, floor);
-                    var colour = new Vector3(Math.Max(light.X, 255 - 8 * frames), Math.Max(light.Y, 255 - 8 * frames), Math.Max(light.Z, 255 - 8 * frames));
-                    Light(actor, colour);
-                    if (floor == 0 && colour == light) mode = 11;
-                    break;
-                }
-                case 6:
-                    frames++;
-                    palette.Offset = new System.Numerics.Vector3(step(frames), step(2 * frames), step(2 * frames));
-                    if (frames >= 15) { mode = 7; frames = 0; }
-                    break;
-                case 7:
-                    frames++;
-                    // From here it is drawn added.
-                    palette.Add = true;
-                    palette.Offset = new System.Numerics.Vector3(step(15) - 4 * frames / 31f, step(30) - 4 * frames / 31f, step(30) - 4 * frames / 31f);
-                    if (4 * frames >= 31 + 30) mode = 8;
-                    break;
-            }
-            if (mode is 8 or 11)
-            {
-                if (mode == 8) actor.Visible = false;
-                palette.Floor = palette.Offset = System.Numerics.Vector3.Zero;
-                palette.Add = false;
+                if (step.HideActor) actor.Visible = false;
                 ShowPalette(actor.Id, palette);
                 _palettes.Remove(actor.Id);
                 actor.Tinted = state.Tinted;
@@ -2558,7 +2522,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 _materialising.Remove(actor);
                 continue;
             }
-            _materialising[actor] = (mode, frames, state.Tinted, state.Light);
+            if (step.Light is { } lit) Light(actor, new Vector3(lit.X, lit.Y, lit.Z));
+            _materialising[actor] = (step.Mode, step.Frames, state.Tinted, state.Light);
         }
     }
 

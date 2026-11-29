@@ -84,4 +84,73 @@ public sealed class PaletteTransforms
             apply(target, palette);
         }
     }
+
+    /// <summary>
+    /// Advances a retail opcode 71 / hopper materialise effect (BATTLE.PRG 0x800AC37C / 0x800AB9A4):
+    /// modes 9 -> 10 -> 11 (reappear from white) and 6 -> 7 -> 8 (vanish via additive fade out).
+    /// </summary>
+    public static (int Mode, int Frames, bool Done, bool HideActor, bool SetTinted, Vector3? Light) StepMaterialise(
+        PaletteState palette, int mode, int frames, Vector3 baseLight)
+    {
+        static float StepFifths(int fifths) => Math.Clamp(fifths, 0, 31) / 31f;
+        bool setTinted = false;
+        Vector3? light = null;
+
+        switch (mode)
+        {
+            case 9:
+                palette.Floor = Vector3.One;
+                setTinted = true;
+                light = new Vector3(255, 255, 255);
+                mode = 10;
+                frames = 0;
+                break;
+            case 10:
+            {
+                frames++;
+                float floor = StepFifths(31 - 2 * frames);
+                palette.Floor = new Vector3(floor, floor, floor);
+                var colour = new Vector3(
+                    Math.Max(baseLight.X, 255 - 8 * frames),
+                    Math.Max(baseLight.Y, 255 - 8 * frames),
+                    Math.Max(baseLight.Z, 255 - 8 * frames));
+                light = colour;
+                if (floor == 0 && colour == baseLight) mode = 11;
+                break;
+            }
+            case 6:
+                frames++;
+                palette.Offset = new Vector3(StepFifths(frames), StepFifths(2 * frames), StepFifths(2 * frames));
+                if (frames >= 15) { mode = 7; frames = 0; }
+                break;
+            case 7:
+                frames++;
+                palette.Add = true;
+                palette.Offset = new Vector3(
+                    StepFifths(15) - 4 * frames / 31f,
+                    StepFifths(30) - 4 * frames / 31f,
+                    StepFifths(30) - 4 * frames / 31f);
+                if (4 * frames >= 31 + 30) mode = 8;
+                break;
+        }
+
+        if (mode is 8 or 11)
+        {
+            palette.Floor = palette.Offset = Vector3.Zero;
+            palette.Add = false;
+            return (mode, frames, Done: true, HideActor: mode == 8, SetTinted: false, Light: baseLight);
+        }
+        return (mode, frames, Done: false, HideActor: false, SetTinted: setTinted, Light: light);
+    }
+
+    /// <summary>
+    /// Computes the retail felled-enemy death fade light (BATTLE.PRG 0x800AB9A4 states 2-3):
+    /// R and G drain by 2/31 per frame for 16 frames (leaving blue), then all channels drain by 4/31 for 8 frames.
+    /// </summary>
+    public static (Vector3 Light, bool Done) StepDeathFade(Vector3 baseLight, int frames)
+    {
+        float warm = Math.Max(0, 1 - frames * 2 / 31f);
+        float cool = frames <= 16 ? 1 : Math.Max(0, 1 - (frames - 16) * 4 / 31f);
+        return (new Vector3(baseLight.X * warm * cool, baseLight.Y * warm * cool, baseLight.Z * cool), frames >= 24);
+    }
 }

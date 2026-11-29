@@ -98,7 +98,8 @@ lids/doors and moving platforms/lifts. `gameplay/field/RoomCrates.cs` owns
 crate and magnetic block lifting, placing, repulsion, pushing, breaking,
 collapsing and stacked-crate falling. `gameplay/field/RoomConditions.cs` owns
 room event trigger evaluation over `IRoomConditionContext`, and
-`gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math.
+`gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math,
+opcode 71 / hopper materialise sequences and felled-enemy death fades.
 `gameplay/field/PlayRecord.cs` owns playthrough kill/attack counts, kill
 streaks, heal bonuses, Break Art and Battle Ability progression, MAP% reckoning
 and ENDING/MENUF clear title bits.

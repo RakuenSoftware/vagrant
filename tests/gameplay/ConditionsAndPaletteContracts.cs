@@ -39,7 +39,29 @@ internal static class ConditionsAndPaletteContracts
         if (!state.Identity)
             throw new InvalidOperationException("Palette op 8 with fade 0 did not restore identity immediately.");
 
-        Console.WriteLine("CONDITIONS_AND_PALETTE_CONTRACTS_OK: room event triggers and 30 Hz palette fades without Godot");
+        // 3. StepMaterialise: appear (9 -> 10 -> 11) and vanish (6 -> 7 -> 8).
+        var baseLight = new Vector3(128, 128, 128);
+        var appear = new PaletteState();
+        var s = PaletteTransforms.StepMaterialise(appear, 9, 0, baseLight);
+        if (s.Mode != 10 || !s.SetTinted || s.Light != new Vector3(255, 255, 255) || appear.Floor != Vector3.One)
+            throw new InvalidOperationException("Materialise mode 9 did not set white floor and full light.");
+        for (int i = 0; i < 16 && !s.Done; i++) s = PaletteTransforms.StepMaterialise(appear, s.Mode, s.Frames, baseLight);
+        if (!s.Done || s.HideActor || appear.Floor != Vector3.Zero)
+            throw new InvalidOperationException("Materialise appear did not complete cleanly at mode 11.");
+
+        var vanish = new PaletteState();
+        s = (6, 0, false, false, false, null);
+        for (int i = 0; i < 40 && !s.Done; i++) s = PaletteTransforms.StepMaterialise(vanish, s.Mode, s.Frames, baseLight);
+        if (!s.Done || !s.HideActor || vanish.Add || vanish.Offset != Vector3.Zero)
+            throw new InvalidOperationException("Materialise vanish did not hide actor and reset palette at mode 8.");
+
+        // 4. StepDeathFade: warm drain to blue at frame 16, done at frame 24.
+        var (midLight, midDone) = PaletteTransforms.StepDeathFade(baseLight, 16);
+        var (endLight, endDone) = PaletteTransforms.StepDeathFade(baseLight, 24);
+        if (midDone || midLight.X != 0 || midLight.Y != 0 || midLight.Z != 128 || !endDone || endLight != Vector3.Zero)
+            throw new InvalidOperationException("StepDeathFade warm/cool drain mismatch.");
+
+        Console.WriteLine("CONDITIONS_AND_PALETTE_CONTRACTS_OK: room event triggers, 30 Hz palette fades, materialise and death fade without Godot");
     }
 
     private sealed class FakeContext : IRoomConditionContext
