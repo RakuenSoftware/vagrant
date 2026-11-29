@@ -4093,41 +4093,27 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// 10, a defense in time one at any time, each only up to the next requirement; BATTLE.PRG 0x8006FD1C), and how
     /// many abilities have been reclaimed so far (of 22).
     /// </summary>
-    public int AbilityPoints, AbilitiesReclaimed;
+    public int AbilityPoints { get => Record.AbilityPoints; set => Record.AbilityPoints = value; }
+    public int AbilitiesReclaimed { get => Record.AbilitiesReclaimed; set => Record.AbilitiesReclaimed = value; }
+
+    private int[] AbilityRequirements()
+    {
+        if (!_content.Has("battle_abilities")) return Array.Empty<int>();
+        return ToInts(_content.Data("battle_abilities")["requirements"].AsGodotArray());
+    }
 
     /// <summary>A link or a defense in time: one point towards the next reclaim, up to its requirement.</summary>
-    public void CountAbilityPoint(bool chain)
-    {
-        Flags[0xb8] = 1; // BATTLE.PRG 0x800702c4: a successful chain/defense ability was used this game.
-        if (chain && FlagValue(0x82) < 10) return;
-        if (!_content.Has("battle_abilities")) return;
-        var needed = _content.Data("battle_abilities")["requirements"].AsGodotArray();
-        if (AbilitiesReclaimed < needed.Count && AbilityPoints < needed[AbilitiesReclaimed].AsInt32()) AbilityPoints++;
-    }
+    public void CountAbilityPoint(bool chain) => Record.CountAbilityPoint(chain, FlagValue(0x82), AbilityRequirements(), Flags);
 
     /// <summary>Whether enough points stand for the next reclaim (BATTLE.PRG 0x8006F760).</summary>
-    public bool AbilityDue()
-    {
-        if (!_content.Has("battle_abilities")) return false;
-        var needed = _content.Data("battle_abilities")["requirements"].AsGodotArray();
-        return AbilitiesReclaimed < needed.Count && AbilityPoints >= needed[AbilitiesReclaimed].AsInt32();
-    }
+    public bool AbilityDue() => Record.AbilityDue(AbilityRequirements());
 
     /// <summary>The next Break Art of Ashley's weapon category whose kills stand, or -1 (BATTLE.PRG 0x8006F760).</summary>
     public int ArtDue()
     {
-        if (Battle?.Ashley is not { } ashley || ashley.Category <= 0) return -1;
-        int category = ashley.Category, row = category % 10, learned = ArtsLearned(category);
-        if (learned >= 4) return -1;
-        var thresholds = _content.Data("spells")["art_kills"].AsGodotArray()[row].AsGodotArray();
-        return ArtKills[row] >= thresholds[learned].AsInt32() ? 184 + (category - 1) * 4 + learned : -1;
-    }
-
-    private int ArtsLearned(int category)
-    {
-        int learned = 0;
-        while (learned < 4 && Arts.Contains(184 + (category - 1) * 4 + learned)) learned++;
-        return learned;
+        if (Battle?.Ashley is not { } ashley) return -1;
+        var table = _content.Data("spells")["art_kills"].AsGodotArray();
+        return Record.ArtDue(ashley.Category, Arts, (row, learned) => table[row].AsGodotArray()[learned].AsInt32());
     }
     public int MaxChain { get => Record.MaxChain; set => Record.MaxChain = value; }
     public int HealCount { get => Record.HealCount; set => Record.HealCount = value; }
@@ -4167,11 +4153,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// </summary>
     public void CountKill()
     {
-        if (Battle?.Ashley is not { } ashley || FlagValue(0x82) < 10) return;
-        int row = ashley.Category % 10, category = row == 0 ? 10 : row, learned = ArtsLearned(category);
-        if (learned >= 4) return;
-        var thresholds = _content.Data("spells")["art_kills"].AsGodotArray()[row].AsGodotArray();
-        if (ArtKills[row] < thresholds[learned].AsInt32()) ArtKills[row]++;
+        if (Battle?.Ashley is not { } ashley) return;
+        var table = _content.Data("spells")["art_kills"].AsGodotArray();
+        Record.CountArtKill(ashley.Category, FlagValue(0x82), Arts, (row, learned) => table[row].AsGodotArray()[learned].AsInt32());
     }
 
     /// <summary>Set as Ashley's action ends, so that a reclaim due then opens (BATTLE.PRG 0x8006F89C).</summary>

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using Godot;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -29,17 +30,15 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// </summary>
 public sealed partial class Minimap : RetailScreen
 {
-    private const float Cos = 2633f / 4096, Sin = 3138f / 4096, Depth = 256, H = 512;
-    private static readonly Rect2 Area = new(216, 156, 96, 64);
+    private static readonly Rect2 Area = new(MinimapState.AreaX, MinimapState.AreaY, MinimapState.AreaWidth, MinimapState.AreaHeight);
 
+    private readonly MinimapState _state = new();
     private readonly List<(GDictionary Room, bool Current)> _rooms = new();
     private Func<int, bool> _open = _ => true;
     private int _entered = -1;
     private Texture2D? _cursor;
     private Control _area = null!, _frame = null!;
-    private float _yaw;
-    private bool _shown, _drawn;
-    private int _slide, _pulse, _blink, _ticks;
+    private int _ticks;
 
     public void Configure(Texture2D? cursor)
     {
@@ -86,32 +85,28 @@ public sealed partial class Minimap : RetailScreen
     /// <summary>The frame's state: whether the map shows, the camera's yaw and whether the weapon is drawn.</summary>
     public void Set(bool shown, float yaw, bool drawn)
     {
-        if (yaw != _yaw) _area.QueueRedraw();
-        if (drawn != _drawn) _frame.QueueRedraw();
-        (_shown, _yaw, _drawn) = (shown, yaw, drawn);
+        var (areaDirty, frameDirty) = _state.Set(shown, yaw, drawn);
+        if (areaDirty) _area.QueueRedraw();
+        if (frameDirty) _frame.QueueRedraw();
     }
 
     /// <summary>Steps on the 30 Hz frame: the slide, the frame's pulse and the containers' blink.</summary>
     public override void _PhysicsProcess(double delta)
     {
         if ((++_ticks & 1) != 0) return;
-        int slide = _slide;
-        _slide = _shown ? Math.Min(8, _slide + 1) : Math.Max(0, _slide - 2);
-        _pulse = _drawn ? _pulse + 1 : 0;
-        bool blink = (_blink & 16) != 0;
-        _blink++;
-        if (slide != _slide || blink != ((_blink & 16) != 0)) _area.QueueRedraw();
-        if (slide != _slide || _drawn) _frame.QueueRedraw();
+        var (areaDirty, frameDirty) = _state.Step30Hz();
+        if (areaDirty) _area.QueueRedraw();
+        if (frameDirty) _frame.QueueRedraw();
     }
 
     private void DrawFrame()
     {
-        if (_slide <= 0) return;
+        if (_state.Slide <= 0) return;
         var unit = Unit;
         Color[] colours;
-        if (_drawn)
+        if (_state.Drawn)
         {
-            int shade = 128 - (int)(Math.Sin(_pulse * 256 * Math.Tau / 4096) * 4096) / 64;
+            int shade = _state.DrawnRedShade;
             Color Red(int r) => Color.Color8((byte)Math.Clamp(r, 0, 255), 0, 0);
             colours = new[] { Red(shade), Red(shade + 32), Red(shade + 63), Red(shade + 32), Red(shade) };
         }
@@ -126,17 +121,12 @@ public sealed partial class Minimap : RetailScreen
 
     private void DrawArea()
     {
-        if (_slide <= 0 || _rooms.Count == 0) return;
+        if (_state.Slide <= 0 || _rooms.Count == 0) return;
         var unit = Unit;
-        float angle = (0x800 - _yaw) * Mathf.Tau / 4096, s = Mathf.Sin(angle), c = Mathf.Cos(angle);
-        var centre = new Vector2(392 - _slide * 16, 196);
-        // Screen points inside the clipped area, in window pixels from its corner.
         Vector2 Project(GArray v)
         {
-            float x = v[0].AsSingle(), y = v[1].AsSingle(), z = v[2].AsSingle();
-            float px = c * x + s * z, py = s * Sin * x + Cos * y - c * Sin * z, pz = -s * Cos * x + Sin * y + c * Cos * z + Depth;
-            var screen = centre + new Vector2(px, py) * H / Math.Max(1, pz);
-            return (screen.Floor() - Area.Position + new Vector2(0.5f, 0.5f)) * unit;
+            var p = _state.ProjectLocal(new(v[0].AsSingle(), v[1].AsSingle(), v[2].AsSingle()));
+            return new Vector2(p.X, p.Y) * unit;
         }
         var floor = new Color(0, 127 / 255f, 63 / 255f, 0.5f);
         for (int r = _rooms.Count - 1; r >= 0; r--)
@@ -185,7 +175,7 @@ public sealed partial class Minimap : RetailScreen
                     continue;
                 }
                 Color colour;
-                if ((flags & 0x10) != 0) { if ((_blink & 16) == 0) continue; colour = Color.Color8(255, 0, 127); }
+                if ((flags & 0x10) != 0) { if (!_state.BlinkOn) continue; colour = Color.Color8(255, 0, 127); }
                 else if ((flags & 4) != 0) colour = Color.Color8(0, 127, 255);
                 else if ((flags & 0x1F) == 0) colour = Color.Color8(127, 127, 127);
                 else continue;

@@ -100,7 +100,10 @@ collapsing and stacked-crate falling. `gameplay/field/RoomConditions.cs` owns
 room event trigger evaluation over `IRoomConditionContext`, and
 `gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math.
 `gameplay/field/PlayRecord.cs` owns playthrough kill/attack counts, kill
-streaks, heal bonuses, MAP% reckoning and ENDING/MENUF clear title bits.
+streaks, heal bonuses, Break Art and Battle Ability progression, MAP% reckoning
+and ENDING/MENUF clear title bits.
+`gameplay/field/MinimapState.cs` owns the 30 Hz field minimap slide, blink,
+drawn-weapon pulse and 50-degree perspective projection.
 `gameplay/field/MemoryCardState.cs` owns the 30 Hz memory-card SAVE/LOAD
 state machine, slide-stop animations, overwrite prompts and card-slot selection.
 `gameplay/field/MapScreenState.cs` owns the 30 Hz area-map screen (MENU5)

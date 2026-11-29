@@ -17,7 +17,7 @@ public sealed class PlayRecord
     public readonly int[] ArtKills = new int[10];
     public readonly HashSet<int> TimeTrials = new();
 
-    public int MaxChain, HealCount, Clears, BestMapPercent, RunSaveCount;
+    public int MaxChain, HealCount, Clears, BestMapPercent, RunSaveCount, AbilityPoints, AbilitiesReclaimed;
     public long StreakScore, OtherScore, BestClearMinutes;
     public uint Titles;
     // Older saves predate the native per-game usage flags; their missing history cannot earn no-use titles.
@@ -26,6 +26,44 @@ public sealed class PlayRecord
     private int _streakClass = -1, _streakKills, _streakCategory = -1, _weaponStreak;
 
     public int TitleCount => BitOperations.PopCount(Titles & 0xFFFF);
+
+    /// <summary>A link or defense in time: one point towards the next reclaim, up to its requirement.</summary>
+    public void CountAbilityPoint(bool chain, int storyStage, IReadOnlyList<int> requirements, int[] flags)
+    {
+        if (0xb8 < flags.Length) flags[0xb8] = 1;
+        if (chain && storyStage < 10) return;
+        if (AbilitiesReclaimed < requirements.Count && AbilityPoints < requirements[AbilitiesReclaimed]) AbilityPoints++;
+    }
+
+    /// <summary>Whether enough points stand for the next battle-ability reclaim (BATTLE.PRG 0x8006F760).</summary>
+    public bool AbilityDue(IReadOnlyList<int> requirements) =>
+        AbilitiesReclaimed < requirements.Count && AbilityPoints >= requirements[AbilitiesReclaimed];
+
+    /// <summary>Number of Break Arts learned (0..4) for weapon category (1..10).</summary>
+    public static int ArtsLearned(int category, ICollection<int> arts)
+    {
+        int learned = 0;
+        while (learned < 4 && arts.Contains(184 + (category - 1) * 4 + learned)) learned++;
+        return learned;
+    }
+
+    /// <summary>The next Break Art of <paramref name="weaponCategory"/> whose kills stand, or -1.</summary>
+    public int ArtDue(int weaponCategory, ICollection<int> arts, Func<int, int, int> thresholdAt)
+    {
+        if (weaponCategory <= 0) return -1;
+        int row = weaponCategory % 10, learned = ArtsLearned(weaponCategory, arts);
+        if (learned >= 4) return -1;
+        return ArtKills[row] >= thresholdAt(row, learned) ? 184 + (weaponCategory - 1) * 4 + learned : -1;
+    }
+
+    /// <summary>Counts a kill by Ashley's hand towards the Break Arts of her weapon's category (BATTLE.PRG 0x80085500).</summary>
+    public void CountArtKill(int weaponCategory, int storyStage, ICollection<int> arts, Func<int, int, int> thresholdAt)
+    {
+        if (storyStage < 10) return;
+        int row = weaponCategory % 10, category = row == 0 ? 10 : row, learned = ArtsLearned(category, arts);
+        if (learned >= 4) return;
+        if (ArtKills[row] < thresholdAt(row, learned)) ArtKills[row]++;
+    }
 
     /// <summary>Adds the heal bonus (100,000 less 100 per heal since the last results screen) and resets HealCount.</summary>
     public void ApplyHealBonus()
