@@ -64,6 +64,26 @@ internal static class BattleNavGridContracts
         if (nav.ClampToBounds((-2, 9)) != (0, 3) || !nav.InBounds((3, 3)) || nav.InBounds((4, 0)))
             throw new InvalidOperationException("Bounds clamp/check failed.");
 
-        Console.WriteLine("BATTLE_NAV_GRID_CONTRACTS_OK: survey, pit flood-fill, trap/reserve marks, crate stacks and bounds without Godot");
+        // TileFree, Ahead, WalkFree, Occupied, FlyFree.
+        var mover = new BattleFighter { Index = 1, Mind = new EnemyMind { Tile = (0, 2), Girth = 40, Radius = 40, Head = 128, Shuns = 4 } };
+        var blocker = new BattleFighter { Index = 2, Mind = new EnemyMind { Tile = (0, 3), Girth = 40, Radius = 40, Head = 128 } };
+        var pos = new System.Collections.Generic.Dictionary<BattleFighter, System.Numerics.Vector3>
+        {
+            [mover] = new(64, 0, 2 * 128 + 100),
+            [blocker] = new(64, 0, 3 * 128 + 30),
+        };
+        if (nav.TileFree(mover, (2, 2), pos.Keys, k => pos[k]) != 0)
+            throw new InvalidOperationException("TileFree did not reject shunned trap tile (2,2).");
+        if (nav.TileFree(mover, (0, 3), pos.Keys, k => pos[k]) != -1)
+            throw new InvalidOperationException("TileFree did not report occupied (-1) on blocker tile.");
+        if (nav.Ahead(mover, 4, pos[mover], pos.Keys, k => pos[k]) != 3)
+            throw new InvalidOperationException("Ahead(south) did not detect blocker index+1 (3).");
+        if (nav.WalkFree(mover, 4, pos[mover], pos.Keys, k => pos[k]))
+            throw new InvalidOperationException("WalkFree(south) should be blocked by actor ahead.");
+        nav.ResetProbe(mover.Mind);
+        if (nav.Occupied(mover, 4, 1, pos[mover], new[] { new System.Numerics.Vector3(64, 0, 2 * 128 + 130) }, pos.Keys, k => pos[k]) != 1)
+            throw new InvalidOperationException("Occupied did not detect active platform ahead.");
+
+        Console.WriteLine("BATTLE_NAV_GRID_CONTRACTS_OK: survey, pit flood-fill, trap/reserve marks, crate stacks, bounds and directional probes without Godot");
     }
 }

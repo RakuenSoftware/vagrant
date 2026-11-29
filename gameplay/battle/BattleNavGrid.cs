@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 
 namespace Wol.Games.Vagrant.Battle;
 
@@ -207,4 +208,150 @@ public sealed class BattleNavGrid
 
     public (int X, int Z) ClampToBounds((int X, int Z) tile) =>
         (Math.Clamp(tile.X, Bounds.MinX, Bounds.MaxX), Math.Clamp(tile.Z, Bounds.MinZ, Bounds.MaxZ));
+
+    public const int Cruise = -128;
+
+    private EnemyMind? _testing;
+    private int _tested, _free, _looked;
+    private readonly int[] _found = new int[8];
+
+    /// <summary>Starts the frame's directional probe cache afresh for an actor (0x800db080).</summary>
+    public void ResetProbe(EnemyMind m)
+    {
+        _testing = m;
+        _tested = _free = _looked = 0;
+    }
+
+    /// <summary>Whether an actor may stand on tile <paramref name="t"/> (0x800d954c): 0 blocked, -1 occupied, 1 free.</summary>
+    public int TileFree<T>(T c, (int X, int Z) t, IEnumerable<T> combatants, Func<T, Vector3> placed) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (t == m.Memory || (uint)t.X >= (uint)Width || (uint)t.Z >= (uint)Depth || (Cell(t) & (m.Shuns << 8 | 0x80B0)) != 0) return 0;
+        int cx = t.X * 128 + 64, cz = t.Z * 128 + 64, cy = FloorOf(t);
+        foreach (var k in combatants)
+        {
+            if (ReferenceEquals(k, c) || k.Dead || k.Mind is not { } km || k.Index >= 16) continue;
+            var at = placed(k);
+            int r = km.Girth + m.Girth;
+            if (Math.Abs((int)at.X - cx) <= r && Math.Abs((int)at.Y - cy) <= 128 && Math.Abs((int)at.Z - cz) <= r) return -1;
+        }
+        return 1;
+    }
+
+    /// <summary>The actor ahead in direction <paramref name="d"/> (index + 1, or 0 none; 0x800d98e8), cached per frame.</summary>
+    public int Ahead<T>(T c, int d, Vector3 p, IEnumerable<T> combatants, Func<T, Vector3> placed) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (_testing != m) ResetProbe(m);
+        if ((_looked >> d & 1) != 0) return _found[d];
+        var (dx, dz) = Directions[d];
+        int px = (int)p.X + m.ReachBonus * dx, pz = (int)p.Z + m.ReachBonus * dz;
+        int toward = Toward((px >> 7) - m.Tile.X, (pz >> 7) - m.Tile.Z);
+        int y = toward < 0 || Walled(m.Tile, toward) ? (int)p.Y : FloorOf((px >> 7, pz >> 7));
+        int found = 0;
+        foreach (var k in combatants)
+        {
+            if (ReferenceEquals(k, c) || k.Dead || k.Mind is not { } km || k.Index >= 16) continue;
+            var at = placed(k);
+            int ex = (int)at.X - px, ey = (int)at.Y - y, ez = (int)at.Z - pz;
+            if (dx > 0 && ex < 0 || dx < 0 && ex > 0 || dz > 0 && ez < 0 || dz < 0 && ez > 0) continue;
+            int r = km.Girth + km.ReachBonus + m.Girth;
+            if (Math.Abs(ex) <= r && Math.Abs(ez) <= r && Math.Abs(ey) <= (m.Head + km.Head) >> 1) { found = k.Index + 1; break; }
+        }
+        _looked |= 1 << d;
+        return _found[d] = found;
+    }
+
+    /// <summary>Whether a walker may step in direction <paramref name="d"/> (0x800d9b6c), cached per frame.</summary>
+    public bool WalkFree<T>(T c, int d, Vector3 p, IEnumerable<T> combatants, Func<T, Vector3> placed) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (_testing != m) ResetProbe(m);
+        if ((_tested >> d & 1) != 0) return (_free >> d & 1) != 0;
+        int key = d;
+        bool blocked = Ahead(c, d, p, combatants, placed) != 0;
+        if (!blocked)
+        {
+            int hx = ((int)p.X & 0xFFFF) >> 6 & 0xFF, hz = ((int)p.Z & 0xFFFF) >> 6 & 0xFF;
+            var n = ((hx + Directions[d].X) >> 1, (hz + Directions[d].Z) >> 1);
+            if (n != m.Tile)
+            {
+                if ((d & 1) != 0) key = Toward(n.Item1 - m.Tile.X, n.Item2 - m.Tile.Z) & 7;
+                if (Walls == null) blocked = Walled(m.Tile, key);
+                else blocked = m.Memory == n || (WallsOf(m.Tile) >> key & 1) != 0;
+                if (!blocked)
+                {
+                    int a = Cell(n);
+                    blocked = (a & 0x10) != 0 && !m.Wades || (a & 0xA0) != 0 || (m.Shuns & a >> 8) != 0;
+                    if (!blocked && m.Routes && !m.CrossesZones && (Cell(m.Tile) & 15) != (a & 15)) blocked = (m.Passage & 15) != (a & 15);
+                    if (!blocked) blocked = CrateCount(m.Tile) < CrateCount(n);
+                }
+            }
+        }
+        _tested |= 1 << key;
+        _free = blocked ? _free & ~(1 << key) : _free | 1 << key;
+        return !blocked;
+    }
+
+    /// <summary>What stands in a flyer's way in direction <paramref name="d"/> (0x800e02b4), cached per frame.</summary>
+    public int Occupied<T>(
+        T c,
+        int d,
+        int scale,
+        Vector3 p,
+        IEnumerable<Vector3> activePlatforms,
+        IEnumerable<T> combatants,
+        Func<T, Vector3> position) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (_testing != m) ResetProbe(m);
+        if ((_looked >> d & 1) != 0) return _found[d];
+        var (dx, dz) = Directions[d];
+        int px = (int)p.X + dx * m.ReachBonus * scale, py = (int)p.Y, pz = (int)p.Z + dz * m.ReachBonus * scale;
+        bool Behind(int ex, int ez) => scale != 0 && (dx > 0 && ex < 0 || dx < 0 && ex > 0 || dz > 0 && ez < 0 || dz < 0 && ez > 0);
+        int found = 0;
+        foreach (var plat in activePlatforms)
+        {
+            int ex = (int)plat.X - px, ez = (int)plat.Z - pz;
+            if (Behind(ex, ez)) continue;
+            if (Math.Abs(ex) <= m.Radius + 96 && Math.Abs(ez) <= m.Radius + 96 && Math.Abs((int)plat.Y - py) <= (m.Head + 32) >> 1)
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (found == 0)
+            foreach (var k in combatants)
+            {
+                if (ReferenceEquals(k, c) || k.Dead || k.Index is 0 or >= 16 || k.Mind is not { } km) continue;
+                var at = position(k);
+                int ex = (int)at.X - px, ez = (int)at.Z - pz;
+                if (Behind(ex, ez)) continue;
+                int r = km.Radius + m.Radius + km.ReachBonus;
+                if (Math.Abs(ex) <= r && Math.Abs(ez) <= r && Math.Abs((int)at.Y - py) <= (m.Head + km.Head) >> 1) { found = k.Index + 1; break; }
+            }
+        _looked |= 1 << d;
+        return _found[d] = found;
+    }
+
+    /// <summary>Whether a flyer may move in direction <paramref name="d"/> (0x800e0678), cached per frame.</summary>
+    public bool FlyFree<T>(
+        T c,
+        int d,
+        Vector3 p,
+        IEnumerable<Vector3> activePlatforms,
+        IEnumerable<T> combatants,
+        Func<T, Vector3> position) where T : BattleFighter
+    {
+        var m = c.Mind!;
+        if (_testing != m) ResetProbe(m);
+        if ((_tested >> d & 1) != 0) return (_free >> d & 1) != 0;
+        var n = Step(m.Tile, d);
+        bool blocked = Occupied(c, d, 1, p, activePlatforms, combatants, position) != 0
+            || !InBounds(n) || (Cell(n) & 0x40) != 0 || n == m.Memory;
+        if (!blocked && Ceiling != 0 && FloorOf(n) + Cruise < Ceiling) return false;
+        _tested |= 1 << d;
+        _free = blocked ? _free & ~(1 << d) : _free | 1 << d;
+        return !blocked;
+    }
 }

@@ -29,12 +29,8 @@ public sealed partial class FieldBattle
 
     private readonly BattleNavGrid _nav = new();
     private int _claimed;
-    /// <summary>The direction tests made this frame (0x1f8003d0: tested, free) and the actors found in each direction (0x1f8003d2, 0x1f8003d4), and whose.</summary>
-    private int _tested, _free, _looked;
-    private readonly int[] _found = new int[8];
-    private Mind? _testing;
     /// <summary>The height a flyer cruises above the floor (+0xbe) and its clearance over a straight route (+0xbc).</summary>
-    private const int Cruise = -128, Clearance = -256;
+    private const int Cruise = BattleNavGrid.Cruise, Clearance = -256;
 
     /// <summary>Reads the room for the enemies' movement as the room loads (BATTLE.PRG 0x800e6f9c).</summary>
     private void Survey()
@@ -93,158 +89,31 @@ public sealed partial class FieldBattle
     /// <summary>Where another stands for the tile tests (BATTLE.PRG 0x800d954c, 0x800d98e8): bound for a tile mid-leap or warp, else where it is.</summary>
     private static Vector3 Placed(Combatant k) => k.Index != 0 && k.BodyBusy && k.Mind != null ? ToGodot(k.Mind.Bound) : k.Actor.Position;
 
-    /// <summary>Starts the frame's tests afresh for an actor (the scratch word cleared, 0x800db080).</summary>
-    private void Afresh(Mind m)
-    {
-        _testing = m;
-        _tested = _free = _looked = 0;
-    }
+    private void Afresh(Mind m) => _nav.ResetProbe(m);
 
-    /// <summary>
-    /// Whether an actor may stand on a tile (BATTLE.PRG 0x800d954c): 0 on the tile it remembers failing on, off the map
-    /// or marked (0x80b0 and the marks it shuns); -1 where another, or where another is bound, stands within both
-    /// girths and 128 of its floor; else 1.
-    /// </summary>
-    private int TileFree(Combatant c, (int X, int Z) t)
-    {
-        var m = c.Mind!;
-        if (t == m.Memory || (uint)t.X >= (uint)_nav.Width || (uint)t.Z >= (uint)_nav.Depth || (Cell(t) & (m.Shuns << 8 | 0x80B0)) != 0) return 0;
-        int cx = t.X * 128 + 64, cz = t.Z * 128 + 64, cy = FloorOf(t);
-        foreach (var k in Combatants.Values)
-        {
-            if (k == c || k.Dead || k.Mind is not { } km || k.Index >= 16) continue;
-            var at = Placed(k);
-            int r = km.Girth + m.Girth;
-            if (Math.Abs((int)at.X - cx) <= r && Math.Abs((int)at.Y - cy) <= 128 && Math.Abs((int)at.Z - cz) <= r) return -1;
-        }
-        return 1;
-    }
+    private int TileFree(Combatant c, (int X, int Z) t) =>
+        _nav.TileFree(c, t, Combatants.Values, k => ToNumerics(Placed(k)));
 
-    /// <summary>Whether it can stand on a tile (<see cref="TileFree"/> above 0).</summary>
     private bool Walkable(Combatant c, (int X, int Z) tile) => TileFree(c, tile) > 0;
 
-    /// <summary>
-    /// The actor in a direction (BATTLE.PRG 0x800d98e8), its index and one, 0 none: from a point its reach extension
-    /// ahead (at the floor there, or its own height when the step is walled or stays on its tile), the first actor
-    /// ahead of it on both axes within both girths and the other's reach extension, and half their heights.
-    /// </summary>
-    private int Ahead(Combatant c, int d)
+    private int Ahead(Combatant c, int d) =>
+        _nav.Ahead(c, d, ToNumerics(c.Actor.Position), Combatants.Values, k => ToNumerics(Placed(k)));
+
+    private bool WalkFree(Combatant c, int d) =>
+        _nav.WalkFree(c, d, ToNumerics(c.Actor.Position), Combatants.Values, k => ToNumerics(Placed(k)));
+
+    private IEnumerable<System.Numerics.Vector3> ActivePlatforms()
     {
-        var m = c.Mind!;
-        if (_testing != m) Afresh(m);
-        if ((_looked >> d & 1) != 0) return _found[d];
-        var p = c.Actor.Position;
-        var (dx, dz) = Directions[d];
-        int px = (int)p.X + m.ReachBonus * dx, pz = (int)p.Z + m.ReachBonus * dz;
-        int toward = Toward((px >> 7) - m.Tile.X, (pz >> 7) - m.Tile.Z);
-        int y = toward < 0 || Walled(m.Tile, toward) ? (int)p.Y : FloorOf((px >> 7, pz >> 7));
-        int found = 0;
-        foreach (var k in Combatants.Values)
-        {
-            if (k == c || k.Dead || k.Mind is not { } km || k.Index >= 16) continue;
-            var at = Placed(k);
-            int ex = (int)at.X - px, ey = (int)at.Y - y, ez = (int)at.Z - pz;
-            if (dx > 0 && ex < 0 || dx < 0 && ex > 0 || dz > 0 && ez < 0 || dz < 0 && ez > 0) continue;
-            int r = km.Girth + km.ReachBonus + m.Girth;
-            if (Math.Abs(ex) <= r && Math.Abs(ez) <= r && Math.Abs(ey) <= (m.Head + km.Head) >> 1) { found = k.Index + 1; break; }
-        }
-        _looked |= 1 << d;
-        return _found[d] = found;
+        for (int i = _view.PlatformCount - 1; i >= 0; i--)
+            if (_view.PlatformState(i) is { Off: false } platform)
+                yield return ToNumerics(platform.Now);
     }
 
-    /// <summary>
-    /// Whether a walker may step in a direction (BATTLE.PRG 0x800d9b6c), kept for the frame by direction (an odd one by
-    /// the step it turns out to be, as retail keeps it): not with an actor ahead; free where the half-tile ahead is its
-    /// own tile; else not walled, not the tile it remembers (in a room with walls), not marked 0x10 (unless it may),
-    /// 0x20, 0x80 or shunned, not in another zone than its own and its route's while it keeps to zones, and no higher a
-    /// class than its own.
-    /// </summary>
-    private bool WalkFree(Combatant c, int d)
-    {
-        var m = c.Mind!;
-        if (_testing != m) Afresh(m);
-        if ((_tested >> d & 1) != 0) return (_free >> d & 1) != 0;
-        int key = d;
-        bool blocked = Ahead(c, d) != 0;
-        if (!blocked)
-        {
-            var p = c.Actor.Position;
-            int hx = ((int)p.X & 0xFFFF) >> 6 & 0xFF, hz = ((int)p.Z & 0xFFFF) >> 6 & 0xFF;
-            var n = ((hx + Directions[d].X) >> 1, (hz + Directions[d].Z) >> 1);
-            if (n != m.Tile)
-            {
-                if ((d & 1) != 0) key = Toward(n.Item1 - m.Tile.X, n.Item2 - m.Tile.Z) & 7;
-                if (_nav.Walls == null) blocked = Walled(m.Tile, key);
-                else blocked = m.Memory == n || (WallsOf(m.Tile) >> key & 1) != 0;
-                if (!blocked)
-                {
-                    int a = Cell(n);
-                    blocked = (a & 0x10) != 0 && !m.Wades || (a & 0xA0) != 0 || (m.Shuns & a >> 8) != 0;
-                    if (!blocked && m.Routes && !m.CrossesZones && (Cell(m.Tile) & 15) != (a & 15)) blocked = (m.Passage & 15) != (a & 15);
-                    if (!blocked) blocked = _nav.CrateCount(m.Tile) < _nav.CrateCount(n);
-                }
-            }
-        }
-        _tested |= 1 << key;
-        _free = blocked ? _free & ~(1 << key) : _free | 1 << key;
-        return !blocked;
-    }
+    private bool FlyFree(Combatant c, int d) =>
+        _nav.FlyFree(c, d, ToNumerics(c.Actor.Position), ActivePlatforms(), Combatants.Values, k => ToNumerics(k.Actor.Position));
 
-    /// <summary>
-    /// Whether a flyer may move in a direction (BATTLE.PRG 0x800e0678), kept for the frame: nothing in its way
-    /// (<see cref="Occupied"/>), the next tile within the bounds, not marked 0x40, not the tile it remembers, and (not
-    /// kept) its cruising height there under the ceiling.
-    /// </summary>
-    private bool FlyFree(Combatant c, int d)
-    {
-        var m = c.Mind!;
-        if (_testing != m) Afresh(m);
-        if ((_tested >> d & 1) != 0) return (_free >> d & 1) != 0;
-        var n = Step(m.Tile, d);
-        bool blocked = Occupied(c, d, 1) != 0 || !_nav.InBounds(n)
-            || (Cell(n) & 0x40) != 0 || n == m.Memory;
-        if (!blocked && _nav.Ceiling != 0 && FloorOf(n) + Cruise < _nav.Ceiling) return false;
-        _tested |= 1 << d;
-        _free = blocked ? _free & ~(1 << d) : _free | 1 << d;
-        return !blocked;
-    }
-
-    /// <summary>
-    /// What stands in a flyer's way in a direction (BATTLE.PRG 0x800e02b4), kept for the frame by direction alone (so
-    /// a near probe answers a far one): from a point its reach extension ahead (none for a scale of 0), a platform
-    /// within its girth and 96 and half its height and 32 (1), else an actor other than Ashley within both girths and
-    /// the other's reach extension and half their heights (its index and one); 0 none. With a scale, only those ahead.
-    /// </summary>
-    private int Occupied(Combatant c, int d, int scale)
-    {
-        var m = c.Mind!;
-        if (_testing != m) Afresh(m);
-        if ((_looked >> d & 1) != 0) return _found[d];
-        var p = c.Actor.Position;
-        var (dx, dz) = Directions[d];
-        int px = (int)p.X + dx * m.ReachBonus * scale, py = (int)p.Y, pz = (int)p.Z + dz * m.ReachBonus * scale;
-        bool Behind(int ex, int ez) => scale != 0 && (dx > 0 && ex < 0 || dx < 0 && ex > 0 || dz > 0 && ez < 0 || dz < 0 && ez > 0);
-        int found = 0;
-        for (int i = _view.PlatformCount - 1; i >= 0 && found == 0; i--)
-        {
-            if (_view.PlatformState(i) is not { Off: false } platform) continue;
-            int ex = (int)platform.Now.X - px, ez = (int)platform.Now.Z - pz;
-            if (Behind(ex, ez)) continue;
-            if (Math.Abs(ex) <= m.Radius + 96 && Math.Abs(ez) <= m.Radius + 96 && Math.Abs((int)platform.Now.Y - py) <= (m.Head + 32) >> 1) found = 1;
-        }
-        if (found == 0)
-            foreach (var k in Combatants.Values)
-            {
-                if (k == c || k.Dead || k.Index is 0 or >= 16 || k.Mind is not { } km) continue;
-                var at = k.Actor.Position;
-                int ex = (int)at.X - px, ez = (int)at.Z - pz;
-                if (Behind(ex, ez)) continue;
-                int r = km.Radius + m.Radius + km.ReachBonus;
-                if (Math.Abs(ex) <= r && Math.Abs(ez) <= r && Math.Abs((int)at.Y - py) <= (m.Head + km.Head) >> 1) { found = k.Index + 1; break; }
-            }
-        _looked |= 1 << d;
-        return _found[d] = found;
-    }
+    private int Occupied(Combatant c, int d, int scale) =>
+        _nav.Occupied(c, d, scale, ToNumerics(c.Actor.Position), ActivePlatforms(), Combatants.Values, k => ToNumerics(k.Actor.Position));
 
     /// <summary>
     /// Whether a step is lawful (BATTLE.PRG 0x800d96c8): 1 yes, 0 no, -1 too near the target it chases. Never for one
