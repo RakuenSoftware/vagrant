@@ -864,119 +864,20 @@ public sealed partial class FieldBattle
         return true;
     }
 
-    private bool ChaseStep(Combatant c, Combatant t, bool flag)
-    {
-        var m = c.Mind!;
-        int stop = m.Stop;
-        if (t == c) { m.Order = Order.Stand; return true; }
-        var pos = t.Actor.Position;
-        var half = ((int)pos.X >> 6, (int)pos.Z >> 6);
-        if (half == m.TargetHalf && stop == m.LastStop && t.Index == m.LastChaseTarget && flag == m.LastFlag)
-        {
-            if (m.Unchanged++ > 180) { m.Unchanged = 0; m.FaceLatch = false; }
-        }
-        else { m.Unchanged = 0; m.FaceLatch = false; }
-        m.LastFlag = flag;
-        m.LastChaseTarget = t.Index;
-        m.LastStop = stop;
-        uint rel = m.Relations[t.Index], d = m.Distances[t.Index];
-        bool result;
-        if ((rel & 1) != 0)
-        {
-            m.Searching = false;
-            static long Square(int v) => (long)v * v;
-            if ((rel & 4) == 0) m.Band = 0;
-            switch (m.Band)
-            {
-                case 0: if (d <= Square(stop - 96)) m.Band = 1; break;
-                case 1: if (d > Square(stop)) m.Band = 0; else if (d <= Square(stop - 128)) m.Band = 2; break;
-                case 2: if (d > Square(stop - 32)) m.Band = 1; break;
-            }
-            bool face = m.Band != 2 && m.FaceLatch;
-            if (!flag && m.Band == 2) m.Band = 1;
-            if (face || m.Band == 1)
-            {
-                m.FaceTarget = t.Index;
-                Face(c);
-            }
-            else if (m.Band == 0)
-            {
-                long run = stop + (_walking.Contains(c) && m.Run ? 128 : 0);
-                m.Run = run * run < d;
-                m.FaceTarget = t.Index;
-                m.Closing = true;
-                m.Descends |= flag;
-                m.Order = Order.Path;
-                // 0x800e27ec: a hopper draws its goal in along the line to it, to the distance less how far its stop
-                // is from 96; drawn onto its own tile, it keeps the goal and is beside it.
-                if ((m.Moves & 8) != 0)
-                {
-                    var g = m.Goal;
-                    int x = (int)c.Actor.Position.X, z = (int)c.Actor.Position.Z, gx = g.X * 128 + 64, gz = g.Z * 128 + 64;
-                    long ex = (short)(x - gx), ez = (short)(z - gz);
-                    m.Aimed = g;
-                    PointAt(c, m.Tile, Angle(x - gx, z - gz) & 0xFFF, Root(ex * ex + ez * ez) - Math.Abs(stop - 96));
-                    if (m.Goal == m.Tile) { m.Beside = true; m.Goal = g; }
-                }
-            }
-            else
-            {
-                if (m.KeepsFacing) { m.Run = true; m.FacePoint = ToNumerics(pos); }
-                else m.FaceTarget = t.Index;
-                m.Heading = Toward(c, pos) + 2048;
-                m.GoalPoint = ((int)pos.X, (int)pos.Z);
-                m.Wary = m.Away = true;
-                m.Order = Order.Away;
-                if (_walking.Contains(c)) m.FaceLatch = true;
-            }
-            result = true;
-        }
-        else
-        {
-            if (!m.Searching && (rel & 2) != 0)
-            {
-                if (m.SearchesLost)
-                {
-                    m.Searching = true;
-                    m.SearchTimer = 255;
-                    m.LastKnown = (m.TargetHalf.X >> 1, m.TargetHalf.Z >> 1);
-                }
-                else
-                {
-                    if ((rel & 0x20) != 0) return false;
-                    Flash(c, 7, 40);
-                    return LookAround(c, 128, 1, 1);
-                }
-            }
-            if (m.FaceLatch)
-            {
-                m.FaceTarget = t.Index;
-                Face(c);
-                result = true;
-            }
-            else if (!m.Searching) return false;
-            else
-            {
-                if (m.SearchTimer != 0) m.SearchTimer--;
-                if (m.LastKnown == m.Tile)
-                {
-                    if ((rel & 0x20) != 0) return false;
-                    Flash(c, 7, 40);
-                    if (LookAround(c, 128, 1, 1)) return true;
-                    m.Searching = false;
-                    return false;
-                }
-                if (m.SearchTimer == 0) { m.Searching = false; return false; }
-                m.Run = true;
-                m.Closing = true;
-                m.Goal = m.LastKnown;
-                m.Order = Order.Path;
-                result = true;
-            }
-        }
-        m.TargetHalf = half;
-        return result;
-    }
+    private bool ChaseStep(Combatant c, Combatant t, bool flag) =>
+        c.Mind!.StepChase(
+            t == c,
+            t.Index,
+            ToNumerics(c.Actor.Position),
+            ToNumerics(t.Actor.Position),
+            flag,
+            _walking.Contains(c),
+            _nav,
+            _view.Content.Field,
+            tile => TileFree(c, tile),
+            Roll,
+            () => Face(c),
+            (icon, frames) => Flash(c, icon, frames));
 
     /// <summary>Keeps the chase's last known half-tile of its target fresh on a frame it skips (BATTLE.PRG 0x800e48f8).</summary>
     private void KeepChase(Combatant c)
@@ -1006,29 +907,8 @@ public sealed partial class FieldBattle
     /// that way, then, the target no longer seen, looks about (kind 1) and lets the latch go, else takes up the angle
     /// afresh. (Its branch on AI +0x481 is never taken: nothing in BATTLE.PRG writes that byte.)
     /// </summary>
-    private bool Turn(Combatant c, Combatant t)
-    {
-        var m = c.Mind!;
-        if (t == c) { m.Order = Order.Stand; return true; }
-        if (m.TurnSpeed == 0) return false;
-        float a = Toward(c, t.Actor.Position);
-        uint rel = m.Relations[t.Index];
-        if (m.Goal != m.TurnGoal && (rel & 0x20) != 0 && !m.TurnLatch) { m.TurnLatch = true; m.TurnAngle = a; m.TurnGoal = m.Goal; }
-        if (!m.TurnLatch) return false;
-        m.TurnRate = m.TurnSpeed;
-        if ((((int)c.Actor.Facing + m.Twist) & 0xFFF) != ((int)m.TurnAngle & 0xFFF)) { m.TurnTo = m.TurnAngle; m.Order = Order.Turn; return true; }
-        if ((rel & 0x20) == 0)
-        {
-            if (LookAround(c, 128, 1, 6)) return true;
-            m.TurnLatch = false;
-            return false;
-        }
-        m.TurnAngle = a;
-        m.TurnGoal = m.Goal;
-        m.TurnTo = a;
-        m.Order = Order.Turn;
-        return true;
-    }
+    private bool Turn(Combatant c, Combatant t) =>
+        c.Mind!.StepTurnHold(t == c, t.Index, c.Actor.Facing, Toward(c, t.Actor.Position), Roll);
 
     /// <summary>
     /// Faces (BATTLE.PRG 0x800e2ccc): whom it faces, at its usual turn speed, head first (command 4); else the point it
@@ -1074,35 +954,8 @@ public sealed partial class FieldBattle
     /// Flees (BATTLE.PRG 0x800db61c, mode 4): from the average of the foes it is aware of (or, for 90 frames after it
     /// last knew of one, from where they were), stepping away while facing them.
     /// </summary>
-    private bool Flee(Combatant c, bool run, List<Combatant> fighters)
-    {
-        var m = c.Mind!;
-        int sx = 0, sz = 0;
-        bool any = false;
-        foreach (var k in fighters)
-        {
-            if (k.Index >= 16 || (m.Relations[k.Index] >> 5 & 7) != 7) continue;
-            int x = (int)k.Actor.Position.X & 0xFFFF, z = (int)k.Actor.Position.Z & 0xFFFF;
-            (sx, sz) = any ? ((sx + x) >> 1, (sz + z) >> 1) : (x, z);
-            any = true;
-        }
-        if (any) { m.FleeTimer = 90; m.Threat = (sx >> 7, sz >> 7); }
-        else
-        {
-            if (m.FleeTimer != 0) m.FleeTimer--;
-            if (m.FleeTimer == 0 || m.Mode != 4) return false;
-        }
-        var point = Centre(m.Threat, c.Actor.Position.Y);
-        m.Goal = m.Threat;
-        m.Run = run;
-        m.FacePoint = ToNumerics(point);
-        m.GoalPoint = (m.Threat.X * 128 + 64, m.Threat.Z * 128 + 64);
-        m.Heading = Toward(c, point) + 2048;
-        m.Away = true;
-        m.Order = Order.Away;
-        SetMode(c, 4);
-        return true;
-    }
+    private bool Flee(Combatant c, bool run, List<Combatant> fighters) =>
+        c.Mind!.StepFlee(run, ToNumerics(c.Actor.Position), fighters.ConvertAll(k => (k.Index, ToNumerics(k.Actor.Position))), _view.Content.Field.Angle);
 
     /// <summary>Goes to a tile (BATTLE.PRG 0x800db5dc, mode 2): stands once within the radius of its centre, else walks for it.</summary>
     private void GoTo(Combatant c, (int X, int Z) tile, int radius)
@@ -1117,89 +970,17 @@ public sealed partial class FieldBattle
     /// <summary>Wanders about its home (BATTLE.PRG 0x800db5b0).</summary>
     private void Wander(Combatant c) => WanderAround(c, c.Mind!.Home, c.Mind.HomeRadius);
 
-    /// <summary>
-    /// Wanders about a tile (BATTLE.PRG 0x800db5b8 and 0x800e1eac, mode 3). One dormant stirs after 31 frames on a roll
-    /// under 44 of 128, else lies on. It moves for its pace's move frames and idles (facing about) for its idle frames,
-    /// each phase going round again on a roll under 44. Within a radius of 63 it wanders freely along a heading near
-    /// a free cardinal direction, a new one at its odds, once it stalls 60 frames on a tile or the way ahead leaves the
-    /// room; within less, it takes a random walk of radius-and-one cardinal steps from the tile (a step a frame, facing
-    /// about meanwhile) and walks to its end.
-    /// </summary>
-    private void WanderAround(Combatant c, (int X, int Z) home, int radius)
-    {
-        var m = c.Mind!;
-        if (m.Mode != 3) { m.WanderState = 0; m.Stall = 0; }
-        SetMode(c, 3);
-        m.WanderCount = (m.WanderCount + 1) & 0xFFFF;
-        if (m.Dormant == 1)
-        {
-            if (m.WanderCount < 31) return;
-            if (Roll(128) < 44) m.Dormant = 2;
-            else { m.WanderCount = 0; return; }
-        }
-        if (m.WanderCount == m.MoveFrames) { if (Roll(128) < 44) m.WanderCount = 0; }
-        else if (m.WanderCount >= m.IdleFrames + m.MoveFrames) m.WanderCount = Roll(128) < 44 ? m.MoveFrames : 0;
-        m.CrossesZones = true;
-        Afresh(m);
-        if (m.WanderCount >= m.MoveFrames) { Face(c); return; }
-        int odds = 1 << (m.Chance & 31);
-        if (radius >= 63)
-        {
-            if (!(m.WanderState != 0 && Roll(odds) != 0 && m.Stall != 0))
-            {
-                m.WanderState = 1;
-                m.Stall = 60;
-                int first = 2 * Roll(4);
-                m.WanderHeading = -1;
-                for (int i = 0; i < 4; i++)
-                {
-                    int d = (first + 2 * i) & 7;
-                    if (Free(c, d, m.Airborne)) { m.WanderHeading = (d * 512 - 256 + Roll(512)) & 0xFFFF; break; }
-                }
-                if (m.WanderHeading < 0) m.WanderHeading = Roll(4096);
-            }
-            Stalled(m);
-            int ahead = (short)m.WanderHeading >> 9;
-            foreach (int d in new[] { ahead, (ahead + 2) & 7 })
-            {
-                var next = d < 0 ? m.Tile : Step(m.Tile, d);
-                if (_view.FloorAt(Centre(next, c.Actor.Position.Y)) == null) { m.Stall = 0; break; }
-            }
-            m.Heading = (short)m.WanderHeading;
-            m.Order = Order.Away;
-            return;
-        }
-        m.Wary = true;
-        if (Roll(odds) == 0) m.WanderState = 0;
-        switch (m.WanderState)
-        {
-            case 0:
-                m.WanderHeading = -1;
-                m.WalkSteps = 0;
-                m.Stall = 60;
-                m.WanderState = 1;
-                Face(c);
-                return;
-            case 1:
-            {
-                int walked = RandomWalk(c, home, radius);
-                if (walked < 0) m.WanderState = 0;
-                else if (walked > 0) { m.WanderState = 2; m.Goal = m.WalkTile; }
-                Face(c);
-                return;
-            }
-            case 2:
-                m.Goal = m.WalkTile;
-                m.Order = m.Goal == m.Tile ? Order.Stand : Order.Path;
-                Stalled(m);
-                if (m.Goal == m.Tile || m.Stall == 0) m.WanderState = 0;
-                return;
-            default:
-                m.WanderState = 0;
-                Face(c);
-                return;
-        }
-    }
+    /// <summary>Wanders about a tile (BATTLE.PRG 0x800db5b8 and 0x800e1eac, mode 3).</summary>
+    private void WanderAround(Combatant c, (int X, int Z) home, int radius) =>
+        c.Mind!.StepWander(
+            home,
+            radius,
+            _nav,
+            d => Free(c, d, c.Mind.Airborne),
+            t => Walkable(c, t),
+            next => _view.FloorAt(Centre(next, c.Actor.Position.Y)) != null,
+            Roll,
+            () => Face(c));
 
     /// <summary>The wander's stall timer: 60 frames, run down while it stays on one tile.</summary>
     private static void Stalled(Mind m) => m.StepStall();

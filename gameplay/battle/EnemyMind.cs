@@ -1252,4 +1252,268 @@ public sealed class EnemyMind
         }
         return (z != connectorZ ? new Vector3(position.X, position.Y, connectorZ * 128 + 64) : new Vector3(connectorX * 128 + 64, position.Y, position.Z), false);
     }
+
+    /// <summary>
+    /// Steps chase state machine (BATTLE.PRG 0x800e23a0): band hysteresis (0 close, 1 face, 2 back off),
+    /// hopper aim-in, lost-target search and look-around.
+    /// </summary>
+    public bool StepChase(
+        bool isSelf,
+        int targetIndex,
+        Vector3 selfPos,
+        Vector3 targetPos,
+        bool flag,
+        bool isWalking,
+        BattleNavGrid nav,
+        IBattlePlannerRules rules,
+        Func<(int X, int Z), int> tileFree,
+        Func<int, int> roll,
+        Action face,
+        Action<int, int> flash)
+    {
+        int stop = Stop;
+        if (isSelf) { Order = EnemyOrder.Stand; return true; }
+        var half = ((int)targetPos.X >> 6, (int)targetPos.Z >> 6);
+        if (half == TargetHalf && stop == LastStop && targetIndex == LastChaseTarget && flag == LastFlag)
+        {
+            if (Unchanged++ > 180) { Unchanged = 0; FaceLatch = false; }
+        }
+        else { Unchanged = 0; FaceLatch = false; }
+        LastFlag = flag;
+        LastChaseTarget = targetIndex;
+        LastStop = stop;
+        uint rel = Relations[targetIndex], d = Distances[targetIndex];
+        bool result;
+        if ((rel & 1) != 0)
+        {
+            Searching = false;
+            static long Square(int v) => (long)v * v;
+            if ((rel & 4) == 0) Band = 0;
+            switch (Band)
+            {
+                case 0: if (d <= Square(stop - 96)) Band = 1; break;
+                case 1: if (d > Square(stop)) Band = 0; else if (d <= Square(stop - 128)) Band = 2; break;
+                case 2: if (d > Square(stop - 32)) Band = 1; break;
+            }
+            bool shouldFace = Band != 2 && FaceLatch;
+            if (!flag && Band == 2) Band = 1;
+            if (shouldFace || Band == 1)
+            {
+                FaceTarget = targetIndex;
+                face();
+            }
+            else if (Band == 0)
+            {
+                long run = stop + (isWalking && Run ? 128 : 0);
+                Run = run * run < d;
+                FaceTarget = targetIndex;
+                Closing = true;
+                Descends |= flag;
+                Order = EnemyOrder.Path;
+                if ((Moves & 8) != 0)
+                {
+                    var g = Goal;
+                    int x = (int)selfPos.X, z = (int)selfPos.Z, gx = g.X * 128 + 64, gz = g.Z * 128 + 64;
+                    long ex = (short)(x - gx), ez = (short)(z - gz);
+                    Aimed = g;
+                    PointAt(Tile, rules.Angle(x - gx, z - gz) & 0xFFF, rules.Root(ex * ex + ez * ez) - Math.Abs(stop - 96), nav, rules, tileFree);
+                    if (Goal == Tile) { Beside = true; Goal = g; }
+                }
+            }
+            else
+            {
+                if (KeepsFacing) { Run = true; FacePoint = targetPos; }
+                else FaceTarget = targetIndex;
+                Heading = (rules.Angle((int)selfPos.X - (int)targetPos.X, (int)selfPos.Z - (int)targetPos.Z) & 0xFFF) + 2048;
+                GoalPoint = ((int)targetPos.X, (int)targetPos.Z);
+                Wary = Away = true;
+                Order = EnemyOrder.Away;
+                if (isWalking) FaceLatch = true;
+            }
+            result = true;
+        }
+        else
+        {
+            if (!Searching && (rel & 2) != 0)
+            {
+                if (SearchesLost)
+                {
+                    Searching = true;
+                    SearchTimer = 255;
+                    LastKnown = (TargetHalf.X >> 1, TargetHalf.Z >> 1);
+                }
+                else
+                {
+                    if ((rel & 0x20) != 0) return false;
+                    flash(7, 40);
+                    return LookAround(128, 1, 1, roll);
+                }
+            }
+            if (FaceLatch)
+            {
+                FaceTarget = targetIndex;
+                face();
+                result = true;
+            }
+            else if (!Searching) return false;
+            else
+            {
+                if (SearchTimer != 0) SearchTimer--;
+                if (LastKnown == Tile)
+                {
+                    if ((rel & 0x20) != 0) return false;
+                    flash(7, 40);
+                    if (LookAround(128, 1, 1, roll)) return true;
+                    Searching = false;
+                    return false;
+                }
+                if (SearchTimer == 0) { Searching = false; return false; }
+                Run = true;
+                Closing = true;
+                Goal = LastKnown;
+                Order = EnemyOrder.Path;
+                result = true;
+            }
+        }
+        TargetHalf = half;
+        return result;
+    }
+
+    /// <summary>Steps hold-in-range turning (BATTLE.PRG 0x800e2b2c).</summary>
+    public bool StepTurnHold(bool isSelf, int targetIndex, float selfFacing, float angleToward, Func<int, int> roll)
+    {
+        if (isSelf) { Order = EnemyOrder.Stand; return true; }
+        if (TurnSpeed == 0) return false;
+        uint rel = Relations[targetIndex];
+        if (Goal != TurnGoal && (rel & 0x20) != 0 && !TurnLatch) { TurnLatch = true; TurnAngle = angleToward; TurnGoal = Goal; }
+        if (!TurnLatch) return false;
+        TurnRate = TurnSpeed;
+        if ((((int)selfFacing + Twist) & 0xFFF) != ((int)TurnAngle & 0xFFF)) { TurnTo = TurnAngle; Order = EnemyOrder.Turn; return true; }
+        if ((rel & 0x20) == 0)
+        {
+            if (LookAround(128, 1, 6, roll)) return true;
+            TurnLatch = false;
+            return false;
+        }
+        TurnAngle = angleToward;
+        TurnGoal = Goal;
+        TurnTo = angleToward;
+        Order = EnemyOrder.Turn;
+        return true;
+    }
+
+    /// <summary>Steps fleeing from threats (BATTLE.PRG 0x800db650, mode 4).</summary>
+    public bool StepFlee(bool run, Vector3 selfPos, IEnumerable<(int Index, Vector3 Pos)> fighters, Func<int, int, int> angle)
+    {
+        int sx = 0, sz = 0;
+        bool any = false;
+        foreach (var (idx, pos) in fighters)
+        {
+            if (idx >= 16 || (Relations[idx] >> 5 & 7) != 7) continue;
+            int x = (int)pos.X & 0xFFFF, z = (int)pos.Z & 0xFFFF;
+            (sx, sz) = any ? ((sx + x) >> 1, (sz + z) >> 1) : (x, z);
+            any = true;
+        }
+        if (any) { FleeTimer = 90; Threat = (sx >> 7, sz >> 7); }
+        else
+        {
+            if (FleeTimer != 0) FleeTimer--;
+            if (FleeTimer == 0 || Mode != 4) return false;
+        }
+        var point = new Vector3(Threat.X * 128 + 64, selfPos.Y, Threat.Z * 128 + 64);
+        Goal = Threat;
+        Run = run;
+        FacePoint = point;
+        GoalPoint = (Threat.X * 128 + 64, Threat.Z * 128 + 64);
+        Heading = (angle((int)selfPos.X - (int)point.X, (int)selfPos.Z - (int)point.Z) & 0xFFF) + 2048;
+        Away = true;
+        Order = EnemyOrder.Away;
+        SetMode(4);
+        return true;
+    }
+
+    /// <summary>Steps wandering around a home tile (BATTLE.PRG 0x800db5b8, 0x800e1eac, mode 3).</summary>
+    public void StepWander(
+        (int X, int Z) home,
+        int radius,
+        BattleNavGrid nav,
+        Func<int, bool> isFree,
+        Func<(int X, int Z), bool> walkable,
+        Func<(int X, int Z), bool> hasFloor,
+        Func<int, int> roll,
+        Action face)
+    {
+        if (Mode != 3) { WanderState = 0; Stall = 0; }
+        SetMode(3);
+        WanderCount = (WanderCount + 1) & 0xFFFF;
+        if (Dormant == 1)
+        {
+            if (WanderCount < 31) return;
+            if (roll(128) < 44) Dormant = 2;
+            else { WanderCount = 0; return; }
+        }
+        if (WanderCount == MoveFrames) { if (roll(128) < 44) WanderCount = 0; }
+        else if (WanderCount >= IdleFrames + MoveFrames) WanderCount = roll(128) < 44 ? MoveFrames : 0;
+        CrossesZones = true;
+        nav.ResetProbe(this);
+        if (WanderCount >= MoveFrames) { face(); return; }
+        int odds = 1 << (Chance & 31);
+        if (radius >= 63)
+        {
+            if (!(WanderState != 0 && roll(odds) != 0 && Stall != 0))
+            {
+                WanderState = 1;
+                Stall = 60;
+                int first = 2 * roll(4);
+                WanderHeading = -1;
+                for (int i = 0; i < 4; i++)
+                {
+                    int d = (first + 2 * i) & 7;
+                    if (isFree(d)) { WanderHeading = (d * 512 - 256 + roll(512)) & 0xFFFF; break; }
+                }
+                if (WanderHeading < 0) WanderHeading = roll(4096);
+            }
+            StepStall();
+            int ahead = (short)WanderHeading >> 9;
+            for (int i = 0; i < 2; i++)
+            {
+                int d = i == 0 ? ahead : (ahead + 2) & 7;
+                var next = d < 0 ? Tile : BattleNavGrid.Step(Tile, d);
+                if (!hasFloor(next)) { Stall = 0; break; }
+            }
+            Heading = (short)WanderHeading;
+            Order = EnemyOrder.Away;
+            return;
+        }
+        Wary = true;
+        if (roll(odds) == 0) WanderState = 0;
+        switch (WanderState)
+        {
+            case 0:
+                WanderHeading = -1;
+                WalkSteps = 0;
+                Stall = 60;
+                WanderState = 1;
+                face();
+                return;
+            case 1:
+            {
+                int walked = RandomWalk(home, radius, walkable, roll);
+                if (walked < 0) WanderState = 0;
+                else if (walked > 0) { WanderState = 2; Goal = WalkTile; }
+                face();
+                return;
+            }
+            case 2:
+                Goal = WalkTile;
+                Order = Goal == Tile ? EnemyOrder.Stand : EnemyOrder.Path;
+                StepStall();
+                if (Goal == Tile || Stall == 0) WanderState = 0;
+                return;
+            default:
+                WanderState = 0;
+                face();
+                return;
+        }
+    }
 }

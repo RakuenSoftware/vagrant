@@ -170,7 +170,44 @@ internal static class EnemyMindAndTextContracts
         if (!boarded1 || flyer.Riding != 2 || (claimed & 4) == 0 || flyer.Dock != (4, 1, 0))
             throw new InvalidOperationException("ResolveWaypoint did not board waiting platform and claim bit.");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump/settle/waypoint) and EnemyPlanEntry without Godot");
+        // StepChase (band 0 -> 1 -> 2, and lost-target search), StepTurnHold, StepFlee, StepWander.
+        var chaser = new EnemyMind { Stop = 256, SearchesLost = true, TurnSpeed = 32, MoveFrames = 30, IdleFrames = 30, Chance = 3 };
+        chaser.Relations[0] = 1u | 4u | 0x20u; // sees + line-of-sight + aware
+        chaser.Distances[0] = 200u * 200u; // > (256-96)^2 = 160^2 -> band 0 (close in)
+        var chaseNav = new BattleNavGrid();
+        bool facedChase = false;
+        bool chased = chaser.StepChase(false, 0, new Vector3(0, 0, 0), new Vector3(200, 0, 0), true, false, chaseNav, settleRules, _ => 1, _ => 0, () => facedChase = true, (_, _) => { });
+        if (!chased || chaser.Order != EnemyOrder.Path || chaser.Band != 0)
+            throw new InvalidOperationException("StepChase band 0 did not issue Path order.");
+        chaser.Distances[0] = 140u * 140u; // <= 160^2 -> band 1 (face)
+        chaser.StepChase(false, 0, new Vector3(0, 0, 0), new Vector3(140, 0, 0), true, false, chaseNav, settleRules, _ => 1, _ => 0, () => facedChase = true, (_, _) => { });
+        if (!facedChase || chaser.Band != 1)
+            throw new InvalidOperationException("StepChase did not transition to band 1 and face.");
+        chaser.Distances[0] = 100u * 100u; // <= 128^2 -> band 2 (back off)
+        chaser.StepChase(false, 0, new Vector3(0, 0, 0), new Vector3(100, 0, 0), true, false, chaseNav, settleRules, _ => 1, _ => 0, () => { }, (_, _) => { });
+        if (chaser.Band != 2 || chaser.Order != EnemyOrder.Away || !chaser.Away)
+            throw new InvalidOperationException("StepChase did not transition to band 2 back-off.");
+
+        // StepTurnHold latches angle when goal changes and target is aware.
+        chaser.Goal = (3, 3);
+        bool turned = chaser.StepTurnHold(false, 0, 0f, 512f, _ => 0);
+        if (!turned || !chaser.TurnLatch || chaser.Order != EnemyOrder.Turn || chaser.TurnTo != 512f)
+            throw new InvalidOperationException("StepTurnHold did not latch and issue Turn order.");
+
+        // StepFlee sets mode 4 and Away order when a threat (bits 5..7 == 7) is present.
+        var fleer = new EnemyMind();
+        fleer.Relations[0] = 7u << 5;
+        bool fled = fleer.StepFlee(true, new Vector3(256, 0, 256), new[] { (0, new Vector3(128, 0, 128)) }, (_, _) => 1024);
+        if (!fled || fleer.Mode != 4 || fleer.Order != EnemyOrder.Away || fleer.FleeTimer != 90)
+            throw new InvalidOperationException("StepFlee did not enter flee mode 4.");
+
+        // StepWander (radius >= 63 free wander) picks a heading and sets Order.Away.
+        var wanderer = new EnemyMind { MoveFrames = 10, IdleFrames = 10, Chance = 3 };
+        wanderer.StepWander((1, 1), 63, chaseNav, _ => true, _ => true, _ => true, _ => 1, () => { });
+        if (wanderer.Mode != 3 || wanderer.Order != EnemyOrder.Away || wanderer.WanderState != 1)
+            throw new InvalidOperationException("StepWander free wander did not set Away order.");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump/settle/waypoint/chase/flee/wander) and EnemyPlanEntry without Godot");
     }
 
     private sealed class StubSettleRules : IBattlePlannerRules
