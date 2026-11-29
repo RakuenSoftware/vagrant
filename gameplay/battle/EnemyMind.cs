@@ -984,4 +984,77 @@ public sealed class EnemyMind
         }
         return position;
     }
+
+    /// <summary>Sets <see cref="Goal"/> a distance along <paramref name="heading"/> from <paramref name="from"/> (BATTLE.PRG 0x800e1388).</summary>
+    public void PointAt(
+        (int X, int Z) from,
+        int heading,
+        int reach,
+        BattleNavGrid nav,
+        IBattlePlannerRules rules,
+        Func<(int X, int Z), int> tileFree)
+    {
+        int a = (3072 - heading) & 0xFFF, step = (int)((uint)reach >> 3);
+        (int X, int Z) tile = from;
+        for (int i = 0; i < 8; i++, reach -= step)
+        {
+            tile = (((from.X * 128 + 64 + (reach * rules.Cos(a) >> 12)) >> 7) & 0xFF,
+                    ((from.Z * 128 + 64 + (reach * rules.Sin(a) >> 12)) >> 7) & 0xFF);
+            if (tileFree(tile) > 0) break;
+        }
+        Goal = nav.ClampToBounds(tile);
+    }
+
+    /// <summary>Picks the farther of forward/backward hop goals along <paramref name="h"/> relative to <see cref="GoalPoint"/> (BATTLE.PRG 0x800e153c).</summary>
+    public void AimHopAlong(int h, BattleNavGrid nav, IBattlePlannerRules rules, Func<(int X, int Z), int> tileFree)
+    {
+        PointAt(Tile, h, HopReach, nav, rules, tileFree);
+        var ahead = Goal;
+        PointAt(Tile, (h + 2048) & 0xFFF, HopReach, nav, rules, tileFree);
+        var (px, pz) = GoalPoint;
+        static uint Apart2(int dx, int dz) { long a = (short)dx, b = (short)dz; return (uint)(a * a + b * b); }
+        if (Apart2(Goal.X * 128 + 64 - px, Goal.Z * 128 + 64 - pz) < Apart2(ahead.X * 128 + 64 - px, ahead.Z * 128 + 64 - pz))
+            Goal = ahead;
+    }
+
+    /// <summary>
+    /// Evaluates a hopper's move toward <see cref="Goal"/> (BATTLE.PRG 0x800e153c):
+    /// returns 0 to Face, 1 to WalkTo, or 13 to issue Warp.
+    /// </summary>
+    public int StepHop(
+        BattleFighter fighter,
+        int posX,
+        int posZ,
+        BattleNavGrid nav,
+        IBattlePlannerRules rules,
+        Func<(int X, int Z), int> tileFree)
+    {
+        if (Goal == Tile) return 0;
+        int a = rules.Angle(posX - Goal.X * 128 - 64, posZ - Goal.Z * 128 - 64);
+        long dx = (short)(Goal.X * 128 + 64 - posX), dz = (short)(Goal.Z * 128 + 64 - posZ);
+        if ((uint)(HopReach * HopReach) < (uint)(dx * dx + dz * dz))
+            PointAt(Tile, a, HopReach, nav, rules, tileFree);
+        if ((Moves & 6) != 0 && (Beside || (uint)Apart(Goal, Tile) < 16))
+        {
+            if (Aimed is { } aimed) Goal = aimed;
+            return 1;
+        }
+        fighter.HopCount = (ushort)(fighter.HopCount + 1);
+        if (fighter.HopCount < 6) return 0;
+        var goal = Goal;
+        if (tileFree(goal) <= 0)
+        {
+            (int X, int Z)? free = null;
+            for (int d = 0; d < 8 && free == null; d += 2)
+            {
+                var n = ((goal.X + BattleNavGrid.Directions[d].X) & 0xFF, (goal.Z + BattleNavGrid.Directions[d].Z) & 0xFF);
+                if (tileFree(n) > 0) free = n;
+            }
+            if (free is not { } beside) return 0;
+            Goal = beside;
+        }
+        LeapTile = Goal;
+        fighter.HopCount = 0;
+        return 13;
+    }
 }

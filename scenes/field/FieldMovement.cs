@@ -497,73 +497,20 @@ public sealed partial class FieldBattle
     /// </summary>
     private void HopAlong(Combatant c, int h)
     {
-        var m = c.Mind!;
-        PointAt(c, m.Tile, h, m.HopReach);
-        var ahead = m.Goal;
-        PointAt(c, m.Tile, (h + 2048) & 0xFFF, m.HopReach);
-        var (px, pz) = m.GoalPoint;
-        static uint Apart2(int dx, int dz) { long a = (short)dx, b = (short)dz; return (uint)(a * a + b * b); }
-        if (Apart2(m.Goal.X * 128 + 64 - px, m.Goal.Z * 128 + 64 - pz) < Apart2(ahead.X * 128 + 64 - px, ahead.Z * 128 + 64 - pz)) m.Goal = ahead;
+        c.Mind!.AimHopAlong(h, _nav, _view.Content.Field, t => TileFree(c, t));
         Hop(c);
     }
 
-    /// <summary>
-    /// Its goal a distance along a heading from a tile (BATTLE.PRG 0x800e1388): of eight tries, each an eighth of the
-    /// distance (taken unsigned) nearer, the first tile it may stand on, else the last; each try's tile taken as a
-    /// byte, so one past the low edge is 255; then kept within the bounds, low first.
-    /// </summary>
-    private void PointAt(Combatant c, (int X, int Z) from, int heading, int reach)
-    {
-        var m = c.Mind!;
-        int a = (3072 - heading) & 0xFFF, step = (int)((uint)reach >> 3);
-        (int X, int Z) tile = from;
-        for (int i = 0; i < 8; i++, reach -= step)
-        {
-            tile = (((from.X * 128 + 64 + (reach * Cos(a) >> 12)) >> 7) & 0xFF, ((from.Z * 128 + 64 + (reach * Sin(a) >> 12)) >> 7) & 0xFF);
-            if (TileFree(c, tile) > 0) break;
-        }
-        var (x, z) = _nav.ClampToBounds(tile);
-        m.Goal = (x, z);
-    }
+    private void PointAt(Combatant c, (int X, int Z) from, int heading, int reach) =>
+        c.Mind!.PointAt(from, heading, reach, _nav, _view.Content.Field, t => TileFree(c, t));
 
-    /// <summary>
-    /// A hopper for its goal tile (BATTLE.PRG 0x800e153c): on it, it faces; beyond its reach the goal comes in to its
-    /// reach (<see cref="PointAt"/>); one that also walks walks (for the goal it had before a chase drew it in, if
-    /// any) when the chase drew it onto its own tile or the goal is within four tiles; else it counts the frames, and
-    /// from the sixth (until it hops) warps (command 13) to the goal, or the first cardinal tile beside it it may stand
-    /// on, else faces.
-    /// </summary>
     private void Hop(Combatant c)
     {
-        var m = c.Mind!;
         var p = c.Actor.Position;
-        if (m.Goal == m.Tile) { Face(c); return; }
-        int x = (int)p.X, z = (int)p.Z, a = Angle(x - m.Goal.X * 128 - 64, z - m.Goal.Z * 128 - 64);
-        long dx = (short)(m.Goal.X * 128 + 64 - x), dz = (short)(m.Goal.Z * 128 + 64 - z);
-        if ((uint)(m.HopReach * m.HopReach) < (uint)(dx * dx + dz * dz)) PointAt(c, m.Tile, a, m.HopReach);
-        if ((m.Moves & 6) != 0 && (m.Beside || (uint)Apart(m.Goal, m.Tile) < 16))
-        {
-            if (m.Aimed is { } aimed) m.Goal = aimed;
-            WalkTo(c);
-            return;
-        }
-        c.HopCount = (ushort)(c.HopCount + 1);
-        if (c.HopCount < 6) { Face(c); return; }
-        var goal = m.Goal;
-        if (TileFree(c, goal) <= 0)
-        {
-            (int X, int Z)? free = null;
-            for (int d = 0; d < 8 && free == null; d += 2)
-            {
-                var n = ((goal.X + Directions[d].X) & 0xFF, (goal.Z + Directions[d].Z) & 0xFF);
-                if (TileFree(c, n) > 0) free = n;
-            }
-            if (free is not { } beside) { Face(c); return; }
-            m.Goal = beside;
-        }
-        m.LeapTile = m.Goal;
-        c.HopCount = 0;
-        Issue(c, 13);
+        int code = c.Mind!.StepHop(c, (int)p.X, (int)p.Z, _nav, _view.Content.Field, t => TileFree(c, t));
+        if (code == 0) Face(c);
+        else if (code == 1) WalkTo(c);
+        else Issue(c, code);
     }
 
     /// <summary>
