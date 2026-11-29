@@ -3301,19 +3301,23 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         foreach (var actor in Actors.Values) if (actor.Player != null) actor.Player.SpeedScale = frozen ? 0 : 1;
     }
 
+    /// <summary>Portable player inventory, spells, arts, abilities, button bindings, visited rooms and stat gains.</summary>
+    public readonly FieldInventory Inventory = new();
+
     /// <summary>What Ashley carries: other items by id with their counts, and her equipment records as installed.</summary>
-    public readonly Dictionary<int, int> Items = new();
+    public Dictionary<int, int> Items => Inventory.Items;
     /// <summary>The abilities Ashley has learned (actions), in the order learned.</summary>
-    public readonly List<int> Abilities = new();
+    public List<int> Abilities => Inventory.Abilities;
     /// <summary>The chain and defense abilities on Circle, Triangle and Square (0 none), as the player set them; kept across rooms and in a save.</summary>
-    public readonly int[] ChainButtons = new int[3], DefenseButtons = new int[3];
+    public int[] ChainButtons => Inventory.ChainButtons;
+    public int[] DefenseButtons => Inventory.DefenseButtons;
     /// <summary>The rooms Ashley has had the run of (zone, map), as the map screen shows them.</summary>
-    public readonly HashSet<(int Zone, int Map)> Visited = new();
+    public HashSet<(int Zone, int Map)> Visited => Inventory.Visited;
 
     /// <summary>The spells Ashley has learned (actions).</summary>
-    public readonly List<int> Spells = new();
+    public List<int> Spells => Inventory.Spells;
     /// <summary>The spells Ashley has cast to the end at least once (retail's action unlocked byte), which the save keeps.</summary>
-    public readonly HashSet<int> Mastered = new();
+    public HashSet<int> Mastered => Inventory.Mastered;
     /// <summary>The carried weapon Ashley has taken up (blade and grip records, and a name), or null when unarmed or before inventory loads; her armour by limb (-1 the accessory, -3 the shield).</summary>
     public GDictionary? EquippedWeapon;
     public readonly Dictionary<int, GDictionary> EquippedArmour = new();
@@ -3810,7 +3814,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     /// <summary>What the containers hold, shared by every container: equipment entries (weapons whole), and items by id.</summary>
     public readonly GArray Stored = new();
-    public readonly Dictionary<int, int> StoredItems = new();
+    public Dictionary<int, int> StoredItems => Inventory.StoredItems;
 
     private GDictionary StoredItemsRecord()
     {
@@ -3873,12 +3877,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>Moves a whole stack of an item into the container (to true) or out of it.</summary>
-    public void MoveItems(int id, bool store)
-    {
-        var (from, to) = store ? (Items, StoredItems) : (StoredItems, Items);
-        if (!from.Remove(id, out int count)) return;
-        to[id] = to.GetValueOrDefault(id) + count;
-    }
+    public void MoveItems(int id, bool store) => Inventory.MoveItems(id, store);
 
     /// <summary>Whether Ashley's weapon takes both hands: great swords (3), great axes (5), staves (6), heavy maces (7), polearms (8) and crossbows (9).</summary>
     private bool TwoHanded => Battle?.Ashley is { } ashley && WorkshopRules.IsTwoHanded(ashley.Category);
@@ -3957,10 +3956,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         }
         Record.ApplyHealBonus();
         long score = _results.Reckon(EnemyKills, WeaponAttacks, MaxChain, Clears, TimeTrials.Count, Clears > 0 ? BestClearMinutes : PlayFrames / 3600, StreakScore, OtherScore);
-        // The screen's music (MENUF 0x80103748): the piece playing when it opens, 31 to 39 and 45 to 49 as their
-        // results themes 100 on, anything else as 128; loaded into slot 2 and played at full volume.
-        int playing = _musicAsset.StartsWith("music_", StringComparison.Ordinal) && int.TryParse(_musicAsset[6..], out int piece) ? piece : 0;
-        string asset = $"music_{(playing is >= 31 and <= 39 or >= 45 and <= 49 ? playing + 100 : 128):d3}";
+        string asset = FieldInventory.ResultsMusicAsset(_musicAsset);
         _events.SetMusicSlot(2, asset);
         PlayMusic(asset, 1);
         _results.Open((int)score, MapPercent(), TitleCount, ashley.Strength, ashley.Intelligence, ashley.Agility);
@@ -3971,39 +3967,14 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>The CONGRATULATIONS bonus (a stat sprite, 13 STR, 14 AGL, 15 INT, 16 HP, 17 MP, and an amount), grown for good.</summary>
     private void Gain((int Stat, int Amount) bonus)
     {
-        int stat = bonus.Stat switch { 13 => 0, 15 => 1, 14 => 2, 16 => 3, 17 => 4, _ => -1 };
+        int stat = FieldInventory.BonusStatIndex(bonus.Stat);
         if (stat < 0) return;
         GD.Print($"FIELD: CONGRATULATIONS bonus: stat {bonus.Stat} +{Grow(stat, bonus.Amount)}");
     }
 
-    /// <summary>
-    /// Raises (or lowers, to no less than 0) one of Ashley's stats for good (0 strength, 1 intelligence, 2 agility, 3
-    /// most hit points, 4 most magic points, the last two filling as they grow when <paramref name="fill"/>; an item's
-    /// raise, BATTLE.PRG 0x800875c8, does not fill them), to at most 999, and keeps it in <see cref="Gains"/>. Returns
-    /// the amount it grew.
-    /// </summary>
-    public int Grow(int stat, int amount, bool fill = true)
-    {
-        if (Battle?.Ashley is not { } ashley || amount == 0) return 0;
-        ref int value = ref ashley.Strength;
-        switch (stat)
-        {
-            case 1: value = ref ashley.Intelligence; break;
-            case 2: value = ref ashley.Agility; break;
-            case 3: value = ref ashley.MaxHp; break;
-            case 4: value = ref ashley.MaxMp; break;
-        }
-        amount = Math.Clamp(amount, -value, 999 - value);
-        if (amount == 0) return 0;
-        value += amount;
-        if (fill && stat == 3) ashley.Hp = Math.Clamp(ashley.Hp + amount, 0, ashley.MaxHp);
-        if (fill && stat == 4) ashley.Mp = Math.Clamp(ashley.Mp + amount, 0, ashley.MaxMp);
-        Gains[stat] += amount;
-        return amount;
-    }
+    public int Grow(int stat, int amount, bool fill = true) => Inventory.Grow(Battle?.Ashley, stat, amount, fill);
 
-    /// <summary>Lasting gains from elixirs and the CONGRATULATIONS bonus: strength, intelligence, agility, most hit points, most magic points.</summary>
-    public readonly int[] Gains = new int[5];
+    public int[] Gains => Inventory.Gains;
 
     /// <summary>
     /// What the score is reckoned from (retail's score data, kept by the save): kills by enemy class, attacks by
@@ -4064,7 +4035,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         Record.RecordKill(enemy.Class, enemy.MaxHp, action, Battle?.Ashley?.Category);
 
     /// <summary>The Break Arts Ashley knows (actions), and her kills by weapon category (category mod 10).</summary>
-    public readonly List<int> Arts = new();
+    public List<int> Arts => Inventory.Arts;
     public int[] ArtKills => Record.ArtKills;
 
     /// <summary>Uses a Break Art from the menu; returns a message, or empty once it is under way.</summary>
@@ -4216,7 +4187,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public int SavePoint { get; private set; }
 
     /// <summary>The discovered teleport circles, in MENU0's order; a spirit-paling destination stays listed.</summary>
-    public List<int> TeleportChoices => Enumerable.Range(0, 48).Where(i => Flags[0x156 + i] != 0).ToList();
+    public List<int> TeleportChoices => FieldInventory.TeleportChoices(Flags);
 
     /// <summary>MENU0 0x80102a68: 15 MP plus the table's costs between the current room's circle and the destination.</summary>
     public int TeleportCost(int destination)
@@ -4235,13 +4206,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return WorkshopRules.TeleportCost(current, destination, stepCosts);
     }
 
-    /// <summary>MENU0 offers the discovered destination list on a circle, unless the spell is sealed by the paling.</summary>
-    public bool TeleportAvailable => Flags[0xB5] != 0 && Flags[0xB5] != 2 && SavePoint > 0 && TeleportChoices.Count > 0;
+    public bool TeleportAvailable => FieldInventory.TeleportAvailable(Flags, SavePoint);
 
-    /// <summary>A destination's paling flag, available MP and silence determine whether it can be selected.</summary>
-    public bool CanTeleport(int destination) => destination is >= 0 and < 48 && TeleportAvailable
-        && Flags[0x156 + destination] != 0 && Flags[0x156 + destination] != 2 && Battle?.Ashley is { } ashley && !ashley.Has(FieldBattle.Silence)
-        && ashley.Mp >= TeleportCost(destination);
+    public bool CanTeleport(int destination) =>
+        FieldInventory.CanTeleport(Flags, SavePoint, destination, Battle?.Ashley, TeleportCost(destination));
 
     /// <summary>Spends the native MP cost and leaves for the chosen circle through the normal faded room transition.</summary>
     public bool Teleport(int destination)

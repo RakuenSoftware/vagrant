@@ -103,6 +103,30 @@ internal static class WorkshopRulesContracts
         if (asm.Event != WorkshopEvent.CommitAssemble || wm.Stage != 0)
             throw new InvalidOperationException("WorkshopMenuState confirm did not emit CommitAssemble.");
 
-        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing/menu, grip/material/teleport rules and MAINMENU ranking without Godot");
+        // FieldInventory: MoveItems, Grow, ResultsMusicAsset, BonusStatIndex, Teleport availability.
+        var inv = new FieldInventory();
+        inv.Items[323] = 5;
+        inv.MoveItems(323, store: true);
+        if (inv.Items.ContainsKey(323) || inv.StoredItems[323] != 5)
+            throw new InvalidOperationException("FieldInventory.MoveItems store failed.");
+        inv.MoveItems(323, store: false);
+        if (inv.StoredItems.ContainsKey(323) || inv.Items[323] != 5)
+            throw new InvalidOperationException("FieldInventory.MoveItems retrieve failed.");
+        var ash = new Wol.Games.Vagrant.Battle.BattleFighter { MaxHp = 100, Hp = 80, Strength = 50 };
+        int grew = inv.Grow(ash, 3, 25, fill: true);
+        if (grew != 25 || ash.MaxHp != 125 || ash.Hp != 105 || inv.Gains[3] != 25)
+            throw new InvalidOperationException("FieldInventory.Grow MaxHp+fill mismatch.");
+        if (FieldInventory.ResultsMusicAsset("music_035") != "music_135" || FieldInventory.ResultsMusicAsset("music_010") != "music_128")
+            throw new InvalidOperationException("FieldInventory.ResultsMusicAsset mismatch.");
+        if (FieldInventory.BonusStatIndex(13) != 0 || FieldInventory.BonusStatIndex(15) != 1 || FieldInventory.BonusStatIndex(14) != 2)
+            throw new InvalidOperationException("FieldInventory.BonusStatIndex mismatch.");
+        var flags = new int[0x200];
+        flags[0xB5] = 1;
+        flags[0x156 + 3] = 1;
+        ash.Mp = 30;
+        if (!FieldInventory.TeleportAvailable(flags, 1) || !FieldInventory.CanTeleport(flags, 1, 3, ash, 20) || FieldInventory.CanTeleport(flags, 1, 3, ash, 40))
+            throw new InvalidOperationException("FieldInventory teleport rules mismatch.");
+
+        Console.WriteLine("WORKSHOP_RULES_CONTRACTS_OK: bag limits, repair DP/PP cost, MENUC combining/mixing/menu, FieldInventory, grip/material/teleport rules and MAINMENU ranking without Godot");
     }
 }
