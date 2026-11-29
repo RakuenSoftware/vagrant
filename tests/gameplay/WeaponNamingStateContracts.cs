@@ -83,6 +83,73 @@ internal static class WeaponNamingStateContracts
         if (fighter.ShownLimb(0) != -1 || fighter.ShownLimb(1) != 0 || fighter.ShownLimb(3) != 1 || fighter.IndexOfLimb(1) != 3)
             throw new InvalidOperationException("BattleFighter.ShownLimb/IndexOfLimb mismatch.");
 
-        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU8 keyboard, fallback/cancel and BattleFighter status icons/limbs without Godot");
+        // StatusScreenState (MENU4 STATUS).
+        var status = new StatusScreenState();
+        status.Open();
+        if (status.Chosen != 0 || status.DefencePage != -1 || status.EquipStage != 0)
+            throw new InvalidOperationException("StatusScreenState.Open did not reset state.");
+
+        // Limb navigation (0 -> 1 -> 2, and skip missing limbs to stat row 6).
+        var down = status.Step(a => a == "ps_down", _ => false, true, true, 2, 2, 2, 0, 0, _ => true, i => i);
+        if (status.Chosen != 1 || down.Sound != StatusScreenSound.Change)
+            throw new InvalidOperationException("StatusScreenState down from limb 0 failed.");
+        status.Step(a => a == "ps_down", _ => false, true, true, 2, 2, 2, 0, 0, _ => true, i => i);
+        if (status.Chosen != 6)
+            throw new InvalidOperationException("StatusScreenState did not skip missing limbs to stat row 6.");
+        // Left from stat row 6 enters icon row 13, right/left navigates icons.
+        status.Step(a => a == "ps_left", _ => false, true, true, 2, 2, 2, 0, 0, _ => true, i => i);
+        if (status.Chosen != 13 || status.Icon != 0)
+            throw new InvalidOperationException("StatusScreenState did not enter icon row 13.");
+        status.Step(a => a == "ps_right", _ => false, true, true, 2, 2, 2, 0, 0, _ => true, i => i);
+        if (status.Icon != 1)
+            throw new InvalidOperationException("StatusScreenState did not advance icon index.");
+
+        // L2 + d-pad rotates model without moving cursor.
+        var turn = status.Step(_ => false, a => a is "ps_l2" or "ps_right" or "ps_up", true, true, 2, 2, 2, 0, 0, _ => true, i => i);
+        if (turn.TurnYaw != 64 || turn.TurnPitch != -64)
+            throw new InvalidOperationException("StatusScreenState L2 rotation mismatch.");
+
+        // Fighter cycling via R1.
+        var cycle = status.Step(a => a == "ps_r1", _ => false, true, true, 2, 2, 3, 0, 0, _ => true, i => i);
+        if (cycle.FighterDelta != 1 || cycle.Sound != StatusScreenSound.Change)
+            throw new InvalidOperationException("StatusScreenState R1 fighter cycle failed.");
+
+        // Defence page (Square on Ashley limb -> page 1 AFFINITY, Square -> page 2 TYPE, L1/R1 cycles limb, Cross exits).
+        status.Chosen = 0;
+        var defOpen = status.Step(a => a == "ps_square", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i);
+        if (status.DefencePage != 1 || defOpen.Sound != StatusScreenSound.Select)
+            throw new InvalidOperationException("StatusScreenState did not open DefencePage 1.");
+        status.Step(a => a == "ps_square", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i);
+        if (status.DefencePage != 2)
+            throw new InvalidOperationException("StatusScreenState did not toggle DefencePage 1 -> 2.");
+        status.Step(a => a == "ps_r1", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i);
+        if (status.Chosen != 1)
+            throw new InvalidOperationException("StatusScreenState R1 on DefencePage did not cycle limb.");
+        status.Step(a => a == "ps_cross", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i);
+        if (status.DefencePage != -1)
+            throw new InvalidOperationException("StatusScreenState Cross did not close DefencePage.");
+
+        // Equipment inspection (Circle -> stage 1, Circle -> stage 2, Square cycles stat page, Cross -> stage 1 -> stage 0).
+        var eq1 = status.Step(a => a == "ps_circle", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i + 1);
+        if (status.EquipStage != 1 || eq1.NewSlot != 4)
+            throw new InvalidOperationException("StatusScreenState did not enter EquipStage 1 with limb slot.");
+        var eq2 = status.Step(a => a == "ps_circle", _ => false, true, true, 3, 0, 1, 4, 0, s => s == 4, i => i + 1);
+        if (status.EquipStage != 2 || eq2.NewStatPage != 0)
+            throw new InvalidOperationException("StatusScreenState did not enter EquipStage 2.");
+        var eqPage = status.Step(a => a == "ps_square", _ => false, true, true, 3, 0, 1, 4, 0, _ => true, i => i + 1);
+        if (eqPage.NewStatPage != 1)
+            throw new InvalidOperationException("StatusScreenState EquipStage 2 did not advance stat page.");
+        status.Step(a => a == "ps_cross", _ => false, true, true, 3, 0, 1, 4, 1, _ => true, i => i + 1);
+        var eqBack = status.Step(a => a == "ps_cross", _ => false, true, true, 3, 0, 1, 4, 1, _ => true, i => i + 1);
+        if (status.EquipStage != 0 || !eqBack.ResetChosenFromSlot)
+            throw new InvalidOperationException("StatusScreenState EquipStage 1 Cross did not return to stage 0.");
+
+        // Cross at overview leaves page; Triangle closes menu.
+        var leave = status.Step(a => a == "ps_cross", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i);
+        var close = status.Step(a => a == "ps_triangle", _ => false, true, true, 3, 0, 1, 0, 0, _ => true, i => i);
+        if (leave.Action != StatusScreenAction.LeavePage || close.Action != StatusScreenAction.CloseMenu)
+            throw new InvalidOperationException("StatusScreenState Cross/Triangle exit actions mismatch.");
+
+        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU8 keyboard, MENU4 status navigation and BattleFighter status icons/limbs without Godot");
     }
 }

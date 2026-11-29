@@ -94,7 +94,7 @@ public sealed partial class FieldMenu : PanelContainer
     public int Row => _row;
 
     /// <summary>STATUS's equipment for the checks: 0 not up, 1 the list, 2 a thing's panels; and the chosen slot.</summary>
-    public (int Stage, int Slot) StatusEquipment => (_statusEquip, _slot);
+    public (int Stage, int Slot) StatusEquipment => (_status.EquipStage, _slot);
 
     /// <summary>The map screen's chosen room's name, for the checks.</summary>
     public string MapRoomName => _map.Visible ? _map.RoomName : "";
@@ -1547,7 +1547,7 @@ public sealed partial class FieldMenu : PanelContainer
             if (pressed("ps_circle") && _row == Arts && _artsRefused) { _view.SystemBox.Text = ""; _artsRefused = false; }
             if (pressed("ps_circle") && _row == Magic) { _magicClass = -1; _view.Battle?.CoverHud(true, window: true); }
             if (pressed("ps_circle") && _row == Arts) { _artsCategory = Math.Max(1, _view.Battle?.Ashley?.Category ?? 1); _artsCategories = false; _view.Battle?.CoverHud(true, window: true); }
-            if (pressed("ps_circle")) { _page = _row; _cursor = 0; _note = ""; _topic = -1; _area = 0; _abilityKind = -1; if (_page == Abilities) _view.Battle?.CoverHud(true, window: true); if (_page == Data) { _cursor = 0; _items.Enter(); _items.ShowAshley(null, ""); } if (_page == Options) _settings.Open(_view); if (_page == Items) { _category = ItemMenu.Options; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } if (_page == Map && _view.Content.Has("map_menu")) _map.Open(_view, 0, _view.Gameplay.Yaw); if (_page == Status && _view.Content.Has("status_menu")) { _statusChosen = 0; _defencePage = -1; _statusEquip = 0; _statusWho = null; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } }
+            if (pressed("ps_circle")) { _page = _row; _cursor = 0; _note = ""; _topic = -1; _area = 0; _abilityKind = -1; if (_page == Abilities) _view.Battle?.CoverHud(true, window: true); if (_page == Data) { _cursor = 0; _items.Enter(); _items.ShowAshley(null, ""); } if (_page == Options) _settings.Open(_view); if (_page == Items) { _category = ItemMenu.Options; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } if (_page == Map && _view.Content.Has("map_menu")) _map.Open(_view, 0, _view.Gameplay.Yaw); if (_page == Status && _view.Content.Has("status_menu")) { _status.Open(); _statusWho = null; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } }
             else if (pressed("ps_triangle") || pressed("ps_cross")) { Show(false); return false; }
         }
         else if (_page == Items && _equip > 0)
@@ -1855,20 +1855,7 @@ public sealed partial class FieldMenu : PanelContainer
     // The spell a grimoire just taught, which the system box names as the menu closes.
     private string _learned = "";
 
-    /// <summary>
-    /// The STATUS screen's chosen element (MENU4.PRG): 0 to 5 a limb, 6 to 8 STRENGTH, INTELLIGENCE and AGILITY, 9 HP,
-    /// 10 MP, 11 RISK, 13 the status effects' icons (the one chosen in <see cref="_statusIcon"/>).
-    /// </summary>
-    private int _statusChosen, _statusIcon;
-
-    /// <summary>A limb's defences on the STATUS screen (Square): -1 when not up, else the page (1 AFFINITY, 2 TYPE); and the chosen row.</summary>
-    private int _defencePage = -1, _defenceRow;
-
-    /// <summary>
-    /// STATUS's equipment (Circle on a limb; MENU4 0x80107E80): 0 not up, 1 the list (EQUIP's slots: weapon, shield,
-    /// the limbs' armour, the accessory) on the limb's own, 2 the chosen thing's panels (Square turns their page).
-    /// </summary>
-    private int _statusEquip;
+    private readonly StatusScreenState _status = new();
 
     /// <summary>Whose STATUS is shown: Ashley, or (L1 and R1) one of the room's fighters (MENU4 0x80103160).</summary>
     private FieldBattle.Combatant? _statusWho;
@@ -1887,135 +1874,48 @@ public sealed partial class FieldMenu : PanelContainer
     /// <summary>The fighter STATUS shows, Ashley unless another is chosen and still there.</summary>
     private FieldBattle.Combatant? StatusWho => _statusWho != null && StatusFighters().Contains(_statusWho) ? _statusWho : _view.Battle?.Ashley;
 
-    /// <summary>
-    /// Where the pad leads from each element (MENU4's table at 0x801080FC: up, down, left, right). Below the last limb
-    /// is STRENGTH; left of a stat, or below RISK, are the icons.
-    /// </summary>
-    private static readonly int[][] StatusMoves =
-    {
-        new[] { 10, 1, 10, 0 }, new[] { 0, 2, 10, 1 }, new[] { 1, 3, 10, 2 }, new[] { 2, 4, 10, 3 }, new[] { 3, 5, 10, 4 }, new[] { 4, 6, 10, 5 },
-        new[] { 5, 7, 13, 6 }, new[] { 6, 8, 13, 7 }, new[] { 7, 8, 13, 8 }, new[] { 9, 11, 9, 10 }, new[] { 10, 0, 9, 0 }, new[] { 9, 13, 11, 0 },
-    };
-
     private static List<int> StatusIcons(FieldBattle.Combatant who) => who.StatusIcons();
 
-    /// <summary>
-    /// A frame of the STATUS screen: the pad moves through the limbs, stats, blocks and icons by MENU4's table; L2
-    /// with the pad turns the model; Cross goes back to the command list and Triangle leaves the menu.
-    /// </summary>
     private bool StepStatus(Func<string, bool> pressed)
     {
-        if (pressed("ps_triangle")) { _view.MenuSound(FieldView.MenuLeave); Show(false); return false; }
-        if (_statusEquip > 0)
+        var ashley = StatusWho;
+        var fighters = StatusFighters();
+        int limbCount = ashley != null ? StatusLimbs(ashley).Count : 0;
+        int iconCount = ashley != null ? StatusIcons(ashley).Count : 0;
+        var step = _status.Step(
+            pressed,
+            action => Input.IsActionPressed(action),
+            hasFighter: ashley != null,
+            isAshley: ashley != null && ashley == _view.Battle?.Ashley,
+            limbCount: limbCount,
+            iconCount: iconCount,
+            fighterCount: fighters.Count,
+            currentSlot: _slot,
+            currentStatPage: _statPage,
+            hasWornInSlot: s => Worn(s) != null,
+            indexOfLimb: idx => IndexOfLimb(ashley!, idx));
+
+        if (step.Sound == StatusScreenSound.Change) _view.MenuSound(FieldView.MenuChange);
+        else if (step.Sound == StatusScreenSound.Select) _view.MenuSound(FieldView.MenuSelect);
+        else if (step.Sound == StatusScreenSound.Leave) _view.MenuSound(FieldView.MenuLeave);
+        else if (step.Sound == StatusScreenSound.Invalid) _view.MenuSound(FieldView.MenuInvalid);
+
+        if (step.NewSlot is { } ns) _slot = ns;
+        if (step.NewStatPage is { } np) _statPage = np;
+        if (step.ResetChosenFromSlot && _view.Battle?.Ashley is { } owner)
+            _status.Chosen = Math.Clamp(ShownLimb(owner, SlotLimbs[_slot]), 0, Math.Max(0, StatusLimbs(owner).Count - 1));
+        if (step.TurnYaw != 0 || step.TurnPitch != 0) _items.TurnModel(step.TurnYaw, step.TurnPitch);
+        if (step.FighterDelta != 0 && ashley != null && fighters.Count > 1)
         {
-            // The equipment list: up and down choose, Circle shows what is there (nothing refuses), Cross goes back,
-            // to the limb the list stands on.
-            if (_statusEquip == 2)
-            {
-                if (pressed("ps_square")) { _statPage = (_statPage + 1) % 3; _view.MenuSound(FieldView.MenuChange); }
-                if (pressed("ps_cross")) { _statusEquip = 1; _view.MenuSound(FieldView.MenuLeave); }
-                RefreshPage();
-                return true;
-            }
-            int moved = (pressed("ps_down") ? 1 : 0) - (pressed("ps_up") ? 1 : 0);
-            if (moved != 0) { _slot = (_slot + moved + 8) % 8; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_circle"))
-            {
-                if (Worn(_slot) != null) { _statusEquip = 2; _statPage = 0; _view.MenuSound(FieldView.MenuSelect); }
-                else _view.MenuSound(FieldView.MenuInvalid);
-            }
-            else if (pressed("ps_cross"))
-            {
-                _view.MenuSound(FieldView.MenuLeave);
-                _statusEquip = 0;
-                // Back on the limb whose armour row was chosen (MENU4: the row less two), within the limbs.
-                if (_view.Battle?.Ashley is { } owner) _statusChosen = Math.Clamp(ShownLimb(owner, SlotLimbs[_slot]), 0, Math.Max(0, StatusLimbs(owner).Count - 1));
-            }
-            RefreshPage();
-            return true;
+            int at = Math.Max(0, fighters.IndexOf(ashley));
+            var next = fighters[(at + (step.FighterDelta > 0 ? 1 : fighters.Count - 1)) % fighters.Count];
+            _statusWho = next;
+            _items.ShowAshley(next.Actor, next == _view.Battle?.Ashley ? $"{next.BattleSet}_1" : $"{next.Set}_{FieldPlayer.Idle}");
+            _status.Chosen = Math.Min(_status.Chosen, Math.Max(0, StatusLimbs(next).Count - 1));
         }
-        if (pressed("ps_cross") && _defencePage < 0) { _view.MenuSound(FieldView.MenuLeave); _page = -1; _items.ShowAshley(null, ""); RefreshPage(); return true; }
-        if (Input.IsActionPressed("ps_l2"))
-        {
-            int yaw = (Input.IsActionPressed("ps_right") ? 64 : 0) - (Input.IsActionPressed("ps_left") ? 64 : 0);
-            int pitch = (Input.IsActionPressed("ps_down") ? 64 : 0) - (Input.IsActionPressed("ps_up") ? 64 : 0);
-            if (yaw != 0 || pitch != 0) _items.TurnModel(yaw, pitch);
-            RefreshPage();
-            return true;
-        }
-        if (StatusWho is not { } ashley) { RefreshPage(); return true; }
-        bool own = ashley == _view.Battle?.Ashley;
-        int limbs = StatusLimbs(ashley).Count;
-        // L1 and R1 go round the fighters, the model sliding to the next (MENU4: Ashley's values known, an enemy's
-        // only once analysed).
-        if (_defencePage < 0 && (pressed("ps_l1") || pressed("ps_r1")))
-        {
-            var fighters = StatusFighters();
-            if (fighters.Count > 1)
-            {
-                int at = Math.Max(0, fighters.IndexOf(ashley));
-                var next = fighters[(at + (pressed("ps_r1") ? 1 : fighters.Count - 1)) % fighters.Count];
-                _statusWho = next;
-                _view.MenuSound(FieldView.MenuChange);
-                _items.ShowAshley(next.Actor, next == _view.Battle?.Ashley ? $"{next.BattleSet}_1" : $"{next.Set}_{FieldPlayer.Idle}");
-                _statusChosen = Math.Min(_statusChosen, Math.Max(0, StatusLimbs(next).Count - 1));
-            }
-            RefreshPage();
-            return true;
-        }
-        if (_defencePage > 0)
-        {
-            // MENU4's state 9: L1 and R1 go round the limbs, up and down the rows (seven on AFFINITY, three on TYPE),
-            // Square turns the page, Cross goes back and Triangle leaves.
-            if (pressed("ps_cross")) { _view.MenuSound(FieldView.MenuLeave); _defencePage = -1; RefreshPage(); return true; }
-            int was = _statusChosen, wasRow = _defenceRow;
-            if (pressed("ps_l1")) _statusChosen = (_statusChosen + limbs - 1) % Math.Max(1, limbs);
-            if (pressed("ps_r1")) _statusChosen = (_statusChosen + 1) % Math.Max(1, limbs);
-            int rows = _defencePage == 1 ? 7 : 3;
-            _defenceRow = Math.Min(_defenceRow, rows - 1);
-            if (pressed("ps_up")) _defenceRow = (_defenceRow + rows - 1) % rows;
-            if (pressed("ps_down")) _defenceRow = (_defenceRow + 1) % rows;
-            if (pressed("ps_square")) { _defencePage = 3 - _defencePage; _defenceRow = Math.Min(_defenceRow, (_defencePage == 1 ? 7 : 3) - 1); _view.MenuSound(FieldView.MenuChange); }
-            if (_statusChosen != was || _defenceRow != wasRow) _view.MenuSound(FieldView.MenuChange);
-            RefreshPage();
-            return true;
-        }
-        var icons = StatusIcons(ashley);
-        int direction = pressed("ps_up") ? 0 : pressed("ps_down") ? 1 : pressed("ps_left") ? 2 : pressed("ps_right") ? 3 : -1;
-        if (direction >= 0)
-        {
-            int was = _statusChosen, wasIcon = _statusIcon;
-            if (_statusChosen == 13)
-            {
-                // Among the icons left and right step through them; up, or right past the last, goes back.
-                if (direction == 2 && _statusIcon > 0) _statusIcon--;
-                else if (direction == 3 && _statusIcon + 1 < icons.Count) _statusIcon++;
-                else if (direction is 0 or 3) _statusChosen = 6;
-            }
-            else
-            {
-                int next = StatusMoves[_statusChosen][direction];
-                // Past the limbs there is only STRENGTH below, else the pointer keeps to the last limb.
-                if (next < 6 && next >= limbs) next = direction == 1 ? 6 : limbs - 1;
-                if (next == 13 && icons.Count == 0) next = _statusChosen;
-                if (next == 13) _statusIcon = 0;
-                _statusChosen = next;
-            }
-            if (_statusChosen != was || _statusIcon != wasIcon) _view.MenuSound(FieldView.MenuChange);
-        }
-        // Square on a limb shows its defences, from AFFINITY (MENU4: the class page is not offered); elsewhere it is
-        // refused.
-        if (pressed("ps_square"))
-        {
-            if (_statusChosen < limbs && own) { _view.MenuSound(FieldView.MenuSelect); _defencePage = 1; _defenceRow = 0; }
-            else _view.MenuSound(FieldView.MenuInvalid);
-        }
-        // Circle on a limb opens the equipment, on that limb's armour.
-        if (pressed("ps_circle"))
-        {
-            if (_statusChosen < limbs && own) { _view.MenuSound(FieldView.MenuSelect); _statusEquip = 1; _slot = 2 + IndexOfLimb(ashley, _statusChosen); }
-            else _view.MenuSound(FieldView.MenuInvalid);
-        }
+
+        if (step.Action == StatusScreenAction.CloseMenu) { Show(false); return false; }
+        if (step.Action == StatusScreenAction.LeavePage) { _page = -1; _items.ShowAshley(null, ""); }
         RefreshPage();
         return true;
     }
@@ -2031,8 +1931,7 @@ public sealed partial class FieldMenu : PanelContainer
             if (limb.MaxHp == 0) continue;
             // BATTLE.PRG's limb names (1 HEAD, 2 R.ARM, 3 L.ARM, 4 LEGS, 6 BODY) are the text table's parts less one.
             int name = FieldBattle.PartNameIndex(who, i) + 1;
-            // 0x800C9E5C: DYING under 2, BAD under a quarter, AVERAGE under three quarters, GOOD short of whole, else EXCELLENT.
-            int condition = limb.Hp < 2 ? 0 : limb.Hp * 4 < limb.MaxHp ? 1 : limb.Hp * 4 < limb.MaxHp * 3 ? 2 : limb.Hp < limb.MaxHp ? 3 : 4;
+            int condition = Battle.BattleHudState.LimbState(limb.Hp, limb.MaxHp);
             limbs.Add(new ItemMenu.StatusLimb(name > 0 && name < names.Count ? names[name].AsString() : "", condition, limb.Bone));
         }
         return limbs;
@@ -2060,36 +1959,30 @@ public sealed partial class FieldMenu : PanelContainer
         {
             (Word(0), ashley.Strength, ashley.EffectiveStrength), (Word(1), ashley.Intelligence, ashley.EffectiveIntelligence), (Word(2), ashley.Agility, ashley.EffectiveAgility),
         };
-        if (_statusChosen < 6 && _statusChosen >= limbs.Count) _statusChosen = Math.Max(0, limbs.Count - 1);
-        if (_statusChosen == 13 && icons.Count == 0) _statusChosen = 6;
-        _statusIcon = Math.Clamp(_statusIcon, 0, Math.Max(0, icons.Count - 1));
-        // The help: a limb's "name / condition" (string 12 with the text table's part name and strings 13 to 17), a
-        // stat's or block's (strings 0 to 5), or the chosen effect's (18 on).
+        _status.Clamp(limbs.Count, icons.Count);
         string help;
-        if (_statusChosen < 6 && _statusChosen < limbs.Count)
+        if (_status.Chosen < 6 && _status.Chosen < limbs.Count)
         {
             var parts = _view.Content.Data("battle_text")["parts"].AsGodotArray();
-            int part = FieldBattle.PartNameIndex(ashley, IndexOfLimb(ashley, _statusChosen));
+            int part = FieldBattle.PartNameIndex(ashley, IndexOfLimb(ashley, _status.Chosen));
             string partName = part >= 0 && part < parts.Count ? parts[part].AsGodotDictionary()["text"].AsString() : "";
-            help = SystemBox.Fill(strings[12].AsGodotDictionary(), new[] { partName, SystemBox.Entry(strings, 13 + limbs[_statusChosen].Condition) });
+            help = SystemBox.Fill(strings[12].AsGodotDictionary(), new[] { partName, SystemBox.Entry(strings, 13 + limbs[_status.Chosen].Condition) });
         }
         else help = "";
         ItemMenu.Defences? defences = null;
-        if (_defencePage > 0 && _statusChosen < limbs.Count)
+        if (_status.DefencePage > 0 && _status.Chosen < limbs.Count)
         {
-            // The limb's own values (MENU4 0x80105F44): its affinities, or its blunt, edged and piercing types; each
-            // row's help is strings 50 to 56, or 57 to 59.
-            var limb = ashley.Limbs[IndexOfLimb(ashley, _statusChosen)];
+            var limb = ashley.Limbs[IndexOfLimb(ashley, _status.Chosen)];
             var pages = labels.GetValueOrDefault("pages", new Godot.Collections.Array()).AsStringArray();
-            var rowLabels = labels.GetValueOrDefault(_defencePage == 1 ? "affinities" : "types", new Godot.Collections.Array()).AsStringArray();
-            int[] values = _defencePage == 1 ? limb.Affinities[..7] : limb.Types[1..4];
-            defences = new ItemMenu.Defences(_defencePage, pages, new[] { false, true, true }, rowLabels, values, _defenceRow);
-            help = SystemBox.Entry(strings, (_defencePage == 1 ? 50 : 57) + _defenceRow);
+            var rowLabels = labels.GetValueOrDefault(_status.DefencePage == 1 ? "affinities" : "types", new Godot.Collections.Array()).AsStringArray();
+            int[] values = _status.DefencePage == 1 ? limb.Affinities[..7] : limb.Types[1..4];
+            defences = new ItemMenu.Defences(_status.DefencePage, pages, new[] { false, true, true }, rowLabels, values, _status.DefenceRow);
+            help = SystemBox.Entry(strings, (_status.DefencePage == 1 ? 50 : 57) + _status.DefenceRow);
         }
-        else if (_statusChosen is >= 6 and <= 11) help = SystemBox.Entry(strings, _statusChosen - 6);
-        else if (_statusChosen == 13 && icons.Count > 0) help = SystemBox.Entry(strings, 18 + icons[_statusIcon]);
+        else if (_status.Chosen is >= 6 and <= 11) help = SystemBox.Entry(strings, _status.Chosen - 6);
+        else if (_status.Chosen == 13 && icons.Count > 0) help = SystemBox.Entry(strings, 18 + icons[_status.Icon]);
         return new ItemMenu.Status(ashley.Hp, ashley.MaxHp, ashley.Mp, ashley.MaxMp, ashley.Risk, limbs, conditions, colours, icons, cells,
-            labels.GetValueOrDefault("org_eqp", "").AsString(), stats, _statusChosen, _statusIcon, help, defences, ashley.Name, known);
+            labels.GetValueOrDefault("org_eqp", "").AsString(), stats, _status.Chosen, _status.Icon, help, defences, ashley.Name, known);
     }
 
     private static int ShownLimb(FieldBattle.Combatant who, int record) => who.ShownLimb(record);
@@ -2119,12 +2012,12 @@ public sealed partial class FieldMenu : PanelContainer
         }
         if (statusPage && _view.Battle?.Ashley != null)
         {
-            if (_statusEquip == 0) _items.SetStatus(StatusScreen());
+            if (_status.EquipStage == 0) _items.SetStatus(StatusScreen());
             else
             {
                 // EQUIP's slots and a thing's panels, as the item menu shows them.
                 var strings = _view.Content.Has("item_menu") ? _view.Content.Data("item_menu")["strings"].AsGodotArray() : new Godot.Collections.Array();
-                if (_statusEquip == 1)
+                if (_status.EquipStage == 1)
                 {
                     // Under the character's name (MENU4 keeps its header up), without the item menu's strip.
                     ShowSlots(strings, StatusWho?.Name ?? SystemBox.Entry(strings, 12 + _slot), strip: false);
