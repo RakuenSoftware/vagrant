@@ -60,13 +60,6 @@ public sealed partial class FieldEffect : Node3D
         public int Bone = -1;
     }
 
-    private sealed class Track
-    {
-        public int Type, Cursor, Firing = -1, Fired;
-        public List<int[]> Events = new();
-        public bool Done => Cursor >= Events.Count && Firing < 0;
-    }
-
     private sealed class Instance
     {
         public int Pc, Frame, Children;
@@ -74,7 +67,7 @@ public sealed partial class FieldEffect : Node3D
         public Instance? Parent;
         public bool Root, Ended;
         public Entity Source = null!, Secondary = null!, Target = null!;
-        public List<Track>? Timeline;
+        public List<EffectTrack>? Timeline;
         public int TimelineFrame, ChildAt;
         public bool Paused;
         public readonly List<EffectParticle> Particles = new();
@@ -128,8 +121,6 @@ public sealed partial class FieldEffect : Node3D
     /// </summary>
     public int Mode;
 
-    private static readonly int[] ModeEmitters = { 0, 43, 44, 45 };
-
     /// <summary>
     /// The depth (retail units) the GTE's divide stops at: half the projection distance after the view's scale. A sprite
     /// corner nearer than it is placed on the screen as if it stood there, as the character renderer's are (see
@@ -163,18 +154,10 @@ public sealed partial class FieldEffect : Node3D
     }
     private readonly Func<(Vector3 Eye, Vector3 Target, float Projection)>? _camera;
     private (Vector3 Eye, Vector3 Target, float Projection) _home;
-    private (Vector3 Eye, Vector3 Target) _moveFrom, _moveTo;
-    private (Vector3 Eye, Vector3 Target)? _view;
-    private int _moveTick, _moveLength;
-    private bool _moveHome;
+    private readonly EffectCameraMove _cameraMove = new();
 
-    /// <summary>
-    /// The camera an effect's move has set (track 12 actions 13 and 14; BATTLE.PRG 0x800D2560, 0x800D1B80): its eye and
-    /// look-at, and the projection distance the effect started under, which the move's record keeps (its +56, set
-    /// by 0x8007CCF0). Retail's camera stays where a move leaves it; here the effect holds it until a move back
-    /// (14) has run or the effect ends. Null while no move has run.
-    /// </summary>
-    public (Vector3 Eye, Vector3 Target, float Projection)? View => _view is { } view && !Finished ? (view.Eye, view.Target, _home.Projection) : null;
+    public (Vector3 Eye, Vector3 Target, float Projection)? View =>
+        _cameraMove.Current is { } view && !Finished ? (ToGodot(view.Eye), ToGodot(view.Target), _home.Projection) : null;
 
     /// <summary>
     /// Starts the pad's vibration (track 5; SLUS_010.40 0x800433B4 on any free channel, id 1): an envelope of block 11
@@ -384,65 +367,40 @@ public sealed partial class FieldEffect : Node3D
         _shifted.Clear();
     }
 
-    private void Run(Instance instance)
+    private readonly struct ScriptHost(FieldEffect owner, Instance instance) : IEffectScriptHost
     {
-        int Byte(int at) => at < _script.Length ? _script[at] : 3;
-        int Word(int at) => Byte(at) | Byte(at + 1) << 8;
-        for (int steps = 0; steps < 256; steps++)
+        public int Mode { get => owner.Mode; set => owner.Mode = value; }
+        public int ParticleCount => instance.Particles.Count;
+        public int RendererCount => instance.Renderers.Count;
+        public bool TimelineDone => instance.Timeline == null || instance.Timeline.TrueForAll(t => t.Done);
+        public int PendingCount => instance.Pending.Count;
+        public void SpawnSibling(int pc) => owner._instances.Add(new Instance { Pc = pc, Source = instance.Source, Secondary = instance.Secondary, Target = instance.Target });
+        public void LoadTimeline(int index) => owner.LoadTimeline(instance, index);
+        public void ClearTimeline() => instance.Timeline = null;
+        public void RunTimeline(int childAt) { instance.ChildAt = childAt; owner.RunTimeline(instance); }
+        public void InitAnchors() => owner.InitAnchors(instance);
+        public void UpdateAnchors() => owner.UpdateAnchors(instance);
+        public void TickRenderers() => owner.TickRenderers(instance);
+        public void FireEmitter(int emitter) => owner.Fire(instance, emitter, 0, null, 0);
+        public void TickParticles() => owner.TickParticles(instance);
+        public void UpdateForces()
         {
-            int pc = instance.Pc, op = Byte(pc);
-            switch (op)
-            {
-                case 0: instance.Pc = Word(pc + 1); return;
-                case 1: instance.Pc = Word(pc + 1); continue;
-                case 2:
-                    _instances.Add(new Instance { Pc = Word(pc + 1), Source = instance.Source, Secondary = instance.Secondary, Target = instance.Target });
-                    instance.Pc += 3; continue;
-                case 3: instance.Ended = true; return;
-                case 4: instance.Pc += 2; continue;
-                case 5: instance.Pc += 6; continue;
-                case 6: instance.Pc = instance.Renderers.Count == 0 ? Word(pc + 1) : pc + 3; continue;
-                case 7: LoadTimeline(instance, Byte(pc + 1)); instance.Pc = 0xB7; continue;
-                case 8: instance.Pc = Mode == 0 ? Word(pc + 1) : pc + 3; continue;
-                case 15: if (Mode < 4) instance.Vars[3] = ModeEmitters[Mode]; instance.Pc += 1; continue;
-                case 35: Released?.Invoke(); instance.Pc += 1; continue;
-                case 36: Mode = 0; instance.Pc += 1; continue;
-                case 11: TickRenderers(instance); instance.Pc += 1; continue;
-                case 13: case 40: case 46: case 48: instance.Pc += 1; continue;
-                case 12: UpdateAnchors(instance); instance.Pc += 1; continue;
-                case 14: InitAnchors(instance); instance.Pc += 1; continue;
-                case 16: instance.Vars[Byte(pc + 1) & 3] = Byte(pc + 2); instance.Pc += 4; continue;
-                case 17: instance.Pc = instance.Vars[Byte(pc + 1) & 3] == Word(pc + 2) ? Word(pc + 4) : pc + 6; continue;
-                case 22: instance.Pc = instance.Particles.Count == Byte(pc + 1) ? Word(pc + 2) : pc + 4; continue;
-                case 32: Fire(instance, instance.Vars[Byte(pc + 1) & 3], 0, null, 0); instance.Pc += 2; continue;
-                case 33: TickParticles(instance); instance.Pc += 1; continue;
-                case 34:
-                    _gravityNow = new Vector3(Lerp(_gravity[0], _gravity[1], _curveTable[Math.Min(32, _gravityCurve)]), Lerp(_gravity[2], _gravity[3], _curveTable[Math.Min(32, _gravityCurve)]), Lerp(_gravity[4], _gravity[5], _curveTable[Math.Min(32, _gravityCurve)]));
-                    _dragNow = Lerp(_drag[0], _drag[1], _curveTable[Math.Min(32, _dragCurve)]);
-                    instance.Pc += 1; continue;
-                case 41:
-                {
-                    int timeline = instance.Vars[Byte(pc + 1) & 3];
-                    if (instance.Root && timeline < 4 && _remap[timeline] != 0) timeline = _remap[timeline] - 1;
-                    LoadTimeline(instance, timeline);
-                    instance.Pc += 2; continue;
-                }
-                case 42: instance.ChildAt = Word(pc + 1); RunTimeline(instance); instance.Pc += 3; continue;
-                case 43: instance.Pc = instance.Timeline == null || instance.Timeline.TrueForAll(t => t.Done) && instance.Pending.Count == 0 ? Word(pc + 1) : pc + 3; continue;
-                case 44: instance.Timeline = null; instance.Pc += 1; continue;
-                case 45:
-                {
-                    int packed = Byte(pc + 1) | Byte(pc + 2) << 8 | Byte(pc + 3) << 16, emitter = packed & 0x3F;
-                    if (emitter < _emitters.Count) { _emitters[emitter][0xC4] = (packed >> 6) & 0x3F; _emitters[emitter][0xC5] = (packed >> 12) & 0x3F; _emitters[emitter][0xC6] = (packed >> 18) & 0x3F; }
-                    instance.Pc += 4; continue;
-                }
-                case 47:
-                    if (instance.Parent != null) instance.Parent.Children = Math.Max(0, instance.Parent.Children - 1);
-                    instance.Pc += 1; continue;
-                default: instance.Ended = true; return;
-            }
+            owner._gravityNow = new Vector3(
+                Lerp(owner._gravity[0], owner._gravity[1], owner._curveTable[Math.Min(32, owner._gravityCurve)]),
+                Lerp(owner._gravity[2], owner._gravity[3], owner._curveTable[Math.Min(32, owner._gravityCurve)]),
+                Lerp(owner._gravity[4], owner._gravity[5], owner._curveTable[Math.Min(32, owner._gravityCurve)]));
+            owner._dragNow = Lerp(owner._drag[0], owner._drag[1], owner._curveTable[Math.Min(32, owner._dragCurve)]);
         }
+        public void SetEmitterAnchors(int emitter, int a, int b, int c)
+        {
+            if (emitter < owner._emitters.Count) { owner._emitters[emitter][0xC4] = a; owner._emitters[emitter][0xC5] = b; owner._emitters[emitter][0xC6] = c; }
+        }
+        public void OnReleased() => owner.Released?.Invoke();
+        public void DecrementParentChildren() { if (instance.Parent != null) instance.Parent.Children = Math.Max(0, instance.Parent.Children - 1); }
     }
+
+    private void Run(Instance instance) =>
+        EffectScriptVm.Run(_script, ref instance.Pc, ref instance.Ended, instance.Vars, instance.Root, _remap, new ScriptHost(this, instance));
 
     private void LoadTimeline(Instance instance, int index)
     {
@@ -453,7 +411,7 @@ public sealed partial class FieldEffect : Node3D
         foreach (var value in _timelines[index].AsGodotArray())
         {
             var record = value.AsGodotDictionary();
-            var track = new Track { Type = record["type"].AsInt32() };
+            var track = new EffectTrack { Type = record["type"].AsInt32() };
             foreach (var e in record["events"].AsGodotArray()) track.Events.Add(Ints(e.AsGodotArray()));
             instance.Timeline.Add(track);
         }
@@ -592,24 +550,14 @@ public sealed partial class FieldEffect : Node3D
                     if (action == 8 && instance.Source.Actor != null) Released?.Invoke();
                     // 10 draws the second entity's carried weapon flat at the grey e[2] (0 gives it back its light).
                     if (action == 10) WeaponGlow?.Invoke(instance.Secondary.Actor, e[2]);
-                    // 11 plays one of the second entity's own sounds: n + 4 below 4, else one of 4 to 6 not the last.
                     if (action == 11 && ActorSound != null)
-                    {
-                        int sound = e[2] < 4 ? e[2] + 4 : 4 + _random.RandiRange(0, 2);
-                        if (e[2] >= 4 && sound == _lastActorSound) sound = 4 + (sound - 4 + 1 + _random.RandiRange(0, 1)) % 3;
-                        _lastActorSound = sound;
-                        ActorSound(instance.Secondary.Actor, sound);
-                    }
-                    // 13 (0x800D66FC) moves the camera's look-at to anchor e[2]'s point over e[3] ticks (0 is 1), the
-                    // eye staying; 14 (0x800D67C4) moves it back to where it stood as the effect was requested.
+                        ActorSound(instance.Secondary.Actor, EffectScriptVm.PickActorSound(e[2], ref _lastActorSound, n => _random.RandiRange(0, n - 1)));
                     if (action is 13 or 14 && _camera != null)
                     {
-                        var live = _view ?? (_camera().Eye, _camera().Target);
-                        _moveFrom = (Whole(live.Eye), Whole(live.Target));
-                        _moveTo = action == 13 ? (_moveFrom.Eye, Whole(AnchorAt(instance, e[2]))) : (Whole(_home.Eye), Whole(_home.Target));
-                        _moveLength = Math.Max(1, e[3]);
-                        _moveTick = 0;
-                        _moveHome = action == 14;
+                        var live = _cameraMove.Current is { } cur ? (ToGodot(cur.Eye), ToGodot(cur.Target)) : (_camera().Eye, _camera().Target);
+                        var toEye = action == 13 ? live.Item1 : _home.Eye;
+                        var toTarget = action == 13 ? AnchorAt(instance, e[2]) : _home.Target;
+                        _cameraMove.Start(ToNumerics(live.Item1), ToNumerics(live.Item2), ToNumerics(toEye), ToNumerics(toTarget), e[3], action == 14);
                     }
                 }
             }
@@ -638,27 +586,9 @@ public sealed partial class FieldEffect : Node3D
     /// the move's start to its end by 4096 less the cosine of the tick over the move's length as a half turn (8192 the
     /// whole way), one tick more than its length; then the move is over and the camera stays.
     /// </summary>
-    private void StepCamera()
-    {
-        if (_moveLength == 0) return;
-        int w = 4096 - Content.Cos((_moveTick << 11) / _moveLength);
-        _view = (Ease(_moveFrom.Eye, _moveTo.Eye, w), Ease(_moveFrom.Target, _moveTo.Target, w));
-        if (++_moveTick <= _moveLength) return;
-        _moveTick = _moveLength = 0;
-        // Back where it stood, the camera is the game's again.
-        if (_moveHome) _view = null;
-    }
+    private void StepCamera() => _cameraMove.Step(Content.Cos);
 
-    /// <summary>Retail's lerp of whole units by a weight over 8192, rounded toward zero (0x800D1678).</summary>
-    private static int Ease(int from, int to, int w) => EffectCurves.Ease(from, to, w);
-
-    private static Vector3 Ease(Vector3 from, Vector3 to, int w) =>
-        new(EffectCurves.Ease((int)from.X, (int)to.X, w), EffectCurves.Ease((int)from.Y, (int)to.Y, w), EffectCurves.Ease((int)from.Z, (int)to.Z, w));
-
-    /// <summary>A point in whole map units, as retail's 20.12 camera words shifted down (0x800D236C).</summary>
-    private static Vector3 Whole(Vector3 point) => new(Mathf.Floor(point.X), Mathf.Floor(point.Y), Mathf.Floor(point.Z));
-
-    private static uint Word(int[] e) => (uint)(e[0] | e[1] << 8 | e[2] << 16 | e[3] << 24);
+    private static uint Word(int[] e) => EffectScriptVm.PackWord(e);
 
     /// <summary>
     /// Anchors (block 10): each a frame on an entity (bits 1 and 3 to 4: the fixed actor, the instance's secondary or

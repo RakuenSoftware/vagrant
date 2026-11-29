@@ -76,6 +76,57 @@ internal static class EffectSimulationContracts
             () => 0.75f, () => 0f, (lo, _) => lo);
         if (boxPt.X != 10f) throw new InvalidOperationException($"SampleSpawnShape surface box expected X=10, got {boxPt}.");
 
-        Console.WriteLine("EFFECT_SIMULATION_CONTRACTS_OK: curves, cubic splines, anchor paths, spawn shapes, envelopes, GTE rotate, camera shake and particle physics/programs without Godot");
+        // EffectScriptVm + EffectCameraMove + PickActorSound.
+        var camMove = new EffectCameraMove();
+        camMove.Start(Vector3.Zero, Vector3.Zero, Vector3.Zero, new Vector3(100, 0, 0), 2, returningHome: true);
+        int Cos(int a) => (int)MathF.Round(MathF.Cos(a * MathF.Tau / 4096f) * 4096f);
+        camMove.Step(Cos);
+        camMove.Step(Cos);
+        if (camMove.Current is not { } mid || MathF.Abs(mid.Target.X - 50f) > 2f)
+            throw new InvalidOperationException($"EffectCameraMove midpoint expected ~50, got {camMove.Current}.");
+        camMove.Step(Cos);
+        if (camMove.Current != null)
+            throw new InvalidOperationException("EffectCameraMove returningHome did not clear Current when done.");
+
+        int lastSound = 4;
+        int picked = EffectScriptVm.PickActorSound(4, ref lastSound, _ => 0);
+        if (picked == 4 || picked < 4 || picked > 6)
+            throw new InvalidOperationException($"PickActorSound did not avoid repeating last sound 4: got {picked}.");
+
+        // Bytecode: op 16 (var[0]=7), op 32 (fire var[0]), op 35 (release), op 0 (yield to pc=9), op 3 (end).
+        byte[] script = { 16, 0, 7, 0, 32, 0, 35, 0, 10, 0, 3 };
+        int pc = 0; bool ended = false; var vars = new int[4];
+        var host = new StubEffectHost();
+        EffectScriptVm.Run(script, ref pc, ref ended, vars, true, new int[4], host);
+        if (ended || pc != 10 || host.FiredEmitter != 7 || !host.Released)
+            throw new InvalidOperationException($"EffectScriptVm tick 1 mismatch: pc={pc}, ended={ended}, fired={host.FiredEmitter}.");
+        EffectScriptVm.Run(script, ref pc, ref ended, vars, true, new int[4], host);
+        if (!ended) throw new InvalidOperationException("EffectScriptVm did not end on opcode 3.");
+
+        Console.WriteLine("EFFECT_SIMULATION_CONTRACTS_OK: curves, cubic splines, anchor paths, spawn shapes, envelopes, GTE rotate, camera shake/move, particle physics/programs and EffectScriptVm without Godot");
+    }
+
+    private sealed class StubEffectHost : IEffectScriptHost
+    {
+        public int FiredEmitter = -1;
+        public bool Released;
+        public int Mode { get; set; }
+        public int ParticleCount => 0;
+        public int RendererCount => 0;
+        public bool TimelineDone => true;
+        public int PendingCount => 0;
+        public void SpawnSibling(int pc) { }
+        public void LoadTimeline(int index) { }
+        public void ClearTimeline() { }
+        public void RunTimeline(int childAt) { }
+        public void InitAnchors() { }
+        public void UpdateAnchors() { }
+        public void TickRenderers() { }
+        public void FireEmitter(int emitter) => FiredEmitter = emitter;
+        public void TickParticles() { }
+        public void UpdateForces() { }
+        public void SetEmitterAnchors(int emitter, int a, int b, int c) { }
+        public void OnReleased() => Released = true;
+        public void DecrementParentChildren() { }
     }
 }
