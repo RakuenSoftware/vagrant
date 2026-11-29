@@ -39,6 +39,7 @@ EffectSimulationContracts.Check();
 EnemyMindAndTextContracts.Check();
 BattleHudStateContracts.Check();
 BattlePlannerContracts.Check();
+SaveCardStoreContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

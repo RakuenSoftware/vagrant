@@ -298,8 +298,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// files a card has room for (file1.json to file5.json). The checks point it elsewhere.
     /// </summary>
     public static string SavesRoot = "user://saves";
-    /// <summary>The game saved before the memory cards, which Continue still finds.</summary>
-    private static string OldSavePath => SavesRoot + "/game.json";
     public static string CardFile(int card, int file) => $"{SavesRoot}/card{card}/file{file}.json";
 
     /// <summary>
@@ -463,17 +461,17 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>Writes the same record for field SAVE and the title's cleared-game SAVE screens.</summary>
     public static Error WriteCardFile(int card, int slot, int location, GDictionary save)
     {
-        int generation = 0;
-        for (int c = 1; c <= 2; c++)
-            for (int f = 1; f <= 5; f++)
-                if (ReadCardFile(c, f) is { } other) generation = Math.Max(generation, other.GetValueOrDefault("generation", 0).AsInt32());
-        save["generation"] = generation + 1;
-        save["location"] = location;
-        DirAccess.MakeDirRecursiveAbsolute(ProjectSettings.GlobalizePath($"{SavesRoot}/card{card}"));
-        using var file = FileAccess.Open(CardFile(card, slot), FileAccess.ModeFlags.Write);
-        if (file == null) return FileAccess.GetOpenError();
-        file.StoreString(Json.Stringify(save));
-        return Error.Ok;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(Json.Stringify(save)) is not System.Text.Json.Nodes.JsonObject node)
+                return Error.InvalidData;
+            int generation = SaveCardStore.WriteCard(ProjectSettings.GlobalizePath(SavesRoot), card, slot, location, node);
+            save["generation"] = generation;
+            save["location"] = location;
+            return Error.Ok;
+        }
+        catch (System.IO.IOException) { return Error.CantOpen; }
+        catch (UnauthorizedAccessException) { return Error.Unauthorized; }
     }
 
     /// <summary>ENDING 0x8006b760: keep the carried state, reset story/room state and start the next game.</summary>
@@ -481,41 +479,22 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         var save = SaveRecord();
         if (save == null) return null;
-        var flags = save["flags"].AsGodotArray();
-        for (int i = 0x10; i < flags.Count; i++) flags[i] = 0;
-        if (flags[1].AsInt32() != 0) flags[2] = 1;
-        else flags[1] = 1;
-        flags[0] = Math.Min(99, flags[0].AsInt32() + 1);
-        save["clear_count"] = flags[0];
-        save["zone"] = 1; save["map"] = 0;
-        save["tile"] = new GArray { 0, 0 }; save["facing"] = 0;
-        save["hud"] = false; save["drawn"] = false;
-        save["visited"] = new GArray();
-        save["clear_use_tracked"] = true; // The next game's usage flags start at zero with a complete history.
-        save["run_save_count"] = 0; // TITLE 0x80069c34 clears 0x8006003a; the lifetime SAVE count is retained.
-        return save;
+        if (System.Text.Json.Nodes.JsonNode.Parse(Json.Stringify(save)) is not System.Text.Json.Nodes.JsonObject node)
+            return null;
+        return Json.ParseString(SaveCardStore.ToClearedSave(node).ToJsonString()).Obj as GDictionary;
     }
 
     /// <summary>A memory card's file, or null when it holds no save that can be read.</summary>
-    public static GDictionary? ReadCardFile(int card, int slot) => Read(CardFile(card, slot));
+    public static GDictionary? ReadCardFile(int card, int slot) =>
+        SaveCardStore.ReadCard(ProjectSettings.GlobalizePath(SavesRoot), card, slot) is { } node
+            ? Json.ParseString(node.ToJsonString()).Obj as GDictionary
+            : null;
 
     /// <summary>The save Continue resumes: the newest of the cards' files, or the one saved before the cards.</summary>
-    public static GDictionary? ReadSave()
-    {
-        GDictionary? newest = null;
-        for (int card = 1; card <= 2; card++)
-            for (int slot = 1; slot <= 5; slot++)
-                if (ReadCardFile(card, slot) is { } save && (newest == null || save.GetValueOrDefault("generation", 0).AsInt32() > newest.GetValueOrDefault("generation", 0).AsInt32()))
-                    newest = save;
-        return newest ?? Read(OldSavePath);
-    }
-
-    private static GDictionary? Read(string path)
-    {
-        if (!FileAccess.FileExists(path)) return null;
-        using var file = FileAccess.Open(path, FileAccess.ModeFlags.Read);
-        return file != null && Json.ParseString(file.GetAsText()).Obj is GDictionary save && save.GetValueOrDefault("version", 0).AsInt32() == 1 ? save : null;
-    }
+    public static GDictionary? ReadSave() =>
+        SaveCardStore.ReadNewest(ProjectSettings.GlobalizePath(SavesRoot)) is { } node
+            ? Json.ParseString(node.ToJsonString()).Obj as GDictionary
+            : null;
 
     /// <summary>
     /// MAP%: of the 361 rooms the disc counts (BATTLE.PRG's mask, by location number), how many she has been in.
