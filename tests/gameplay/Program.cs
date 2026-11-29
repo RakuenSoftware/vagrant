@@ -37,6 +37,7 @@ MemoryCardStateContracts.Check();
 MapScreenStateContracts.Check();
 EffectSimulationContracts.Check();
 EnemyMindAndTextContracts.Check();
+BattleHudStateContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

@@ -122,6 +122,10 @@ bounds and flyer ceiling).
 `gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, behaviour/order/body
 enums, planned moves and scripted-walk cloning, while `gameplay/field/RetailText.cs`
 owns retail string/number token substitution.
+`gameplay/battle/BattleHudState.cs` owns the 30 Hz field battle HUD state machine
+and layout rules (HP/MP/RISK bar lengths, limb health tiers, BATTLE MODE slide/pulse,
+target part list slides, timing/chain/cue lifetimes, off-screen edge-pointer clamping,
+status icon ordering, shortcut cluster slide and gear-change notice queue).
 `gameplay/field/RoomTraps.cs` owns room trap reveal/clear state, 30 Hz floor
 panel fade/animation timing and trap/save-circle step triggers.
 `gameplay/field/ActorSoundMix.cs` owns retail actor sound-mix slides and head-turn
