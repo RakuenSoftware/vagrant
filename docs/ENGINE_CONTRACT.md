@@ -70,9 +70,8 @@ commands still use the Godot dictionary adapter.
 The matching wol-engine source revision is
 `bace76dac5aed9ef0eaa325d12ddc33a5ebb57ec` on `refactor/portable-flow-runtime`.
 During development, use the SDK from that source with both properties below.
-Vendor its qualified engine release before making this branch ready for review
-or release. The current vendored SDK predates the portable flow and field
-command contracts.
+The default build and preview CI need the qualified SDK vendored. The current
+vendored SDK predates the portable flow and field command contracts.
 
 The current vendored SDK contains `IAssetBackend`, `RiggedModel`, `GodotAssetBackend`
 and `RiggedModel3D` on all three desktop targets. `addons/wol_engine/VENDOR.json` records the qualified upstream release
