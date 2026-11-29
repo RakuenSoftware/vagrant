@@ -712,4 +712,118 @@ public sealed class EnemyMind
         else Unstick++;
         return true;
     }
+
+    /// <summary>Whether tile <paramref name="t"/> lies behind this actor (BATTLE.PRG 0x800e47e4).</summary>
+    public bool IsBehind((int X, int Z) t, int faceAngle, IBattlePlannerRules rules)
+    {
+        if (Closing) return false;
+        int turn = (3072 - faceAngle) & 0xFFF;
+        return (long)rules.Cos(turn) * (t.X - Tile.X) + (long)rules.Sin(turn) * (t.Z - Tile.Z) < 0;
+    }
+
+    /// <summary>Starts a detour via <paramref name="starter"/>, applying the modes 1/3 away-within-448 gate (0x800e3bc8).</summary>
+    public bool StartDetour(int mode, Func<bool> starter)
+    {
+        if (mode is 0 or 2) return starter();
+        long dx = Goal.X * 128 - Tile.X * 128, dz = Goal.Z * 128 - Tile.Z * 128;
+        if (dx * dx + dz * dz >= 0x31000 || !Away) return false;
+        bool begun = starter();
+        int x = Tile.X != Goal.X ? Goal.X + (Tile.X < Goal.X ? 1 : 0) : 0;
+        int z = Tile.Z != Goal.Z ? Goal.Z + (Tile.Z < Goal.Z ? 1 : 0) : 0;
+        Detour = Detour & 0x3FFFFF | (uint)x << 22 | (uint)z << 27;
+        return begun;
+    }
+
+    /// <summary>
+    /// Full BATTLE.PRG steering coordinator (0x800e3600): returns command code to issue (5, 7, 14),
+    /// -1 to Face, or -2 when waiting on a back-glance look.
+    /// </summary>
+    public int Steer(
+        int h,
+        int mode,
+        int posX,
+        int posZ,
+        int faceAngle,
+        BattleNavGrid nav,
+        IBattlePlannerRules rules,
+        Func<int, bool> isFree,
+        Func<int, EnemyMind?> aheadMind,
+        Func<(int X, int Z), (int X, int Z), int, int> legal,
+        Func<(int X, int Z), int> tileFree,
+        Func<int, int> roll,
+        Func<int, int, bool> look)
+    {
+        bool flyer = mode >= 2;
+        if ((Detour & 1) != 0)
+        {
+            int follow = FollowDetour(flyer ? 12 : 11, posX, posZ, nav, isFree, aheadMind, legal, tileFree, roll);
+            if (follow < 0) { EndDetour(); return -1; }
+            Direction = (int)(Detour >> 1 & 7);
+            return follow;
+        }
+
+        int q = (h & 0xFFF) >> 10;
+        if ((h & 0x3FF) > 512) q = (q + 1) & 3;
+        int nearest = 2 * q;
+        int span = Math.Abs((nearest & 2) != 0 ? Goal.X - Tile.X : Goal.Z - Tile.Z);
+        if (LeapAcross(BattleNavGrid.Step(Tile, nearest), nearest, Math.Min(StepReach, span), nav, legal, tileFree) is { } across)
+        {
+            LeapTile = across;
+            return 14;
+        }
+
+        int Probe(int a, int b, int heading)
+        {
+            var (tile, kind) = StepClimb(a, b, heading, nav, legal, tileFree);
+            if (kind == 2)
+            {
+                if (LeapHold == 0) LeapHold = 254;
+                return -1;
+            }
+            if (kind != 1) return 0;
+            if (IsBehind(tile, faceAngle, rules) && look(128, 2)) return -2;
+            LeapTile = tile;
+            return 14;
+        }
+
+        int Detoured()
+        {
+            Direction = (int)(Detour >> 1 & 7);
+            return 5;
+        }
+
+        bool held = LeapHold is >= 1 and <= 126;
+        if ((h & 0x3FF) == 0)
+        {
+            int cardinal = (h >> 9) & 6;
+            if (isFree(cardinal)) { Direction = (short)h; return 7; }
+            if (!held && Probe(0, 0, cardinal) is var pr && pr != 0) return pr;
+            if (mode == 1 && !Away) return -1;
+            return StartDetour(mode, () => DetourExact(cardinal, isFree, roll, () => look(8, 1))) ? Detoured() : -1;
+        }
+
+        int q0 = h >> 10, c1 = (2 * q0 + 2) & 7, c0 = (2 * q0) & 7, diagonal = (2 * q0 + 1) & 7;
+        bool f1 = isFree(c1), f0 = isFree(c0);
+        if (f1 && f0)
+        {
+            if (isFree(diagonal)) { Direction = (short)h; return 7; }
+            Direction = nearest == c1 ? c1 : c0;
+            return 5;
+        }
+        if (!f1 && !f0)
+        {
+            if (!held && Probe(c1, c0, h) is var pr && pr != 0) return pr;
+            return StartDetour(mode, () => DetourBoth(c1, c0, isFree, roll, () => look(8, 1))) ? Detoured() : -1;
+        }
+
+        Direction = f1 ? c1 : c0;
+        int blocked = f1 ? c0 : c1;
+        if (!held && Probe(0, 0, blocked) is var p1 && p1 != 0) return p1;
+        bool need = mode is 0 or 2
+            ? (Direction & 2) != 0 ? Tile.X == Goal.X : Tile.Z == Goal.Z
+            : Away && rules.Cos((blocked * 512 - h) & 0xFFF) >= 3959;
+        if (!need) return 5;
+        int free = Direction, side = f1 ? 1 : -1;
+        return StartDetour(mode, () => DetourOne(free, side, isFree, roll, () => look(8, 1))) ? Detoured() : -1;
+    }
 }

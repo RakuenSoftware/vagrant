@@ -132,140 +132,25 @@ public sealed partial class FieldBattle
 
     private static int Apart((int X, int Z) a, (int X, int Z) b) => Mind.Apart(a, b);
 
-    private (int X, int Z)? Across(Combatant c, (int X, int Z) ahead, int d, int n) =>
-        c.Mind!.LeapAcross(ahead, d, n, _nav, (from, to, dir) => Legal(c, from, to, dir), t => TileFree(c, t));
-
-    private ((int X, int Z) Tile, int Kind) Climb(Combatant c, int a, int b, int h) =>
-        c.Mind!.StepClimb(a, b, h, _nav, (from, to, dir) => Legal(c, from, to, dir), t => TileFree(c, t));
-
-    /// <summary>
-    /// Whether a tile lies behind it (BATTLE.PRG 0x800e47e4), as it faces its target (or itself without one); never
-    /// while it closes on its target.
-    /// </summary>
-    private bool Behind(Combatant c, (int X, int Z) t)
-    {
-        var m = c.Mind!;
-        if (m.Closing) return false;
-        var p = c.Actor.Position;
-        int a = At(m.FaceTarget) is { } face ? Angle(p.X - face.Actor.Position.X, p.Z - face.Actor.Position.Z) : (int)MathF.Round(c.Actor.Facing);
-        int turn = (3072 - a) & 0xFFF;
-        return (long)Cos(turn) * (t.X - m.Tile.X) + (long)Sin(turn) * (t.Z - m.Tile.Z) < 0;
-    }
-
     /// <summary>The steering's direction test: a flyer's (modes 2 and 3) or a walker's.</summary>
     private bool Free(Combatant c, int d, bool flyer) => flyer ? FlyFree(c, d) : WalkFree(c, d);
 
-    /// <summary>
-    /// Steers round what is in the way (BATTLE.PRG 0x800e3600) for a heading, going to the goal (modes 0 and 2) or
-    /// along it (1 and 3), a walker's (0, 1) or a flyer's (2, 3): following a detour under way; a leap across a drop
-    /// ahead; on an exact cardinal, along it if free, else a climb or leap, else a detour (a walker moving along it,
-    /// not away, faces instead); between two cardinals, along the heading if both and the diagonal are free, else the
-    /// nearer free cardinal; both blocked, a climb or leap, else a detour; one blocked, a climb or leap that way, and a
-    /// detour where the free one brings it no nearer (or, moving away, the heading lies within 15 degrees of the
-    /// blocked one), else the free one.
-    /// </summary>
     private void Steer(Combatant c, int h, int mode)
     {
         var m = c.Mind!;
+        var p = c.Actor.Position;
+        int faceAngle = At(m.FaceTarget) is { } face ? Angle(p.X - face.Actor.Position.X, p.Z - face.Actor.Position.Z) : (int)MathF.Round(c.Actor.Facing);
         bool flyer = mode >= 2;
-        if ((m.Detour & 1) != 0)
-        {
-            int follow = Follow(c, flyer, flyer ? 12 : 11);
-            if (follow < 0) { EndDetour(m); Face(c); return; }
-            m.Direction = (int)(m.Detour >> 1 & 7);
-            Issue(c, follow);
-            return;
-        }
-        int q = (h & 0xFFF) >> 10;
-        if ((h & 0x3FF) > 512) q = (q + 1) & 3;
-        int nearest = 2 * q;
-        int span = Math.Abs((nearest & 2) != 0 ? m.Goal.X - m.Tile.X : m.Goal.Z - m.Tile.Z);
-        if (Across(c, Step(m.Tile, nearest), nearest, Math.Min(m.StepReach, span)) is { } across)
-        {
-            m.LeapTile = across;
-            Issue(c, 14);
-            return;
-        }
-        bool held = m.LeapHold is >= 1 and <= 126;
-        if ((h & 0x3FF) == 0)
-        {
-            int cardinal = (h >> 9) & 6;
-            if (Free(c, cardinal, flyer)) { m.Direction = (short)h; Issue(c, 7); return; }
-            if (!held && Probe(c, 0, 0, cardinal)) return;
-            if (mode == 1 && !m.Away) { Face(c); return; }
-            if (Start(c, mode, () => Exact(c, cardinal, flyer))) Detoured(c);
-            else Face(c);
-            return;
-        }
-        int q0 = h >> 10, c1 = (2 * q0 + 2) & 7, c0 = (2 * q0) & 7, diagonal = (2 * q0 + 1) & 7;
-        bool f1 = Free(c, c1, flyer), f0 = Free(c, c0, flyer);
-        if (f1 && f0)
-        {
-            if (Free(c, diagonal, flyer)) { m.Direction = (short)h; Issue(c, 7); }
-            else { m.Direction = nearest == c1 ? c1 : c0; Issue(c, 5); }
-            return;
-        }
-        if (!f1 && !f0)
-        {
-            if (!held && Probe(c, c1, c0, h)) return;
-            if (Start(c, mode, () => Both(c, c1, c0, flyer))) Detoured(c);
-            else Face(c);
-            return;
-        }
-        m.Direction = f1 ? c1 : c0;
-        int blocked = f1 ? c0 : c1;
-        if (!held && Probe(c, 0, 0, blocked)) return;
-        bool need = mode is 0 or 2 ? (m.Direction & 2) != 0 ? m.Tile.X == m.Goal.X : m.Tile.Z == m.Goal.Z
-            : m.Away && Cos((blocked * 512 - h) & 0xFFF) >= 3959;
-        if (!need) { Issue(c, 5); return; }
-        int free = m.Direction, side = f1 ? 1 : -1;
-        if (Start(c, mode, () => One(c, free, side, flyer))) Detoured(c);
-        else Face(c);
-    }
-
-    /// <summary>A detour begun: it steps along its direction (command 5).</summary>
-    private void Detoured(Combatant c)
-    {
-        c.Mind!.Direction = (int)(c.Mind.Detour >> 1 & 7);
-        Issue(c, 5);
-    }
-
-    /// <summary>
-    /// Begins a detour by a starter. Going along a heading (modes 1 and 3, 0x800e3c30 to 0x800e3c48) one begins only
-    /// moving away within 448 of its goal, and its lines are then the goal's column and row, one past on its far side
-    /// (0x800e3bc8).
-    /// </summary>
-    private static bool Start(Combatant c, int mode, Func<bool> starter)
-    {
-        if (mode is 0 or 2) return starter();
-        var m = c.Mind!;
-        long dx = m.Goal.X * 128 - m.Tile.X * 128, dz = m.Goal.Z * 128 - m.Tile.Z * 128;
-        if (dx * dx + dz * dz >= 0x31000 || !m.Away) return false;
-        bool begun = starter();
-        int x = m.Tile.X != m.Goal.X ? m.Goal.X + (m.Tile.X < m.Goal.X ? 1 : 0) : 0, z = m.Tile.Z != m.Goal.Z ? m.Goal.Z + (m.Tile.Z < m.Goal.Z ? 1 : 0) : 0;
-        m.Detour = m.Detour & 0x3FFFFF | (uint)x << 22 | (uint)z << 27;
-        return begun;
-    }
-
-    /// <summary>
-    /// A climb or leap for blocked directions (<see cref="Climb"/>), taken: one taken makes it face, and look again for
-    /// one only 254 frames on; a leap to a tile behind it, as it glances back (a 24-frame look), waits; else it leaps.
-    /// </summary>
-    private bool Probe(Combatant c, int a, int b, int h)
-    {
-        var m = c.Mind!;
-        var (tile, kind) = Climb(c, a, b, h);
-        if (kind == 2)
-        {
-            if (m.LeapHold == 0) m.LeapHold = 254;
-            Face(c);
-            return true;
-        }
-        if (kind != 1) return false;
-        if (Behind(c, tile) && Look(c, 128, 2)) return true;
-        m.LeapTile = tile;
-        Issue(c, 14);
-        return true;
+        int code = m.Steer(
+            h, mode, (int)p.X, (int)p.Z, faceAngle, _nav, _view.Content.Field,
+            d => Free(c, d, flyer),
+            wall => Ahead(c, wall) is var a && a != 0 ? At(a - 1)?.Mind : null,
+            (from, to, d) => Legal(c, from, to, d),
+            t => TileFree(c, t),
+            Roll,
+            (chance, kind) => Look(c, chance, kind));
+        if (code == -1) Face(c);
+        else if (code > 0) Issue(c, code);
     }
 
     /// <summary>A look about (<see cref="LookAround"/>) by its movement mode's timer, its order kept.</summary>
@@ -279,28 +164,7 @@ public sealed partial class FieldBattle
         return looking;
     }
 
-    private bool Both(Combatant c, int c1, int c0, bool flyer) =>
-        c.Mind!.DetourBoth(c1, c0, d => Free(c, d, flyer), Roll, () => Look(c, 8, 1));
-
-    private bool One(Combatant c, int d, int side, bool flyer) =>
-        c.Mind!.DetourOne(d, side, dir => Free(c, dir, flyer), Roll, () => Look(c, 8, 1));
-
-    private bool Exact(Combatant c, int cardinal, bool flyer) =>
-        c.Mind!.DetourExact(cardinal, d => Free(c, d, flyer), Roll, () => Look(c, 8, 1));
-
     private static void EndDetour(Mind m) => m.EndDetour();
-
-    private int Follow(Combatant c, bool flyer, int k) =>
-        c.Mind!.FollowDetour(
-            k,
-            (int)c.Actor.Position.X,
-            (int)c.Actor.Position.Z,
-            _nav,
-            d => Free(c, d, flyer),
-            wall => Ahead(c, wall) is var a && a != 0 ? At(a - 1)?.Mind : null,
-            (from, to, d) => Legal(c, from, to, d),
-            t => TileFree(c, t),
-            Roll);
 
     /// <summary>
     /// Gives an enemy's body a command (BATTLE.PRG 0x800deefc, by its table at 0x800f16f8): 0 stand, 5 step along a
