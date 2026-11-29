@@ -113,6 +113,7 @@ internal static class EventInterpreterContracts
         CheckScreen();
         CheckActors();
         CheckRoomTransitions();
+        CheckAudio();
         Console.WriteLine("EVENT_INTERPRETER_CONTRACTS_OK: source ticks, thread join and restart, flags, skip, cancellation and stale receipts");
     }
 
@@ -316,6 +317,56 @@ internal static class EventInterpreterContracts
         if (scene.MainActive || scene.TransitionPending || scene.TakeRoomTransition() != null || host.Cancelled.Count != 0)
             throw new InvalidOperationException("Skipping the internal room load left a transition queued.");
         Console.WriteLine("ROOM_TRANSITION_CONTRACTS_OK: typed arrival, one-shot load, acknowledgement and skip cancellation");
+    }
+
+    private static void CheckAudio()
+    {
+        var host = new Host();
+        var scene = new EventInterpreter(host);
+        scene.SetMusicSlot(3, "zone_music");
+        scene.BeginRoom(resume: false);
+        scene.Load("audio", JsonNode.Parse("""
+            [{"id":"main","start_action":"start_main","entry":"start","nodes":{
+              "start":{"transitions":[{"automatic":true,"commands":[
+                {"type":"music.play","args":{"slot":3,"volume":100}},
+                {"type":"music.load","args":{"slot":2,"music":"next_music"}},
+                {"type":"music.crossfade","args":{"slot":2,"volume":0,"fade_in":8,"fade_out":5}},
+                {"type":"music.release","args":{"slot":2}},
+                {"type":"music.play","args":{"slot":2,"volume":127}},
+                {"type":"sound.play","args":{"sound":"resident_02_p160","volume":96}},
+                {"type":"sound.pan","args":{"group":2,"pan":48,"frames":5}},
+                {"type":"sound.stop","args":{"group":3,"release":true}},
+                {"type":"actor.sound","args":{"actor":"side:4","sounds":[4,7]}},
+                {"type":"music.bar","args":{"bar":12},"await":true}
+              ],"to":"next"}]},
+              "next":{"transitions":[{"automatic":true,"commands":[
+                {"type":"music.stop","args":{"slot":2},"await":true}
+              ],"end":"complete"}]}
+            }}]
+            """)!.AsArray());
+        scene.Start();
+        if (!scene.MainActive || host.Commands.Count != 8 ||
+            host.Commands.Exists(item => item.Command.Args.ValueKind != JsonValueKind.Undefined) ||
+            host.Commands[0].Command.Field is not MusicStart { Asset: "zone_music", Volume: 100, FadeInFrames: null } ||
+            host.Commands[1].Command.Field is not MusicStart { Asset: "next_music", Volume: 1, FadeInFrames: 8 } ||
+            host.Commands[2].Command.Field is not MusicStop { Asset: "next_music", WaitForFade: false } ||
+            host.Commands[3].Command.Field is not SoundPlay { Asset: "resident_02_p160", Volume: 96, Group: -1 } ||
+            host.Commands[4].Command.Field is not SoundSlide { Pan: true, Group: 2, Value: 48, Frames: 5 } ||
+            host.Commands[5].Command.Field is not SoundStop { Group: 3, Release: true } ||
+            host.Commands[6].Command.Field is not ActorSound { Selector: "side:4" } actor ||
+            actor.Sounds.Count != 2 || actor.Sounds[0] != 4 || actor.Sounds[1] != 7 ||
+            host.Commands[7].Command.Field is not MusicBarWait { Bar: 12, Awaited: true })
+            throw new InvalidOperationException("Audio commands lost their music slots, sound selectors, or bar wait.");
+
+        scene.Complete(host.Commands[^1].Receipt);
+        scene.Step();
+        if (!scene.MainActive || host.Commands.Count != 9 ||
+            host.Commands[^1].Command.Field is not MusicStop { Asset: null, WaitForFade: true, Awaited: true })
+            throw new InvalidOperationException("Releasing the music slot lost the subsequent stop's awaited acknowledgement.");
+        scene.Complete(host.Commands[^1].Receipt);
+        scene.Step();
+        if (scene.MainActive) throw new InvalidOperationException("Completing music waits did not resume the scene.");
+        Console.WriteLine("AUDIO_EVENT_CONTRACTS_OK: typed music slots, sound controls, actor sounds and receipts");
     }
 
     private sealed class Host : IFlowPresentation<EventCommand>

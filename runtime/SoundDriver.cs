@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using Godot;
+using Wol.Engine.Audio;
 
 namespace Wol.Games.Vagrant.Runtime;
 
@@ -67,13 +68,10 @@ public sealed partial class SoundDriver : Node
     private readonly object _audioGate = new();
     private Thread? _worker;
     private volatile bool _stopping;
-    private bool _device, _reportedFailure;
+    private bool _reportedFailure;
     private volatile string _failure = "";
-    private readonly Vector2[] _shortFrames = new Vector2[SampleRate / TickRate];
-    private readonly Vector2[] _longFrames = new Vector2[SampleRate / TickRate + 1];
     private GodotObject? _sandbox;
-    private AudioStreamPlayer _player = null!;
-    private AudioStreamGeneratorPlayback? _playback;
+    private PcmStreamOutput _output = null!;
     private readonly Dictionary<string, long> _banks = new();
     private long _nextBank = Banks;
     private int _tick, _oneShot;
@@ -101,22 +99,14 @@ public sealed partial class SoundDriver : Node
         Call(LoadResidentBankAt, Staging, 0, 1);
         _sandbox.Call(WriteMemoryMethod, SfxData, effects);
         Call(BindSfxBlob, SfxData);
-        if (_device)
+        if (_output.HasDevice)
         {
             _worker = new Thread(ProduceAudio) { IsBackground = true, Name = "Vagrant audio" };
             _worker.Start();
         }
     }
 
-    public override void _Ready()
-    {
-        var stream = new AudioStreamGenerator { MixRate = SampleRate, BufferLength = 0.15f };
-        _player = new AudioStreamPlayer { Name = "Output", Stream = stream, Bus = "Master" };
-        AddChild(_player);
-        _player.Play();
-        _playback = _player.GetStreamPlayback() as AudioStreamGeneratorPlayback;
-        _device = _playback != null && AudioServer.GetDriverName() != "Dummy";
-    }
+    public override void _Ready() => _output = new PcmStreamOutput(this, SampleRate, 0.15f);
 
     public override void _ExitTree()
     {
@@ -135,7 +125,7 @@ public sealed partial class SoundDriver : Node
             if (!_reportedFailure) { GD.PrintErr("Sound driver stopped: " + Failure); _reportedFailure = true; }
             return;
         }
-        if (_device || !DriverReady) return;
+        if (_output.HasDevice || !DriverReady) return;
         _owed = Math.Min(_owed + delta * SampleRate, SampleRate / 4.0);
         try
         {
@@ -161,7 +151,7 @@ public sealed partial class SoundDriver : Node
             while (!_stopping)
             {
                 int count = (int)((long)(_tick + 1) * SampleRate / TickRate - (long)_tick * SampleRate / TickRate);
-                if (!_playback!.CanPushBuffer(count)) { Thread.Sleep(1); continue; }
+                if (!_output.CanPushFrames(count)) { Thread.Sleep(1); continue; }
                 lock (_audioGate)
                 {
                     if (_stopping || !DriverReady) return;
@@ -181,10 +171,8 @@ public sealed partial class SoundDriver : Node
         byte[] samples = _sandbox!.Call(RenderMethod, count).AsByteArray();
         _tick = (_tick + 1) % TickRate;
         if (!output) return;
-        var frames = count == _shortFrames.Length ? _shortFrames : _longFrames;
-        for (int i = 0; i < count; i++)
-            frames[i] = new Vector2(BitConverter.ToInt16(samples, i * 4) / 32768f, BitConverter.ToInt16(samples, i * 4 + 2) / 32768f);
-        if (!_playback!.PushBuffer(frames)) throw new InvalidDataException("The audio output rejected a prepared buffer.");
+        if (samples.Length != count * 4) throw new InvalidDataException("The sound driver returned an incomplete stereo buffer.");
+        if (!_output.PushFrames(samples)) throw new InvalidDataException("The audio output rejected a prepared buffer.");
     }
 
     private void Stage(byte[] data) => _sandbox!.Call(WriteMemoryMethod, Staging, data);

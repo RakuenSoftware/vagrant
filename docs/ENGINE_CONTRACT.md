@@ -72,8 +72,14 @@ instruction. The host looks up the live actor, room floor and animation clip.
 For a scripted room change, the interpreter queues a typed destination and
 awaits the host's load acknowledgement when the event continues across it.
 
+The interpreter owns game music slots and binds music, sound and actor audio
+as typed commands, including waits for the current bar or a fade. The Godot
+host applies the audio commands. Vagrant's verified-disc sound driver retains
+its source clock, while wol-engine's `PcmStreamOutput` owns Godot's streamed
+PCM device and buffers.
+
 The matching wol-engine source revision is
-`d589563a04ed885fa18f7fc15b856cdb6801d900` on `refactor/portable-flow-runtime`.
+`67d6385b43e266cdcc1f956f7bf1c6e93df31d66` on `refactor/portable-flow-runtime`.
 Use a locally built SDK from that revision for development. The default build
 and preview CI use the checked-in SDK, which predates the portable flow and
 field command contracts.
@@ -127,7 +133,7 @@ They do not need a universal game class or title-specific code inside wol-engine
    timing already live in the portable gameplay library.
 2. Separate authoritative actors, battle rules, movement and event state from
    `scenes/field` presentation. The field interpreter now owns the event control
-   path. Continue with actor lifecycle, dialogue and audio commands.
+   path. Continue with actor lifecycle and dialogue commands.
 3. Move reusable settings, audio output, camera/UI drawing and remaining Godot
    scene composition into engine owners. Keep the choices, layouts and other game
    information in Vagrant as typed data.

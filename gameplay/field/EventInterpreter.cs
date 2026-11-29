@@ -116,6 +116,7 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
         var field = type.StartsWith("camera.", StringComparison.Ordinal) ? BindCamera(type, args, out pace)
             : type.StartsWith("actor.", StringComparison.Ordinal) ? BindActor(type, args)
             : type == "field.transition" ? BindRoomTransition(args) : BindScreen(type, args);
+        field ??= BindAudio(type, args);
         if (field is not null)
             field = field with { Awaited = awaited, FrameRate = args.TryGetProperty("frame_rate", out var rate) ? rate.GetDouble() : 0 };
         // Keep legacy arguments alive after the document is disposed. Typed commands bind all parameters now.
@@ -316,13 +317,17 @@ public sealed partial class EventInterpreter : FlowStateSchema<EventInterpreter,
                     break;
                 }
                 if (command.Field is CameraReturn handoff && !AllowsCameraReturn(handoff)) break;
-                if (receipt.Awaited) _hostWaits.Add(receipt);
-                if (command.Field is PictureSet { Blend: ScreenPictureBlend.Wipe } wipe)
+                var output = command;
+                if (command.Field is MusicSlotCommand music)
                 {
-                    var resolved = command with { Field = DrawWipe(wipe) };
-                    _host.Present(receipt, resolved);
+                    var resolved = ResolveMusicSlot(music);
+                    if (resolved == null) break;
+                    output = command with { Field = resolved with { Awaited = music.Awaited, FrameRate = music.FrameRate } };
                 }
-                else _host.Present(receipt, command);
+                else if (command.Field is PictureSet { Blend: ScreenPictureBlend.Wipe } wipe)
+                    output = command with { Field = DrawWipe(wipe) };
+                if (receipt.Awaited) _hostWaits.Add(receipt);
+                _host.Present(receipt, output);
                 break;
         }
     }

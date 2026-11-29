@@ -163,8 +163,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private float _roomNear = -1;
     /// <summary>Pad buttons newly pressed since a button wait began, in the retail bit order.</summary>
     private int _pressedButtons;
-    /// <summary>The music each retail slot holds; a zone's own music is in slot 3, and 90 loads others.</summary>
-    private readonly Dictionary<string, string> _musicSlots = new();
     private Tween? _musicFade;
     private readonly HashSet<int> _hiddenGroups = new();
 
@@ -738,7 +736,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             Gameplay.Pitch = GameplayCamera.DefaultPitch;
             Gameplay.Distance = Gameplay.TargetDistance;
             // Music slots outlast the room; the zone's own music replaces what its slot held.
-            foreach (var (slot, asset) in document.GetValueOrDefault("music", new GDictionary()).AsGodotDictionary()) _musicSlots[slot.AsString()] = asset.AsString();
+            foreach (var (slot, asset) in document.GetValueOrDefault("music", new GDictionary()).AsGodotDictionary())
+                _events.SetMusicSlot(int.Parse(slot.AsString(), System.Globalization.CultureInfo.InvariantCulture), asset.AsString());
             Field = new FieldScene { Name = "Field", ShadowTexture = ShadowDisc, ShadowSize = new Vector2(200, 200), ShadowsSubtractDisplay = true };
             _rain.Scene = Field;
             AddChild(Field);
@@ -1217,6 +1216,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         Error error;
         if (command.Field is ActorCommand actor)
             error = PresentActor(receipt, actor, command.PlaceActorOnFloor);
+        else if (command.Field is EventAudioCommand audio)
+            error = PresentAudio(receipt, audio);
         else if (command.Field is { } field)
             error = PresentField(receipt, field, command.Pace);
         else
@@ -1284,6 +1285,123 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             default:
                 return Field.Present(receipt, command, _events.Complete);
         }
+    }
+
+    private Error PresentAudio(PresentationReceipt receipt, EventAudioCommand command)
+    {
+        switch (command)
+        {
+            case MusicStart start:
+                // The driver plays one sequence, so a crossfade replaces it with a fade-in.
+                if (start.FadeInFrames is int duration)
+                {
+                    _musicFade?.Kill();
+                    PlayMusic(start.Asset, 1 / 127f);
+                    _musicFade = CreateTween();
+                    _musicFade.TweenMethod(Callable.From<float>(MusicLevel), 1 / 127f, start.Volume / 127f, Math.Max(1, duration) / 30.0);
+                }
+                else if (start.Asset != _musicAsset || !MusicPlaying)
+                {
+                    _musicFade?.Kill();
+                    PlayMusic(start.Asset, start.Volume / 127f);
+                }
+                break;
+            case MusicVolume volume:
+                if (!MusicPlaying) break;
+                _musicFade?.Kill();
+                float target = volume.Volume / 127f;
+                _musicFade = CreateTween();
+                _musicFade.TweenMethod(Callable.From<float>(MusicLevel), _musicLevel, target, Math.Max(1, volume.Frames) / 30.0);
+                if (target == 0) _musicFade.TweenCallback(Callable.From(_driver.Stop));
+                break;
+            case MusicStop stop:
+                if (stop.WaitForFade)
+                {
+                    _events.WaitFor(receipt, () =>
+                    {
+                        if (stop.Asset != _musicAsset || !MusicPlaying) return true;
+                        if (_musicFade != null && _musicFade.IsRunning()) return false;
+                        _driver.Stop();
+                        return true;
+                    });
+                }
+                else if (stop.Asset == _musicAsset && MusicPlaying) { _musicFade?.Kill(); _driver.Stop(); }
+                break;
+            case MusicHalt:
+                _musicFade?.Kill();
+                _driver.Stop();
+                break;
+            case MusicSnapshot:
+                _driver.Snapshot();
+                break;
+            case MusicBarWait bar:
+                // Without music the bar never comes, so the scene goes on.
+                _events.WaitFor(receipt, () => _driver.MusicBar is var at && (at < 0 || at >= bar.Bar));
+                break;
+            case SoundPlay sound:
+                PlaySound(sound.Asset, sound.Volume, group: sound.Group);
+                break;
+            case SoundStop { All: true }:
+                _driver.StopAllSounds();
+                _sounds.Clear();
+                break;
+            case SoundStop { Group: int group } stop:
+                if (stop.Release) _driver.ReleaseEventBank();
+                else _driver.StopSounds(group);
+                foreach (var (name, key) in new Dictionary<string, string>(_sounds))
+                    if (_content.Sound(key).Group == group || group == 4 && _content.Sound(key).Group == 3) _sounds.Remove(name);
+                break;
+            case SoundStop { ResidentId: int resident }:
+                _driver.StopSound("", null, resident);
+                break;
+            case SoundStop stop:
+                StopSound(stop.Sound);
+                break;
+            case SoundSlide { Group: int group } slide:
+                _driver.SlideGroup(group, slide.Pan, slide.Value, slide.Frames);
+                break;
+            case SoundSlide slide:
+                if (!_sounds.TryGetValue(slide.Sound, out var playing)) break;
+                var (bankName, bank, id, _, _) = _content.Sound(playing);
+                _driver.SlideSound(bankName, bank, id, slide.Pan, slide.Value, slide.Frames);
+                break;
+            case SoundReverb reverb:
+                _driver.Reverb(reverb.Value);
+                break;
+            case SoundAmbient ambient:
+                if (ambient.Held)
+                {
+                    foreach (var (name, key) in _sounds)
+                        if (name.StartsWith("resident_", StringComparison.Ordinal)) _heldAmbience.Add(key);
+                    _driver.StopSounds(2);
+                }
+                else
+                {
+                    foreach (var key in _heldAmbience) PlaySound(key, 127);
+                    _heldAmbience.Clear();
+                }
+                break;
+            case ActorMix mix:
+                foreach (var actor in Targets(mix.Selector))
+                    actor.MixSounds(mix.Mode, mix.Pan, mix.Volume, mix.Frames, PlacedPan(actor), 127);
+                break;
+            case ActorSound sound:
+                // Only the sounds present in the actor's bank take part in the choice.
+                foreach (var actor in Targets(sound.Selector))
+                {
+                    var choices = new List<string>();
+                    foreach (int number in sound.Sounds)
+                    {
+                        string key = $"c{actor.Character:X2}_{number}_p128";
+                        if (_content.HasSound(key)) choices.Add(key);
+                    }
+                    if (choices.Count > 0) PlayActorSound(actor, choices[Random.Shared.Next(choices.Count)]);
+                }
+                break;
+            default:
+                return Error.Unavailable;
+        }
+        return Error.Ok;
     }
 
     /// <summary>A flow let go of what it waited on (a skip, or the flow ending): the wait is dropped.</summary>
@@ -1539,107 +1657,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     if (box < 0 || box == i) Field.CloseDialogue("box" + i);
                 return Error.Ok;
             }
-            case "music.play":
-            {
-                if (!_musicSlots.TryGetValue(args["slot"].AsInt32().ToString(), out var asset)) return Error.Ok;
-                // The same music carries on across rooms rather than restarting.
-                if (asset == _musicAsset && MusicPlaying) return Error.Ok;
-                _musicFade?.Kill();
-                PlayMusic(asset, args["volume"].AsInt32() / 127f);
-                return Error.Ok;
-            }
-            case "music.load":
-                _musicSlots[args["slot"].AsInt32().ToString()] = args["music"].AsString();
-                return Error.Ok;
-            case "music.volume":
-            {
-                // Fades the playing music linearly in amplitude over the frames given, on the 30 Hz event clock.
-                if (!MusicPlaying) return Error.Ok;
-                _musicFade?.Kill();
-                float to = args["volume"].AsInt32() / 127f;
-                _musicFade = CreateTween();
-                _musicFade.TweenMethod(Callable.From<float>(MusicLevel), _musicLevel, to, Math.Max(1, args["frames"].AsInt32()) / 30.0);
-                if (to == 0) _musicFade.TweenCallback(Callable.From(_driver.Stop));
-                return Error.Ok;
-            }
-            case "music.release":
-            {
-                // The slot's music stops at once and the slot is emptied.
-                string slot = args["slot"].AsInt32().ToString();
-                if (_musicSlots.TryGetValue(slot, out var released) && released == _musicAsset && MusicPlaying) { _musicFade?.Kill(); _driver.Stop(); }
-                _musicSlots.Remove(slot);
-                return Error.Ok;
-            }
-            case "music.stop":
-            {
-                // Waits while the slot's music is still fading out, then stops it.
-                _musicSlots.TryGetValue(args["slot"].AsInt32().ToString(), out var asset);
-                _events.WaitFor(id, () =>
-                {
-                    if (asset != _musicAsset || !MusicPlaying) return true;
-                    if (_musicFade != null && _musicFade.IsRunning()) return false;
-                    _driver.Stop();
-                    return true;
-                });
-                return Error.Ok;
-            }
-            case "sound.stop":
-            {
-                // As the game's 0x80045D64: every sound, a group's voices, or the one sound named (whatever its pan).
-                if (args.GetValueOrDefault("all", false).AsBool()) { _driver.StopAllSounds(); _sounds.Clear(); return Error.Ok; }
-                if (args.ContainsKey("group"))
-                {
-                    int group = args["group"].AsInt32();
-                    if (args.GetValueOrDefault("release", false).AsBool()) _driver.ReleaseEventBank();
-                    else _driver.StopSounds(group);
-                    foreach (var (name, key) in new Dictionary<string, string>(_sounds))
-                        if (_content.Sound(key).Group == group || group == 4 && _content.Sound(key).Group == 3) _sounds.Remove(name);
-                    return Error.Ok;
-                }
-                if (args.ContainsKey("id")) { _driver.StopSound("", null, args["id"].AsInt32()); return Error.Ok; }
-                StopSound(args["sound"].AsString());
-                return Error.Ok;
-            }
-            case "sound.play":
-                PlaySound(args["sound"].AsString(), args["volume"].AsInt32(), group: args.GetValueOrDefault("group", -1).AsInt32());
-                return Error.Ok;
             case "actor.trail":
                 SetTrail(Actor(args), args["part"].AsInt32(), 0, args["on"].AsBool());
                 return Error.Ok;
-            case "actor.mix":
-                foreach (var mixed in Targets(args))
-                    mixed.MixSounds(args["mode"].AsInt32(), args["pan"].AsInt32(), args["volume"].AsInt32(), args["frames"].AsInt32(), PlacedPan(mixed), 127);
-                return Error.Ok;
-            case "actor.sound":
-            {
-                // One of the sounds in the actor's own bank, picked at random; ones its model lacks are left out.
-                // It is panned by where the actor stands, as the driver pans it (BATTLE.PRG 0x800ae4fc).
-                foreach (var speaker in Targets(args))
-                {
-                    var choices = new List<string>();
-                    foreach (var number in args["sounds"].AsGodotArray())
-                        if (_content.HasSound($"c{speaker.Character:X2}_{number.AsInt32()}_p128")) choices.Add($"c{speaker.Character:X2}_{number.AsInt32()}_p128");
-                    if (choices.Count > 0) PlayActorSound(speaker, choices[Random.Shared.Next(choices.Count)]);
-                }
-                return Error.Ok;
-            }
-            case "sound.reverb":
-                _driver.Reverb(args["value"].AsInt32());
-                return Error.Ok;
-            case "music.snapshot":
-                _driver.Snapshot();
-                return Error.Ok;
-            case "sound.volume": case "sound.pan":
-            {
-                // The driver slides the one sound's volume or pan (the game's 0x80045BFC and 0x80045CEC), whatever pan it
-                // started at, or every voice of a group.
-                if (args.ContainsKey("group")) { _driver.SlideGroup(args["group"].AsInt32(), type == "sound.pan", args[type == "sound.pan" ? "pan" : "volume"].AsInt32(), args["frames"].AsInt32()); return Error.Ok; }
-                if (!_sounds.TryGetValue(args["sound"].AsString(), out var key)) return Error.Ok;
-                var (bankName, bank, number, _, _) = _content.Sound(key);
-                bool pan = type == "sound.pan";
-                _driver.SlideSound(bankName, bank, number, pan, args[pan ? "pan" : "volume"].AsInt32(), args["frames"].AsInt32());
-                return Error.Ok;
-            }
             case "weather.drift":
                 _rain.Drifting = args["on"].AsBool();
                 return Error.Ok;
@@ -1677,13 +1697,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             case "effect.part":
                 _eventEffect?.StartPart(args["part"].AsInt32());
                 return Error.Ok;
-            case "music.bar":
-            {
-                // Without music (or a driver) the bar never comes, so the scene goes on.
-                int bar = args["bar"].AsInt32();
-                _events.WaitFor(id, () => _driver.MusicBar is var at && (at < 0 || at >= bar));
-                return Error.Ok;
-            }
             case "effect.wait":
                 _events.WaitFor(id, () => _effects.TrueForAll(effect => effect.Idle));
                 return Error.Ok;
@@ -1700,20 +1713,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 return Error.Ok;
             case "enemies.forget":
                 ForgetEnemies(args["zone"].AsInt32(), args["map"].AsInt32());
-                return Error.Ok;
-            case "sound.ambient":
-                // The resident ambience (group 2) is held where it is, or plays on.
-                // Held, it stops; let go, the ambience that was playing starts again.
-                if (args["held"].AsBool())
-                {
-                    foreach (var (name, key) in _sounds) if (name.StartsWith("resident_", StringComparison.Ordinal)) _heldAmbience.Add(key);
-                    _driver.StopSounds(2);
-                }
-                else
-                {
-                    foreach (var key in _heldAmbience) PlaySound(key, 127);
-                    _heldAmbience.Clear();
-                }
                 return Error.Ok;
             case "sky.show":
                 _skyVisible = args["visible"].AsBool();
@@ -1735,22 +1734,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                     Fail(error.Message);
                 }
                 return Error.Ok;
-            case "music.halt":
-                _musicFade?.Kill();
-                _driver.Stop();
-                return Error.Ok;
-            case "music.crossfade":
-            {
-                // The playing music fades out over its frames and the slot's starts at the volume, fading in.
-                if (!_musicSlots.TryGetValue(args["slot"].AsInt32().ToString(), out var next)) return Error.Ok;
-                _musicFade?.Kill();
-                float to = Math.Max(args["volume"].AsInt32(), 1) / 127f;
-                // The driver plays one sequence at a time, so the new piece replaces the old and fades in.
-                PlayMusic(next, 1 / 127f);
-                _musicFade = CreateTween();
-                _musicFade.TweenMethod(Callable.From<float>(MusicLevel), 1 / 127f, to, Math.Max(1, args["fade_in"].AsInt32()) / 30.0);
-                return Error.Ok;
-            }
             case "menu.results":
             {
                 // State flag 0xB6 names MENUF's screen; 0xAB below 3 (the opening) shows none of them.
@@ -4925,8 +4908,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         // The screen's music (MENUF 0x80103748): the piece playing when it opens, 31 to 39 and 45 to 49 as their
         // results themes 100 on, anything else as 128; loaded into slot 2 and played at full volume.
         int playing = _musicAsset.StartsWith("music_", StringComparison.Ordinal) && int.TryParse(_musicAsset[6..], out int piece) ? piece : 0;
-        _musicSlots["2"] = $"music_{(playing is >= 31 and <= 39 or >= 45 and <= 49 ? playing + 100 : 128):d3}";
-        PlayMusic(_musicSlots["2"], 1);
+        string asset = $"music_{(playing is >= 31 and <= 39 or >= 45 and <= 49 ? playing + 100 : 128):d3}";
+        _events.SetMusicSlot(2, asset);
+        PlayMusic(asset, 1);
         _results.Open((int)score, MapPercent(), TitleCount, ashley.Strength, ashley.Intelligence, ashley.Agility);
         GD.Print($"FIELD: CONGRATULATIONS: score {score}, map {MapPercent()}%");
         return true;
