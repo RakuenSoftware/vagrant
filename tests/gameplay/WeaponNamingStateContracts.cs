@@ -239,6 +239,23 @@ internal static class WeaponNamingStateContracts
         if (bCommit.Action != ContainerAction.CommitTransfer || box.Stage != 0)
             throw new InvalidOperationException("ContainerMenuState YES confirm did not commit transfer.");
 
-        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU0 magic, MENU1 arts, MENU2 reclaim, MENU4 status, MENU8 keyboard, MENUD container and BattleFighter status icons/limbs without Godot");
+        // MagicMenuState.GrimoireSpell and AbilitiesMenuState (MENU2).
+        if (MagicMenuState.GrimoireSpell(106, new[] { 106, 107 }) != 108 || MagicMenuState.GrimoireSpell(106, new[] { 106, 107, 108, 109 }) != 109)
+            throw new InvalidOperationException("GrimoireSpell levelled spell progression mismatch.");
+        var ab = new AbilitiesMenuState();
+        int[] chains = new int[3], defs = new int[3];
+        var knownAb = new[] { 22, 23, 40 };
+        ab.Step(a => a == "ps_circle", 0, k => AbilitiesMenuState.KindAbilities(k, knownAb), chains, defs);
+        if (ab.Kind != 0) throw new InvalidOperationException("AbilitiesMenuState did not open chain kind 0.");
+        ab.Step(a => a == "ps_circle", 0, k => AbilitiesMenuState.KindAbilities(k, knownAb), chains, defs);
+        ab.Step(a => a == "ps_triangle", 0, k => AbilitiesMenuState.KindAbilities(k, knownAb), chains, defs); // moves 22 from Circle to Triangle
+        if (chains[0] != 0 || chains[1] != 22)
+            throw new InvalidOperationException("AbilitiesMenuState did not deduplicate ability 22 when rebinding to Triangle.");
+        ab.Step(a => a == "ps_cross", 0, k => AbilitiesMenuState.KindAbilities(k, knownAb), chains, defs);
+        var (abLeave, _) = ab.Step(a => a == "ps_cross", 0, k => AbilitiesMenuState.KindAbilities(k, knownAb), chains, defs);
+        if (ab.Kind != -1 || !abLeave)
+            throw new InvalidOperationException("AbilitiesMenuState Cross did not back out and leave page.");
+
+        Console.WriteLine("WEAPON_NAMING_AND_STATUS_CONTRACTS_OK: MENU0 magic, MENU1 arts, MENU2 abilities/reclaim, MENU4 status, MENU8 keyboard, MENUD container and BattleFighter status icons/limbs without Godot");
     }
 }

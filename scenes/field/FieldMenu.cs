@@ -270,7 +270,7 @@ public sealed partial class FieldMenu : PanelContainer
     }
 
     /// <summary>The abilities of a kind Ashley has (0 chain, actions 22 to 39; 1 defense, 40 to 53), in the order learned.</summary>
-    private List<int> KindAbilities(int kind) => _view.Abilities.FindAll(id => kind == 0 ? id is >= 22 and < 40 : id is >= 40 and <= 53);
+    private List<int> KindAbilities(int kind) => AbilitiesMenuState.KindAbilities(kind, _view.Abilities);
 
     private string AbilityName(int id) =>
         _view.Content.Data("abilities").GetValueOrDefault(id.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("name", "").AsString();
@@ -660,7 +660,7 @@ public sealed partial class FieldMenu : PanelContainer
         _cursor = 0;
         _topic = -1;
         _area = 0;
-        _abilityKind = -1;
+        _abilities.Kind = -1;
         if (command == 0)
         {
             _page = Items;
@@ -1355,7 +1355,7 @@ public sealed partial class FieldMenu : PanelContainer
             if (pressed("ps_circle") && _row == Arts && _artsRefused) { _view.SystemBox.Text = ""; _artsRefused = false; }
             if (pressed("ps_circle") && _row == Magic) { _magic.MagicClass = -1; _view.Battle?.CoverHud(true, window: true); }
             if (pressed("ps_circle") && _row == Arts) { _arts.Category = Math.Max(1, _view.Battle?.Ashley?.Category ?? 1); _arts.ViewingCategories = false; _view.Battle?.CoverHud(true, window: true); }
-            if (pressed("ps_circle")) { _page = _row; _cursor = 0; _note = ""; _topic = -1; _area = 0; _abilityKind = -1; if (_page == Abilities) _view.Battle?.CoverHud(true, window: true); if (_page == Data) { _cursor = 0; _items.Enter(); _items.ShowAshley(null, ""); } if (_page == Options) _settings.Open(_view); if (_page == Items) { _category = ItemMenu.Options; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } if (_page == Map && _view.Content.Has("map_menu")) _map.Open(_view, 0, _view.Gameplay.Yaw); if (_page == Status && _view.Content.Has("status_menu")) { _status.Open(); _statusWho = null; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } }
+            if (pressed("ps_circle")) { _page = _row; _cursor = 0; _note = ""; _topic = -1; _area = 0; _abilities.Kind = -1; if (_page == Abilities) _view.Battle?.CoverHud(true, window: true); if (_page == Data) { _cursor = 0; _items.Enter(); _items.ShowAshley(null, ""); } if (_page == Options) _settings.Open(_view); if (_page == Items) { _category = ItemMenu.Options; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } if (_page == Map && _view.Content.Has("map_menu")) _map.Open(_view, 0, _view.Gameplay.Yaw); if (_page == Status && _view.Content.Has("status_menu")) { _status.Open(); _statusWho = null; _items.Enter(); _items.ShowAshley(_view.Player, $"{_view.Battle?.Ashley?.BattleSet ?? "battle"}_1"); } }
             else if (pressed("ps_triangle") || pressed("ps_cross")) { Show(false); return false; }
         }
         else if (_page == Items && _equip > 0)
@@ -1399,37 +1399,11 @@ public sealed partial class FieldMenu : PanelContainer
         else if (_page == Reclaim) StepReclaim(pressed, step);
         else if (_page == Abilities)
         {
-            // BATTLE ABILITIES: CHAIN ABILITIES and DEFENSE ABILITIES; Circle opens one (still drawn as text).
-            if (_abilityKind < 0)
-            {
-                if (step != 0) { _cursor = 1 - _cursor; _view.MenuSound(FieldView.MenuChange); }
-                if (pressed("ps_circle"))
-                {
-                    // A kind Ashley has none of yet does not open (its help says so).
-                    if (KindAbilities(_cursor).Count == 0) _view.MenuSound(FieldView.MenuInvalid);
-                    else { _abilityKind = _cursor; _cursor = 0; _view.MenuSound(FieldView.MenuSelect); }
-                }
-                else if (pressed("ps_triangle") || pressed("ps_cross")) { _page = -1; _view.MenuSound(FieldView.MenuLeave); _view.Battle?.CoverHud(true); }
-            }
-            else
-            {
-                // A kind's abilities: up and down choose one, Circle, Triangle or Square puts it on that button (taking
-                // it off any other), and Cross goes back to the kinds (Episode 4 at 10:04 to 10:16).
-                var list = KindAbilities(_abilityKind);
-                if (list.Count > 1 && step != 0) { _cursor = (_cursor + step + list.Count) % list.Count; _view.MenuSound(FieldView.MenuChange); }
-                var slots = _abilityKind == 0 ? _view.ChainButtons : _view.DefenseButtons;
-                string[] buttons = { "ps_circle", "ps_triangle", "ps_square" };
-                for (int b = 0; b < 3 && list.Count > 0; b++)
-                {
-                    if (!pressed(buttons[b])) continue;
-                    int id = list[Math.Min(_cursor, list.Count - 1)];
-                    for (int other = 0; other < 3; other++) if (slots[other] == id) slots[other] = 0;
-                    slots[b] = id;
-                    _view.MenuSound(FieldView.MenuSelect);
-                    break;
-                }
-                if (pressed("ps_cross")) { _cursor = _abilityKind; _abilityKind = -1; _view.MenuSound(FieldView.MenuLeave); }
-            }
+            _abilities.Cursor = _cursor;
+            var (leave, sound) = _abilities.Step(pressed, step, KindAbilities, _view.ChainButtons, _view.DefenseButtons);
+            _cursor = _abilities.Cursor;
+            PlaySound(sound);
+            if (leave) { _page = -1; _view.Battle?.CoverHud(true); }
         }
         else if (_page == Items && _setup >= 0) return StepSetup(pressed, step);
         else if (_page == Items)
@@ -1636,12 +1610,7 @@ public sealed partial class FieldMenu : PanelContainer
     /// teaches its next level, up to the fourth.
     /// </summary>
     /// <summary>The spell a grimoire teaches: its action, or the next level of it already known.</summary>
-    private int GrimoireSpell(int action)
-    {
-        int level = 0;
-        while (action is >= 106 and <= 133 && level < 3 && _view.Spells.Contains(action)) { action++; level++; }
-        return action;
-    }
+    private int GrimoireSpell(int action) => MagicMenuState.GrimoireSpell(action, _view.Spells);
 
     private string Read(int id, int action)
     {
@@ -1657,8 +1626,8 @@ public sealed partial class FieldMenu : PanelContainer
 
     private bool _bagDimmed;
 
-    // On the Battle Abilities page, the kind opened (0 chain, 1 defense), or -1 for the page's list.
-    private int _abilityKind = -1;
+    // Battle Abilities page (MENU2.PRG).
+    private readonly AbilitiesMenuState _abilities = new();
 
     // The spell a grimoire just taught, which the system box names as the menu closes.
     private string _learned = "";
@@ -2033,7 +2002,7 @@ public sealed partial class FieldMenu : PanelContainer
                 _list.Set(names, _cursor - first, Line(14 + _reclaim.Kind), help, titled: false);
             }
         }
-        else if (abilityList && _abilityKind >= 0 && _view.Content.Has("battle_abilities"))
+        else if (abilityList && _abilities.Kind >= 0 && _view.Content.Has("battle_abilities"))
         {
             // A kind's abilities, as Episode 4 shows them at 10:04: under BATTLE ABILITIES and the kind's bar, each with
             // the face button it is on, the chosen one's description below and its RISK in the cost box.
@@ -2041,8 +2010,8 @@ public sealed partial class FieldMenu : PanelContainer
             var strings = page["strings"].AsGodotArray();
             var menuNames = _view.Content.Has("battle_text") ? _view.Content.Data("battle_text")["menu"].AsGodotArray() : new Godot.Collections.Array();
             var descriptions = page["descriptions"].AsGodotArray();
-            var list = KindAbilities(_abilityKind);
-            var slots = _abilityKind == 0 ? _view.ChainButtons : _view.DefenseButtons;
+            var list = KindAbilities(_abilities.Kind);
+            var slots = _abilities.Kind == 0 ? _view.ChainButtons : _view.DefenseButtons;
             // The slots are Circle, Triangle and Square; the label page's buttons run triangle, square, circle.
             int[] buttonOf = { 2, 0, 1 };
             var names = list.ConvertAll(AbilityName);
@@ -2051,7 +2020,7 @@ public sealed partial class FieldMenu : PanelContainer
             int description = chosen < descriptions.Count ? descriptions[chosen].AsInt32() : 0;
             int cost = _view.Content.Data("abilities").GetValueOrDefault(chosen.ToString(), new GDictionary()).AsGodotDictionary().GetValueOrDefault("cost", 0).AsInt32();
             _list.Set(names, Math.Min(_cursor, Math.Max(0, list.Count - 1)), menuNames.Count > Abilities ? menuNames[Abilities].AsGodotDictionary()["text"].AsString() : "BATTLE ABILITIES",
-                description > 0 ? SystemBox.Entry(strings, description) : "", sub: (SystemBox.Entry(strings, _abilityKind * 3), -1), cost: ("RISK", cost.ToString()), titled: !_shortcut, buttons: buttons, headerDimmed: false);
+                description > 0 ? SystemBox.Entry(strings, description) : "", sub: (SystemBox.Entry(strings, _abilities.Kind * 3), -1), cost: ("RISK", cost.ToString()), titled: !_shortcut, buttons: buttons, headerDimmed: false);
         }
         else if (abilityList && _view.Content.Has("battle_abilities"))
         {

@@ -19,6 +19,14 @@ public sealed class MagicMenuState
     public int MagicClass { get; set; } = -1;
     public int Cursor { get; set; }
 
+    /// <summary>The spell a grimoire teaches: its action, or the next level of a levelled spell (106..133) already known.</summary>
+    public static int GrimoireSpell(int action, ICollection<int> knownSpells)
+    {
+        int level = 0;
+        while (action is >= 106 and <= 133 && level < 3 && knownSpells.Contains(action)) { action++; level++; }
+        return action;
+    }
+
     public MagicStepResult Step(
         Func<string, bool> pressed,
         int step,
@@ -165,5 +173,75 @@ public sealed class BreakArtsMenuState
         if (pressed("ps_triangle") || pressed("ps_cross"))
             return new(ArtsAction.LeavePage, MenuSound.Leave);
         return new(ArtsAction.Stay, artSound);
+    }
+}
+
+/// <summary>
+/// Portable MENU2 Battle Abilities assignment state machine: CHAIN/DEFENSE kind choice and
+/// Circle/Triangle/Square slot binding with deduplication.
+/// </summary>
+public sealed class AbilitiesMenuState
+{
+    private static readonly string[] SlotButtons = { "ps_circle", "ps_triangle", "ps_square" };
+
+    public int Kind { get; set; } = -1;
+    public int Cursor { get; set; }
+
+    public static List<int> KindAbilities(int kind, IEnumerable<int> knownAbilities)
+    {
+        var list = new List<int>();
+        foreach (int id in knownAbilities)
+            if (kind == 0 ? id is >= 22 and < 40 : id is >= 40 and <= 53)
+                list.Add(id);
+        return list;
+    }
+
+    public (bool LeavePage, MenuSound Sound) Step(
+        Func<string, bool> pressed,
+        int step,
+        Func<int, IReadOnlyList<int>> kindAbilities,
+        int[] chainSlots,
+        int[] defenseSlots)
+    {
+        if (Kind < 0)
+        {
+            var sound = MenuSound.None;
+            if (step != 0) { Cursor = 1 - Cursor; sound = MenuSound.Change; }
+            if (pressed("ps_circle"))
+            {
+                if (kindAbilities(Cursor).Count == 0) return (false, MenuSound.Invalid);
+                Kind = Cursor;
+                Cursor = 0;
+                return (false, MenuSound.Select);
+            }
+            if (pressed("ps_triangle") || pressed("ps_cross"))
+                return (true, MenuSound.Leave);
+            return (false, sound);
+        }
+
+        var list = kindAbilities(Kind);
+        var listSound = MenuSound.None;
+        if (list.Count > 1 && step != 0)
+        {
+            Cursor = (Cursor + step + list.Count) % list.Count;
+            listSound = MenuSound.Change;
+        }
+        var slots = Kind == 0 ? chainSlots : defenseSlots;
+        for (int b = 0; b < 3 && list.Count > 0; b++)
+        {
+            if (!pressed(SlotButtons[b])) continue;
+            int id = list[Math.Min(Cursor, list.Count - 1)];
+            for (int other = 0; other < 3; other++) if (slots[other] == id) slots[other] = 0;
+            slots[b] = id;
+            listSound = MenuSound.Select;
+            break;
+        }
+        if (pressed("ps_cross"))
+        {
+            Cursor = Kind;
+            Kind = -1;
+            return (false, MenuSound.Leave);
+        }
+        return (false, listSound);
     }
 }
