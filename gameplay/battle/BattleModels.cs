@@ -250,6 +250,42 @@ public class BattleFighter
 
     public bool Has(int status) => status > 0 && status < BattleStatus.Bits.Length && BattleStatus.Bits[status] >= 0 && (Status >> BattleStatus.Bits[status] & 1) != 0;
 
+    /// <summary>Status effects shown as icons on the STATUS screen (0x800C9FF4).</summary>
+    public List<int> StatusIcons()
+    {
+        var icons = new List<int>();
+        ReadOnlySpan<(int Status, int Icon)> table = stackalloc (int, int)[]
+        {
+            (BattleStatus.Degenerate, 0), (BattleStatus.Herakles, 1), (BattleStatus.Psychodrain, 2), (BattleStatus.Enlighten, 3),
+            (BattleStatus.Leadbones, 4), (BattleStatus.Invigorate, 5), (BattleStatus.Quicken, 6), (BattleStatus.Silence, 7),
+            (BattleStatus.Paralysis, 8), (BattleStatus.Poison, 9), (BattleStatus.Numbness, 10), (BattleStatus.Curse, 11),
+            (BattleStatus.Regen, 12),
+        };
+        foreach (var (status, icon) in table)
+            if (Has(status)) icons.Add(icon);
+        return icons;
+    }
+
+    /// <summary>Where among the shown limbs (MaxHp &gt; 0) a limb record index stands, or -1.</summary>
+    public int ShownLimb(int record)
+    {
+        for (int i = 0, n = 0; i < Limbs.Count; i++)
+        {
+            if (Limbs[i].MaxHp == 0) continue;
+            if (i == record) return n;
+            n++;
+        }
+        return -1;
+    }
+
+    /// <summary>The limb record index of the <paramref name="shown"/>th limb with MaxHp &gt; 0, or -1.</summary>
+    public int IndexOfLimb(int shown)
+    {
+        for (int i = 0, n = 0; i < Limbs.Count; i++)
+            if (Limbs[i].MaxHp > 0 && n++ == shown) return i;
+        return -1;
+    }
+
     /// <summary>
     /// Sets a status bit (BATTLE.PRG 0x80086fa8): the timer of each group it is in is loaded, poison and regeneration
     /// start their turns, Tarnish and Prostasia move its gear's strength by 7% of its intelligence and its weapon's,

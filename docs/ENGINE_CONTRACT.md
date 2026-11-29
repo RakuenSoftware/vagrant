@@ -139,7 +139,10 @@ panel fade/animation timing and trap/save-circle step triggers.
 yaw math, while `WolEngine.Core`'s `Ps1GteProjection` owns reusable PS1 GTE
 perspective clamping and GPU triangle-span culling.
 `gameplay/field/WorkshopRules.cs` owns gadget-bag category limits, Repair DP/PP
-cost, MENUC combining attribute/type mixing and MAINMENU equipment ranking.
+cost, MENUC combining attribute/type mixing and MAINMENU equipment ranking, while
+`gameplay/field/WeaponNamingState.cs` owns the MENU8 weapon-naming keyboard state
+machine (20-char buffer, 9×14 grid, side commands, 8-frame entrance wait and
+Yes/No/Cancel confirmation).
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable

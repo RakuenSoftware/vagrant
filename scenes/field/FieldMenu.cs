@@ -45,9 +45,7 @@ public sealed partial class FieldMenu : PanelContainer
     private GDictionary? _combining;
     private GDictionary? _combineSecond, _combineResult;
     private GDictionary? _renaming;
-    private readonly char[] _nameLetters = new char[20];
-    private int _nameCaret, _nameColumn, _nameRow, _nameCommand = -1, _nameWait, _nameAnswer = -1;
-    private string _nameCandidate = "";
+    private readonly WeaponNamingState _naming = new();
 
     /// <summary>The loose blades, shields and armour that can be combined: all but the one already picked.</summary>
     private List<GDictionary> CombineList()
@@ -1464,81 +1462,25 @@ public sealed partial class FieldMenu : PanelContainer
     private void NameWeapon(GDictionary weapon, bool assembled = false)
     {
         _renaming = weapon;
-        Array.Fill(_nameLetters, ' ');
-        string name = assembled ? "" : weapon["name"].AsString();
-        name.CopyTo(0, _nameLetters, 0, Math.Min(name.Length, _nameLetters.Length));
-        _nameCaret = _nameColumn = _nameRow = 0;
-        _nameCommand = _nameAnswer = -1;
-        _nameWait = 8;
+        _naming.Begin(assembled ? "" : weapon["name"].AsString());
         _items.ShowAshley(null, "");
     }
 
-    /// <summary>MENU8's keyboard: replace a cell with Circle; L1/R1 move the caret, Triangle inserts a space,
-    /// Square deletes at the caret and Cross backspaces. Start or OK opens Yes/No/Cancel change.</summary>
+    /// <summary>MENU8's keyboard: delegates to portable <see cref="WeaponNamingState"/>.</summary>
     private void StepName(Func<string, bool> pressed)
     {
-        if (_nameWait > 0) { _nameWait--; RefreshPage(); return; }
-        int vertical = (pressed("ps_down") ? 1 : 0) - (pressed("ps_up") ? 1 : 0);
-        if (_nameAnswer >= 0)
+        string fallback = _view.ItemName(_renaming!["blade"].AsGodotDictionary()["id"].AsInt32());
+        var (outcome, sound) = _naming.Step(pressed, NameString(13).Split('\n'), fallback);
+        if (sound == WeaponNamingSound.Change) _view.MenuSound(FieldView.MenuChange);
+        else if (sound == WeaponNamingSound.Select) _view.MenuSound(FieldView.MenuSelect);
+        else if (sound == WeaponNamingSound.Leave) _view.MenuSound(FieldView.MenuLeave);
+        if (outcome == WeaponNamingOutcome.Confirmed)
         {
-            if (vertical != 0) { _nameAnswer = (_nameAnswer + vertical + 3) % 3; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_cross")) { _nameAnswer = -1; _view.MenuSound(FieldView.MenuLeave); }
-            else if (pressed("ps_circle"))
-            {
-                _view.MenuSound(FieldView.MenuSelect);
-                if (_nameAnswer == 0) { _note = _view.Rename(_renaming!, _nameCandidate); _renaming = null; }
-                else if (_nameAnswer == 2) _renaming = null;
-                _nameAnswer = -1;
-            }
-            RefreshPage(); return;
+            _note = _view.Rename(_renaming!, _naming.Candidate);
+            _renaming = null;
         }
-        int caret = (pressed("ps_r1") ? 1 : 0) - (pressed("ps_l1") ? 1 : 0);
-        if (caret != 0) { _nameCaret = (_nameCaret + caret + 20) % 20; _view.MenuSound(FieldView.MenuChange); }
-        bool insert = pressed("ps_triangle"), delete = pressed("ps_square"), back = pressed("ps_cross"), confirm = pressed("ps_start");
-        if (_nameCommand >= 0)
-        {
-            if (vertical != 0) { _nameCommand = (_nameCommand + vertical + 4) % 4; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_right")) { _nameRow = _nameCommand == 3 ? 1 : 0; _nameColumn = 0; _nameCommand = -1; _view.MenuSound(FieldView.MenuChange); }
-            else if (pressed("ps_circle"))
-            {
-                confirm |= _nameCommand == 0; back |= _nameCommand == 1;
-                delete |= _nameCommand == 2; insert |= _nameCommand == 3;
-            }
-        }
-        else
-        {
-            if (vertical != 0) { _nameRow = (_nameRow + vertical + 9) % 9; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_left"))
-            {
-                if (_nameColumn == 0) _nameCommand = _nameRow == 0 ? 2 : 3; else _nameColumn--;
-                _view.MenuSound(FieldView.MenuChange);
-            }
-            else if (pressed("ps_right")) { _nameColumn = (_nameColumn + 1) % 14; _view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_circle"))
-            {
-                var grid = NameString(13).Split('\n');
-                _nameLetters[_nameCaret] = grid[_nameRow][_nameColumn];
-                _nameCaret = Math.Min(19, _nameCaret + 1);
-                _view.MenuSound(FieldView.MenuChange);
-            }
-        }
-        if (back && _nameCaret > 0) { _nameCaret--; delete = true; }
-        if (delete)
-        {
-            for (int i = _nameCaret; i < 19; i++) _nameLetters[i] = _nameLetters[i + 1];
-            _nameLetters[19] = ' '; _view.MenuSound(FieldView.MenuChange);
-        }
-        if (insert)
-        {
-            for (int i = 19; i > _nameCaret; i--) _nameLetters[i] = _nameLetters[i - 1];
-            _nameLetters[_nameCaret] = ' '; _view.MenuSound(FieldView.MenuChange);
-        }
-        if (confirm)
-        {
-            _nameCandidate = new string(_nameLetters).TrimEnd();
-            if (_nameCandidate.Length == 0) _nameCandidate = _view.ItemName(_renaming!["blade"].AsGodotDictionary()["id"].AsInt32());
-            _nameAnswer = 0; _view.MenuSound(FieldView.MenuSelect);
-        }
+        else if (outcome == WeaponNamingOutcome.Cancelled)
+            _renaming = null;
         RefreshPage();
     }
 
@@ -1955,18 +1897,7 @@ public sealed partial class FieldMenu : PanelContainer
         new[] { 5, 7, 13, 6 }, new[] { 6, 8, 13, 7 }, new[] { 7, 8, 13, 8 }, new[] { 9, 11, 9, 10 }, new[] { 10, 0, 9, 0 }, new[] { 9, 13, 11, 0 },
     };
 
-    /// <summary>The status effects shown as icons, by retail bit (0x800C9FF4: strength down and up, intelligence, agility, quicken, silence, paralysis, poison, numbness, curse, regeneration).</summary>
-    private List<int> StatusIcons(FieldBattle.Combatant who)
-    {
-        var bits = new SortedSet<int>();
-        foreach (var (status, icon) in new[]
-        {
-            (FieldBattle.Degenerate, 0), (FieldBattle.Herakles, 1), (FieldBattle.Psychodrain, 2), (FieldBattle.Enlighten, 3), (FieldBattle.Leadbones, 4), (FieldBattle.Invigorate, 5),
-            (FieldBattle.Quicken, 6), (FieldBattle.Silence, 7), (FieldBattle.Paralysis, 8), (FieldBattle.Poison, 9), (FieldBattle.Numbness, 10), (FieldBattle.Curse, 11), (FieldBattle.Regen, 12),
-        })
-            if (who.Has(status)) bits.Add(icon);
-        return new List<int>(bits);
-    }
+    private static List<int> StatusIcons(FieldBattle.Combatant who) => who.StatusIcons();
 
     /// <summary>
     /// A frame of the STATUS screen: the pad moves through the limbs, stats, blocks and icons by MENU4's table; L2
@@ -2161,25 +2092,8 @@ public sealed partial class FieldMenu : PanelContainer
             labels.GetValueOrDefault("org_eqp", "").AsString(), stats, _statusChosen, _statusIcon, help, defences, ashley.Name, known);
     }
 
-    /// <summary>Where among the shown limbs a fighter's limb record stands, or -1.</summary>
-    private static int ShownLimb(FieldBattle.Combatant who, int record)
-    {
-        for (int i = 0, n = 0; i < who.Limbs.Count; i++)
-        {
-            if (who.Limbs[i].MaxHp == 0) continue;
-            if (i == record) return n;
-            n++;
-        }
-        return -1;
-    }
-
-    /// <summary>The index in a fighter's limb records of its <paramref name="shown"/>th limb with hit points.</summary>
-    private static int IndexOfLimb(FieldBattle.Combatant who, int shown)
-    {
-        for (int i = 0, n = 0; i < who.Limbs.Count; i++)
-            if (who.Limbs[i].MaxHp > 0 && n++ == shown) return i;
-        return -1;
-    }
+    private static int ShownLimb(FieldBattle.Combatant who, int record) => who.ShownLimb(record);
+    private static int IndexOfLimb(FieldBattle.Combatant who, int shown) => who.IndexOfLimb(shown);
 
     private void RefreshPage()
     {
@@ -2280,9 +2194,9 @@ public sealed partial class FieldMenu : PanelContainer
             else _items.Set(header, _category, SystemBox.Entry(strings, _category), count, CategoryRows(), _cursor, true, _itemAction >= 0 ? ItemActions() : null, Math.Max(0, _itemAction));
         }
         if (_renaming != null)
-            _items.SetNaming(new ItemMenu.Naming(new string(_nameLetters), _nameCaret, NameString(13).Split('\n'),
-                new[] { NameString(9), NameString(10), NameString(11), NameString(12) }, _nameColumn, _nameRow, _nameCommand,
-                NameString(5, _nameCandidate), new[] { NameString(6), NameString(7), NameString(8) }, _nameAnswer));
+            _items.SetNaming(new ItemMenu.Naming(_naming.Value, _naming.Caret, NameString(13).Split('\n'),
+                new[] { NameString(9), NameString(10), NameString(11), NameString(12) }, _naming.Column, _naming.Row, _naming.Command,
+                NameString(5, _naming.Candidate), new[] { NameString(6), NameString(7), NameString(8) }, _naming.Answer));
         _bag.Visible = Visible && _page == Chest && _chest != null;
         if (!Visible) return;
         if (_bag.Visible)
