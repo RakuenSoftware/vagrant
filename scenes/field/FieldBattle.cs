@@ -7,6 +7,7 @@ using Wol.Games.Vagrant.Battle;
 using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Installation;
 using Wol.Games.Vagrant.Runtime;
+using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -95,7 +96,6 @@ public sealed partial class FieldBattle
         /// rises above a step walls and its drops fallen; null for Ashley, whom the player moves.
         /// </summary>
         public FieldPlayer? Mover;
-        public readonly List<PlanEntry> Plans = new();
         public Vector3 Range;
         /// <summary>What it may drop when felled (its record's drop table) and its room record's three items.</summary>
         public GDictionary? Drops;
@@ -527,6 +527,7 @@ public sealed partial class FieldBattle
     }
 
     private static System.Numerics.Vector3 ToNumerics(Vector3 v) => new(v.X, v.Y, v.Z);
+    private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
 
     /// <summary>
     /// Plays a battle animation by number from the fighter's set (its battle set while its weapon is drawn), or from
@@ -1256,19 +1257,6 @@ public sealed partial class FieldBattle
     public static int StatusBit(int effect) => BattleStatus.Bit(effect);
 
     /// <summary>
-    /// One move an enemy has planned (a 20-byte entry of its AI record's list at +0x2f0, built by BATTLE.PRG
-    /// 0x800dd918): its score (the fight's well-being after it, times 128, plus its weight), the action and the limb
-    /// slot and place it is listed in, its target and the target's limb, the frame of the planner's clock from which it
-    /// may be made, and its weight (a hit chance in 128ths; 0 when it no longer can be made).
-    /// </summary>
-    public sealed class PlanEntry
-    {
-        public int Score, Action, Slot, Index, Limb, Horizon, Weight;
-        public Combatant Target = null!;
-        public PlanEntry Copy() => (PlanEntry)MemberwiseClone();
-    }
-
-    /// <summary>
     /// A fighter as the planner reckons it (BATTLE.PRG's 24-byte snapshot, 0x800dc424): hit and magic points, its
     /// weapon's and shield's DP (its data's +0x150 and +0x2b4), each with its most, and its statuses.
     /// </summary>
@@ -1470,7 +1458,7 @@ public sealed partial class FieldBattle
     private void Propose(Combatant enemy, PlanEntry entry)
     {
         if (enemy.Plans.Count >= 16 || entry.Weight == 0) return;
-        _planned.Add((entry.Target, entry.Action));
+        _planned.Add(((Combatant)entry.Target, entry.Action));
         enemy.Plans.Add(entry.Copy());
     }
 
@@ -1600,7 +1588,7 @@ public sealed partial class FieldBattle
             SortPlans(enemy.Plans, 0, enemy.Plans.Count - 1);
             keep[pass] = Math.Min(enemy.Plans.Count, pass == 1 ? Math.Max(0, 16 - passes[2].Keep - keep[0]) : passes[pass].Keep);
             chosen[pass] = enemy.Plans.GetRange(0, keep[pass]);
-            for (int i = keep[pass]; i < enemy.Plans.Count; i++) _planned.Remove((enemy.Plans[i].Target, enemy.Plans[i].Action));
+            for (int i = keep[pass]; i < enemy.Plans.Count; i++) _planned.Remove(((Combatant)enemy.Plans[i].Target, enemy.Plans[i].Action));
             enemy.Plans.Clear();
         }
         foreach (var list in chosen) foreach (var entry in list) if (enemy.Plans.Count < 16) enemy.Plans.Add(entry);
@@ -1652,7 +1640,7 @@ public sealed partial class FieldBattle
         var mind = enemy.Mind!;
         bool dropped = false;
         foreach (var entry in enemy.Plans)
-            if (entry.Weight != 0 && entry.Horizon <= _planClock && (!Allowed(enemy, entry.Action, entry.Target) || !Usable(enemy, entry.Slot, entry.Action)))
+            if (entry.Weight != 0 && entry.Horizon <= _planClock && (!Allowed(enemy, entry.Action, (Combatant)entry.Target) || !Usable(enemy, entry.Slot, entry.Action)))
                 entry.Weight = 0;
         if (enemy.Plans.Count > 0 && enemy.Plans[0].Weight == 0)
         {

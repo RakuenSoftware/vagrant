@@ -3,6 +3,11 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using GDictionary = Godot.Collections.Dictionary;
+using Behaviour = Wol.Games.Vagrant.Battle.EnemyBehaviour;
+using Order = Wol.Games.Vagrant.Battle.EnemyOrder;
+using Body = Wol.Games.Vagrant.Battle.EnemyBodyCommand;
+using Mind = Wol.Games.Vagrant.Battle.EnemyMind;
+using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -15,10 +20,6 @@ public sealed partial class FieldBattle
 {
     public sealed partial class Combatant
     {
-        /// <summary>Its AI record (BATTLE.PRG's 0x484 bytes, 0x800f5878 by actor index); null for a crate.</summary>
-        public Mind? Mind;
-        /// <summary>Its actor index (the node's +4): 0 for Ashley, 16 for none.</summary>
-        public int Index = 16;
         /// <summary>How long it has held a token (its AI's +0x8e), 0 with none: the frames of its telegraph.</summary>
         public int Telegraph => Mind?.Token ?? 0;
         /// <summary>The frames left after it let a token go (its AI's +0x9a), while its jagged balloon stands.</summary>
@@ -30,137 +31,12 @@ public sealed partial class FieldBattle
         public Vector3 Origin => Cube ? Actor.Position + new Vector3(0, 64 - 150, 0) : Actor.Position;
     }
 
-    /// <summary>
-    /// The behaviour routines of BATTLE.PRG's table at 0x800F1790, by a room actor record's bits 4 to 8; and
-    /// Guildenstern's final form's own (0x800e7f8c), which the setup gives characters 172 and 173 in place of the
-    /// record's (0x800e5e3c).
-    /// </summary>
-    public enum Behaviour { Fighter, KeepsDistance, FollowsAlly, Escort, PackHunter, Bodyguard, Patroller, ScaredEscort, Berserk, None, FinalForm }
-
-    /// <summary>
-    /// What the AI has an enemy's body do this frame (the actor command it writes, 0x800deefc): stand (0), turn to a
-    /// facing (4), walk for its goal (6, by way of 0x800e50a0), step along a heading while facing elsewhere (5/7), or
-    /// fly to a point (8, actor code 19).
-    /// </summary>
-    public enum Order { Stand, Turn, Path, Away, Fly }
-
     /// <summary>An action made: who made it, which, and on whom, with the target's hit points as it began.</summary>
     /// <remarks>The action block BATTLE.PRG hands its replan (0x800dec88); its results' amounts (+4) are told here by the
     /// hit points the target has lost since.</remarks>
     public sealed record Acted(Combatant Caster, int Action, Combatant Target)
     {
         public int TargetHp { get; } = Target.Hp;
-    }
-
-    /// <summary>
-    /// An actor's AI record (BATTLE.PRG, 0x484 bytes): what it perceives of every actor, how it stands to them, its
-    /// token, state, plan phase, chase, memory and the order it gives its body. Offsets are the record's.
-    /// </summary>
-    public sealed partial class Mind
-    {
-        /// <summary>Its word for each actor index (+0x1a4): bit 0 sees it, 1 just lost it, 2 low line of sight, 3 in its view cone, 5 aware of it, 6-7 the relation (3 foe, 2 ally, 1 neither), 8-14 frames a foe went unseen, 15-19 frames it is seen regardless, 20-26 frames a relation is overridden, 27 another stands in the line of fire, 28-29 the relation restored, 30 high line of sight, 31 perceived for targeting.</summary>
-        public uint[] Relations = new uint[16];
-        /// <summary>The squared distance to each actor index (+0x1e4).</summary>
-        public uint[] Distances = new uint[16];
-        /// <summary>Its reference height (+0x82, the centre, negative above the feet), eye height (+0xb8) and girth (+0x92).</summary>
-        public int Height, Head, Radius = 63;
-        /// <summary>How far it sees and hears, squared (+0xac, +0xa4), and the cosine (4096 a whole) its view cone opens to (+0xa8).</summary>
-        public uint SightSquared, HearingSquared;
-        public int ConeCosine = -4096;
-        /// <summary>Calls of the line-of-sight test (+0x12b): odd ones test at eye height, even ones at the centre.</summary>
-        public int Sightings;
-        /// <summary>AI word bits: sees without a line of sight (15, +0x25), searches where it lost a foe (13, +0x24), keeps facing the point it backs off from (7, +0x33), forgets a foe unseen 120 frames (23, +0x22), defends allies (24, +0x21), turns on whoever harms it (25, +0x30) and how (26, +0x20), and may be won over by Ashley's help (27, +0x27).</summary>
-        public bool BlindSight, SearchesLost, KeepsFacing, Forgets, Defends, Retaliates, Avenges, Convertible;
-        /// <summary>When it retreats (AI word bits 28 and 29, +0x2f), and whether it does this frame (+0x0e).</summary>
-        public int FleeRule;
-        public bool Retreating;
-        /// <summary>Won over to Ashley's side (+0x13), the help that counted toward it (+0x126), and the routine it had before (+0x6c).</summary>
-        public bool Converted;
-        public int Conversions;
-        public Behaviour Behaviour = Behaviour.Fighter;
-        public Behaviour? Calmed;
-        /// <summary>Its group and the group of the leader it keeps by (the record's +0x30 bits 0-3 and 9-13), and that leader's index (+0x16, 16 none).</summary>
-        public int Group, LeaderGroup = -1, Leader = 16;
-        /// <summary>Its state for its first planned move (+0x12e: 1 approach, 2 special spot, 7 nothing planned) and its plan phase (+0x131).</summary>
-        public int State = 7, Phase = 3;
-        /// <summary>Its token's age (+0x8e), the refractory frames before it may take one again (+0x98), the frames after a release (+0x9a).</summary>
-        public int Token, Refractory, AfterRelease;
-        /// <summary>The icon shown over it (the byte at 0x800f2260), and an icon held for a time (+0x138, +0x12a).</summary>
-        public int Shown, Icon, IconTimer;
-        /// <summary>Frames before it may voice another reaction (+0x155), and the reaction its body is to cry out (its node's byte +0x0b: 1 alert, 2 calm, 0 none).</summary>
-        public int VoiceLockout, Cue;
-        /// <summary>The command its body had at its last tick (the node's +9 kept at +0x124; a change voices the alert cry).</summary>
-        public Body LastCommand;
-        /// <summary>Its movement profiles' flags (+0x15e), its reach extension in 32-unit steps (+0xb3), its turn speed in range (+0xba) and its usual turn speed (+0x13c).</summary>
-        public int Moves, ReachBonus, TurnSpeed, DefaultTurn = 128;
-        /// <summary>Its two movement profiles, flags and speed in units a frame (+0x224 to +0x227: data +0x30, +0x32, +0x31, +0x33), and its hop's reach (+0xb4).</summary>
-        public int FlagsA, FlagsB, SpeedA, SpeedB, HopReach;
-        /// <summary>The chase (0x800e24ec): its target (+0xe5), stop distance (+0xdc), range band (+0xe9: 0 far, 1 in range, 2 too close), the last stop, target and flag (+0xe0, +0xeb, +0xea), the frames all stayed (+0xf8), the face latch (+0xe8), the search (+0xe4, +0xe6) for the last known tile (+0xec), and the target's half-tile (+0xf4).</summary>
-        public int ChaseTarget = 16, Stop, Band, LastStop, LastChaseTarget = 16, Unchanged, SearchTimer;
-        public bool LastFlag, FaceLatch, Searching;
-        public (int X, int Z) LastKnown, TargetHalf;
-        /// <summary>Its tile last frame (+0x34), frames it stood on it (+0x46, from 2700), and whether it is stuck (+0x1c) with the 40-frame cycle (+0x45).</summary>
-        public (int X, int Z) Tile = (-1, -1);
-        public int SameTile = 2700, Cycle;
-        public bool Stuck, Still;
-        /// <summary>The tile it remembers failing on (+0x38, null none), whom it failed on and where they stood (+0x3b, +0x3c), and for how long (+0x40).</summary>
-        public (int X, int Z)? Memory;
-        public int MemoryTarget = 16, MemoryTimer;
-        public (int X, int Z) MemoryTargetTile;
-        /// <summary>The unstick step (+0xfa), its four directions (+0x118) and whom it faces as it steps (+0xfb).</summary>
-        public int Unstick, UnstickFace = 16;
-        public int[] UnstickDirections = new int[4];
-        /// <summary>The flee memory (+0x114) and the threats' tile (+0x110).</summary>
-        public int FleeTimer;
-        public (int X, int Z) Threat;
-        /// <summary>The ring of its last eight positions' low bytes (+0x70, +0x78), its index and fill (+0x80, +0x81), and the pause an oscillation earns (+0x19a).</summary>
-        public byte[] RingX = new byte[8], RingZ = new byte[8];
-        public int RingIndex, RingFill, Pause;
-        /// <summary>Its movement mode (+0x8a: 1 chase, 2 go to, 3 wander, 4 flee, 5 patrol, 6 hold in range).</summary>
-        public int Mode;
-        /// <summary>The mode-6 turn: the tile it turned for (+0x108), whether it is turning (+0x10c) and to what facing (+0x18a).</summary>
-        public (int X, int Z) TurnGoal = (-1, -1);
-        public bool TurnLatch;
-        public float TurnAngle;
-        /// <summary>The look-around timers by mode (+0x474): frames left and kind.</summary>
-        public (int Ticks, int Kind)[] Looks = new (int, int)[8];
-        /// <summary>The bodyguard's latches: its protectee was an ally (+0x0f), the intercept timer (+0x44), and its protectee lost (+0x18).</summary>
-        public bool Protecting, Lost;
-        public int Intercept;
-        /// <summary>Its AI is held (+0x18c): it neither perceives nor decides.</summary>
-        public bool Held;
-        /// <summary>This frame: skips its decision (+0x14), and perceived although it skips (+0x1d).</summary>
-        public bool Skip, Refreshed;
-        /// <summary>Whom it faces (+0x15c, 16 none), the point it keeps facing (+0x158), its goal tile (+0x168), whether to run (+1), the heading it steps along and the order.</summary>
-        public int FaceTarget = 16;
-        public Vector3? FacePoint;
-        public (int X, int Z) Goal;
-        public bool Run;
-        public float Heading, TurnTo, TurnRate = 128;
-        public Order Order;
-        /// <summary>The point it flies to with command 8 (+0x17c, +0x184, +0x180: 20.12 fixed, here whole units).</summary>
-        public (int X, int Y, int Z) FlyTo;
-        /// <summary>It never remembers failing (+0x19, set for Guildenstern's final form; 0x800e4c8c then does nothing).</summary>
-        public bool NeverRemembers;
-        /// <summary>The move it set out to make (+0x22c).</summary>
-        public PlanEntry? Executing;
-        /// <summary>How it stood to Ashley when last in this room (+0x42, 0x800e6694's halfword), -1 none.</summary>
-        public int Saved = -1;
-        /// <summary>Dormant (+0x12d): 0 awake, 1 lying still, 2 stirring.</summary>
-        public int Dormant;
-        /// <summary>Its home tile and how far it wanders about it (+0xcc, +0xc8: 63 a free wander), and its pace: frames moving and idling and its odds of a new heading, one in two to the power (+0xd6, +0xd4, +0xd8).</summary>
-        public (int X, int Z) Home;
-        public int HomeRadius, MoveFrames, IdleFrames, Chance;
-        /// <summary>The wander (0x800e1eac): its frame count (+0xc2), sub-state (+0xc0), heading or last step (+0xd0, -1 none), stall timer (+0xd2), and the random walk's tile and steps (+0x11c, +0x15d).</summary>
-        public int WanderCount, WanderState, WanderHeading = -1, Stall, WalkSteps;
-        public (int X, int Z) WalkTile;
-        /// <summary>Whether it goes to the room's nearest special spot before a long-reaching harmful move (+0x2d: AI word bit 12, in a room with a spot), and the spot chosen (+0x134).</summary>
-        public bool UsesSpots;
-        public (int X, int Z) Spot;
-        /// <summary>The patrol (0x800e23ac): its route (+0x101), its odds of turning back, one in two to this power (+0x102), the point it walks for (+0x100), its way along the route (+0x103: 1 or -1) and the frames before it may turn back (+0x104).</summary>
-        public int Route, PatrolTurns, PatrolPoint, PatrolStep = 1, PatrolTimer;
-        /// <summary>The move it falls back on against the room's breakable crates (+0x140, built at every replan by 0x800dd604): the usable action able to hit objects with the longest reach; null with none.</summary>
-        public PlanEntry? Fallback;
     }
 
     /// <summary>The actors holding a token, newest first (BATTLE.PRG's list at +0x1c of the battle AI block, and its count at +0x12).</summary>
@@ -182,75 +58,12 @@ public sealed partial class FieldBattle
     /// <summary>How many may hold a token at once less one (the battle AI block's +0x0d: the room's word at 0x450 of sub-section 5, bits 29 to 31).</summary>
     private int TokenLimit => Math.Max(0, _view.Document.GetValueOrDefault("telegraphs", 1).AsInt32() - 1);
 
-    /// <summary>
-    /// The sine of an angle, 4096 a turn and 4096 a whole (SLUS_010.40 0x80040f28): from the executable's table of the
-    /// first eighth, the angle reflected into it by its bits (a quarter turn exactly is 4096; past it the angle is taken
-    /// from a half turn; its second eighth reads the cosine column), negative when the angle's bit 0x800 is set.
-    /// </summary>
-    private int Sin(int angle)
-    {
-        var table = _view.Content.Field;
-        if ((angle & 0x400) != 0)
-        {
-            if ((angle & 0x3FF) == 0) return (angle & 0x800) != 0 ? -4096 : 4096;
-            angle = 2048 - angle;
-        }
-        int t = angle & 0x1FF, v = (angle & 0x200) != 0 ? table.Sine(512 - t, cosine: true) : table.Sine(t, cosine: false);
-        return (angle & 0x800) != 0 ? -v : v;
-    }
-
-    /// <summary>The cosine of an angle (SLUS_010.40 0x80040f24): the sine a quarter turn on.</summary>
-    private int Cos(int angle) => Sin(angle + 1024);
-
-    /// <summary>
-    /// The integer square root (SLUS_010.40 0x80041b94): the value's leading zeros (the GTE's count) rounded down to
-    /// even pick a mantissa of 64 to 255 to look up in the executable's root table, shifted back by half the exponent
-    /// and down 12; 0 for 0.
-    /// </summary>
-    private int Root(long value)
-    {
-        int n = (int)value, zeros = n < 0 ? System.Numerics.BitOperations.LeadingZeroCount((uint)~n) : System.Numerics.BitOperations.LeadingZeroCount((uint)n);
-        if (zeros == 32) return 0;
-        int even = zeros & 0x1E, mantissa = even >= 24 ? n << (even - 24) : n >> (24 - even);
-        return (int)((uint)(_view.Content.Field.SquareRoot(mantissa - 64) << ((31 - even) >> 1)) >> 12);
-    }
-
-    /// <summary>
-    /// The angle of a ground offset (SLUS_010.40 ratan2 0x8004137c, called with x then z): 0 along +z, 1024 along +x,
-    /// -2048 to 2048; the executable's arctangent table by the smaller over the larger in 512ths, mirrored into its
-    /// octant. The direction from a point toward another is the angle of the first less the second, as a facing
-    /// (ground direction (-sin h, -cos h)).
-    /// </summary>
-    private int Angle(float dx, float dz)
-    {
-        int y = (int)dx, x = (int)dz;
-        if (x == 0 && y == 0) return 0;
-        int ax = Math.Abs(x), ay = Math.Abs(y), table = ax < ay ? 512 - _view.Content.Field.Arctangent((ax << 9) / ay) : _view.Content.Field.Arctangent((ay << 9) / ax);
-        if (x < 0) table = 1024 - table;
-        table <<= 1;
-        return y < 0 ? -table : table;
-    }
-
-    /// <summary>The facing from an actor toward a point (its place less the point's, by <see cref="Angle"/>), 0 to 4095.</summary>
+    private int Sin(int angle) => _view.Content.Field.Sin(angle);
+    private int Cos(int angle) => _view.Content.Field.Cos(angle);
+    private int Root(long value) => _view.Content.Field.Root(value);
+    private int Angle(float dx, float dz) => _view.Content.Field.Angle((int)dx, (int)dz);
     private int Toward(Combatant c, Vector3 point) => Angle((int)c.Actor.Position.X - (int)point.X, (int)c.Actor.Position.Z - (int)point.Z) & 0xFFF;
-
-    /// <summary>
-    /// A ground offset scaled to 4096 long (SLUS_010.40 0x80041af4, with no height): its squared length (each part a
-    /// 16-bit value, as the GTE squares it) shifted to an even exponent picks a mantissa for the executable's inverse
-    /// root table; each part times that (the GTE's GPF, unshifted), down half the exponent.
-    /// </summary>
-    /// <summary>A vector made 4096 long by the GTE's normalise (SLUS 0x80041abc, its inverse-root table): each axis a 16-bit value.</summary>
-    private (int X, int Y, int Z) Normalise(int dx, int dy, int dz)
-    {
-        dx = (short)dx;
-        dy = (short)dy;
-        dz = (short)dz;
-        int length = dx * dx + dy * dy + dz * dz;
-        int zeros = length < 0 ? System.Numerics.BitOperations.LeadingZeroCount((uint)~length) : System.Numerics.BitOperations.LeadingZeroCount((uint)length);
-        int even = zeros & ~1, mantissa = even >= 24 ? length << (even - 24) : length >> (24 - even);
-        int inverse = _view.Content.Field.InverseSquareRoot(mantissa - 64), shift = ((31 - even) >> 1) & 31;
-        return (dx * inverse >> shift, dy * inverse >> shift, dz * inverse >> shift);
-    }
+    private (int X, int Y, int Z) Normalise(int dx, int dy, int dz) => _view.Content.Field.Normalise(dx, dy, dz);
     private int Roll(int range) => (int)(_random.Randi() & (uint)(range - 1));
     internal static (int X, int Z) TileOf(Combatant c) => ((int)Mathf.Floor(c.Actor.Position.X / 128), (int)Mathf.Floor(c.Actor.Position.Z / 128));
     private static Vector3 Centre((int X, int Z) tile, float y) => new(tile.X * 128 + 64, y, tile.Z * 128 + 64);
@@ -807,16 +620,17 @@ public sealed partial class FieldBattle
         var record = _view.Content.Field.Action(e.Action);
         if (e.Action is < 22 or > 53) c.Recovery += ((record.Recovery == 255 ? 0 : record.Recovery) + c.RecoveryBonus) * 256;
         if (_walking.Remove(c)) c.Mover?.Halt();
-        _acted = new Acted(c, e.Action, e.Target);
+        var target = (Combatant)e.Target;
+        _acted = new Acted(c, e.Action, target);
         // It is resolved, and its cost paid, as it sets out (0x80072ec4 then 0x80070f28 with state+12 its index), on
         // what its kind takes: its target, or every fighter its area holds.
-        c.Actor.Facing = c.Actor.FacingToward(e.Target.Actor.Position);
+        c.Actor.Facing = c.Actor.FacingToward(target.Actor.Position);
         _resolver.Links = 0;
         _resolver.Exchanges = 1;
-        var blow = Resolve(e.Action, c, Targets(record, c, e.Target, e.Limb), live: true);
-        if (EnemySpell(c, e.Action, e.Target, blow)) return;
+        var blow = Resolve(e.Action, c, Targets(record, c, target, e.Limb), live: true);
+        if (EnemySpell(c, e.Action, target, blow)) return;
         _blow = blow;
-        Strike(c, e.Target, blow.Targets.Count > 0 ? blow.Targets[0].Limb : e.Limb);
+        Strike(c, target, blow.Targets.Count > 0 ? blow.Targets[0].Limb : e.Limb);
     }
 
     /// <summary>
@@ -836,9 +650,10 @@ public sealed partial class FieldBattle
         int root = Root(reach2), margin = 0;
         if ((record.Flags & 0x2000) != 0) margin = _view.Content.Field.NearRange(e.Action)[1] * 32;
         else if ((record.Flags & 0x80) != 0 && RangeReach(_view.Content.Field.NearRange(e.Action)) is var near && near < root) margin = near;
-        bool harms = Harms(record, e.Action, e.Target, help: false);
+        var target = (Combatant)e.Target;
+        bool harms = Harms(record, e.Action, target, help: false);
         int flags = ((record.Flags & 0x2080) != 0 ? 2 : 0) | ((record.Flags & 0x1000) != 0 ? 4 : 0) | ((1 << record.TargetKind & 0x154) != 0 ? 8 : 0)
-            | (harms ? 16 : 0) | (Harms(record, e.Action, e.Target, help: true) ? 32 : 0)
+            | (harms ? 16 : 0) | (Harms(record, e.Action, target, help: true) ? 32 : 0)
             | (harms && reach2 > 0x51000 && (record.Flags & 0x2000) == 0 ? 1 : 0);
         return (reach2, margin, flags);
     }
@@ -883,7 +698,7 @@ public sealed partial class FieldBattle
         if (_phase != Phase.Free || _enemyCast != null || _enemyRelease != null || Ashley!.Mover is { Busy: true }) return false;
         var (reach2, margin, flags) = Measure(c, e);
         uint d = m.Distances[e.Target.Index], rel = m.Relations[e.Target.Index];
-        if (e.Target.Cube && (d > 0x19000 || m.Converted || !Unguarded(c, e.Target))) return false;
+        if (e.Target.Cube && (d > 0x19000 || m.Converted || !Unguarded(c, (Combatant)e.Target))) return false;
         if (d > reach2) return false;
         if (margin > 0 && (flags & 2) != 0 && d < (uint)(margin * margin)) return false;
         if ((rel >> 31 & 1) == 0) return false;
@@ -1006,7 +821,7 @@ public sealed partial class FieldBattle
         m.Memory = m.Tile;
         m.MemoryTarget = c.Plans[0].Target.Index;
         m.MemoryTimer = 900;
-        m.MemoryTargetTile = TileOf(c.Plans[0].Target);
+        m.MemoryTargetTile = TileOf((Combatant)c.Plans[0].Target);
     }
 
     /// <summary>
@@ -1089,7 +904,7 @@ public sealed partial class FieldBattle
                 if (m.Phase is not (0 or 1) || first == null) return Pursue(c, fighters);
                 int stop = 256;
                 if (m.Phase == 0) stop = Math.Min(stop, Reach(c, first));
-                return Chase(c, first.Target, stop, false) || HoldRange(c, first.Target);
+                return Chase(c, (Combatant)first.Target, stop, false) || HoldRange(c, (Combatant)first.Target);
             }
             case Behaviour.FollowsAlly:
             {
@@ -1242,7 +1057,7 @@ public sealed partial class FieldBattle
                 ReleaseToken(c);
                 if (Relation(c, Ashley!) == 3 && (Chase(c, Ashley!, 640, true) || HoldRange(c, Ashley!))) return true;
                 if (c.Plans.Count == 0) return false;
-                var target = c.Plans[0].Target;
+                var target = (Combatant)c.Plans[0].Target;
                 int stop;
                 bool flag;
                 if (Relation(c, target) == 3) (stop, flag) = (640, true);
@@ -1283,7 +1098,7 @@ public sealed partial class FieldBattle
     {
         var m = c.Mind!;
         if (c.Plans.Count == 0 || e.Target.Mind == null) return false;
-        var t = e.Target;
+        var t = (Combatant)e.Target;
         switch (m.State)
         {
             case 2:
@@ -1340,7 +1155,7 @@ public sealed partial class FieldBattle
         long radius = reach + 32 * m.ReachBonus;
         _engagers++;
         if (m.Distances[e.Target.Index] < radius * radius && (m.Relations[e.Target.Index] & 1) != 0) AcquireToken(c);
-        return Chase(c, e.Target, reach, true) || HoldRange(c, e.Target);
+        return Chase(c, (Combatant)e.Target, reach, true) || HoldRange(c, (Combatant)e.Target);
     }
 
     /// <summary>
@@ -1449,7 +1264,7 @@ public sealed partial class FieldBattle
             }
             else
             {
-                if (m.KeepsFacing) { m.Run = true; m.FacePoint = pos; }
+                if (m.KeepsFacing) { m.Run = true; m.FacePoint = ToNumerics(pos); }
                 else m.FaceTarget = t.Index;
                 m.Heading = Toward(c, pos) + 2048;
                 m.GoalPoint = ((int)pos.X, (int)pos.Z);
@@ -1570,7 +1385,7 @@ public sealed partial class FieldBattle
         if (Hover(c)) return;
         m.TurnRate = m.DefaultTurn;
         if (m.FaceTarget != 16 && At(m.FaceTarget) is { } t) { m.TurnTo = Toward(c, t.Actor.Position); m.Order = Order.Turn; m.Command = Body.Turn; return; }
-        if (m.FacePoint is { } point) { m.TurnTo = Toward(c, point); m.BodyTurn = true; m.Order = Order.Turn; m.Command = Body.Turn; return; }
+        if (m.FacePoint is { } point) { m.TurnTo = Toward(c, ToGodot(point)); m.BodyTurn = true; m.Order = Order.Turn; m.Command = Body.Turn; return; }
         int v = (short)(int)c.Actor.Facing + m.Twist, q = (v & 0xFFF) >> 10, dir = (v & 0x3FF) <= 512 ? 2 * q : ((q + 1) & 3) * 2;
         int best = int.MinValue, chosen = -1;
         for (int i = 0; i < 4; i++)
@@ -1641,7 +1456,7 @@ public sealed partial class FieldBattle
         var point = Centre(m.Threat, c.Actor.Position.Y);
         m.Goal = m.Threat;
         m.Run = run;
-        m.FacePoint = point;
+        m.FacePoint = ToNumerics(point);
         m.GoalPoint = (m.Threat.X * 128 + 64, m.Threat.Z * 128 + 64);
         m.Heading = Toward(c, point) + 2048;
         m.Away = true;

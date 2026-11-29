@@ -4,6 +4,11 @@ using System.Collections.Generic;
 using Godot;
 using Wol.Games.Vagrant.Battle;
 using Wol.Games.Vagrant.Field;
+using Behaviour = Wol.Games.Vagrant.Battle.EnemyBehaviour;
+using Order = Wol.Games.Vagrant.Battle.EnemyOrder;
+using Body = Wol.Games.Vagrant.Battle.EnemyBodyCommand;
+using Mind = Wol.Games.Vagrant.Battle.EnemyMind;
+using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -20,129 +25,6 @@ public sealed partial class FieldBattle
     {
         /// <summary>Whether its body is busy with a jump, fall, hop, landing or rising, so its AI skips its tick (body +8 bits 16-18 and 28-30, the command under way).</summary>
         public bool BodyBusy => Mover is { Busy: true } || HopState != 0 || Mind is { Settling: not 0 } or { Settled: true } or { Jump: not 0 };
-        /// <summary>Its body passes through other bodies (body +0x5ac bit 11, set by an event's walk, 0x800a0a1c; 0x800a8fd4 lets it by).</summary>
-        public bool PassingThrough;
-        /// <summary>
-        /// Its body's flag 0x10 at +0x5b0 (Guildenstern's final form's swoop, 0x800e76d4): as its body is drawn
-        /// (0x800b02d8) the animation's root x angle is replaced by a quarter turn, pitching the whole model; it touches
-        /// nothing else.
-        /// </summary>
-        public bool Pitched;
-    }
-
-    /// <summary>
-    /// What an enemy's body does this frame (the actor code a command posts, 0x80075554): stand (2), turn (3, 4, 7),
-    /// walk or run (9, 10, after the probe that may nudge it, 13), leap to a tile (11, 14, 18), warp (23), fly (16,
-    /// 17) or glide to a point (19). A flyer's landing and rising (21, 22) run their course apart.
-    /// </summary>
-    public enum Body { Stand, Turn, Walk, Leap, Warp, Fly, Glide, Land, Rise }
-
-    public sealed partial class Mind
-    {
-        /// <summary>Its step's reach in tiles (+0xb2, AI word bits 10-11), the height a step may rise or drop (+0xb0, bits 8-9), the tile marks it shuns (+0x32, bits 30-31) and its girth for spacing (+0x94).</summary>
-        public int StepReach = 1, StepHeight, Shuns, Girth = 63;
-        /// <summary>This frame's movement flags (+0 to +7): it descends beside a target out of reach, crosses zones, minds drops, moves away, keeps to steps that near its goal, may enter marked tiles, and keeps its feet (no leaps).</summary>
-        public bool Descends, CrossesZones, Wary, Away, Nearer, Wades, Grounded;
-        /// <summary>Its zone (+0x132) and the zone its route makes for (+0x154).</summary>
-        public int Zone, Passage;
-        /// <summary>It closes on its target (+0x0c), and the chase's goal stood beside it (+0x0d).</summary>
-        public bool Closing;
-        /// <summary>
-        /// Its detour (+0x190): bit 0 under way, 1-3 its direction, 4 its side, 5-11 its life, 12-15 the cardinals it
-        /// took, 16 a new side next, 17 it turned, 18-21 the free cardinals, 22-26 and 27-31 the lines it must cross.
-        /// </summary>
-        public uint Detour;
-        /// <summary>The tile its last detour began on and how many began there (+0x194, +0x198), its run as one began (+0x199), and the frames before it looks for a leap again (+0x156).</summary>
-        public (int X, int Z) DetourTile = (-1, -1);
-        public int DetourStarts, LeapHold;
-        public bool DetourRun;
-        /// <summary>The command its body carries out and the last one given (0x1f8003c8), the direction or angle it steps along (+0x188), the tile it leaps to (+0x170), and the flight vector (+0x17c, +0x180, +0x184).</summary>
-        public Body Command;
-        public int Direction;
-        public (int X, int Z) LeapTile;
-        public Vector3 Course;
-        /// <summary>Where it is bound mid-leap (+0x174, +0x176, +0x178), which others' tile tests take for it.</summary>
-        public Vector3 Bound;
-        /// <summary>The tile it was last nudged off a wall on (+0x9c).</summary>
-        public (int X, int Z)? Nudged;
-        /// <summary>The platform it rides, two more (+0x19b, 0 none), and the dock it makes for (+0x19c).</summary>
-        public int Riding;
-        public (int X, int Z, int Platform)? Dock;
-        /// <summary>A flyer: aloft (its body's 0x200000), its frames facing aloft (+0x228), the frames of a landing or rising, and where to.</summary>
-        public bool Airborne;
-        public int Aground, Pose = -1;
-        /// <summary>
-        /// A flyer's landing or rising (body +8 bits 28-30, 0x800a2cd4): 1 to start a landing, 2 descending, 3 waiting
-        /// out the landing's animation, 4 to start rising, 5 rising, 0 none; its frames left and the way left (body
-        /// +0x5ca, +0x34 to +0x38), the point it is bound for (+0x5ec, +0x5f0) and the facing it turns to (+0x5f2).
-        /// </summary>
-        public int Settling, SettleFrames, SettleFacing;
-        public (int X, int Y, int Z) SettleLeft;
-        public Vector3 SettleTo;
-        /// <summary>The landing or rising ended this frame: its command is still under way to the AI until the next frame's actor update.</summary>
-        public bool Settled;
-        /// <summary>
-        /// Its jump (body +8 bits 16-18, 0x800ac690): 2 crouching, 3 in the air, 4 recovering, 0 none; the crouch's
-        /// frames and the recovery's wait (+0x11), the step a frame (+0x34 to +0x38), the frames before it looks for
-        /// the floor (+0x1816) and how it does (+0x181a: 2 a jump, 0 after a bounce off the ceiling), the point it jumps
-        /// for (+0x1814, +0x1818), the animation set (+0x5b0 bits 0-1) and its marks of a leaper (bit 6) and flyer (5)
-        /// at body +0xa.
-        /// </summary>
-        public int Jump, JumpWait, JumpFrames, JumpMode, JumpX, JumpZ, JumpSet, JumpMarks;
-        public (int X, int Y, int Z) JumpStep;
-        /// <summary>
-        /// The upper-body twist and its pitch (body +0x14, +0x16) and how they move each frame (+0x17f4 to +0x17fc,
-        /// 0x8009fc60): mode -2 back to none, -3 toward the goal it turns to less its facing, -4 toward a value; the
-        /// pitch's and twist's values and the most they move a frame.
-        /// </summary>
-        public int Twist, Pitch, TwistMode = -2, PitchTarget, TwistTarget, TwistRate = 30;
-        /// <summary>The look a glance turns its upper body to this tick (command 16, 0x800e4180), null for none.</summary>
-        public int? Glance;
-        /// <summary>Whether its model twists at all (a bone of part group 2, 0x800a152c, AI +0x2a); without one the twist stays 0.</summary>
-        public bool Twists;
-        /// <summary>The body's turn under way (body +0x18 frames left, +0x3e angle left), stepped once a frame (0x800b002c).</summary>
-        public int TurnFrames, TurnLeft;
-        /// <summary>A body turn straight to an angle (AI command 3, 0x800df4c8) in place of the turn head first (command 4).</summary>
-        public bool BodyTurn;
-        /// <summary>The actor code posted for its body (node +9) with its value (+12), and whether it waits for the actor update (node +8 = 0x80).</summary>
-        public int Code, CodeValue;
-        public bool Posted;
-        /// <summary>The turn in place set its body still this frame (motion kind 6, 0x800a249c), so it does not settle to idle.</summary>
-        public bool TurningInPlace;
-        /// <summary>The scripted walk that holds its AI (+0x18c): the walk's own record, and the point it walks to (+0x160).</summary>
-        public Mind? Script;
-        public (int X, int Z) ScriptPoint;
-
-        /// <summary>The chase's goal was its own tile once drawn in (+0x0d), and the goal it had before (+0x48, null for none): a hopper's re-aim.</summary>
-        public bool Beside;
-        public (int X, int Z)? Aimed;
-        /// <summary>Its body landed on a platform from the air (+0x1a, 0x800e6764), so its walls toward lower floors are opened as it walks (<see cref="RaisedEdges"/>).</summary>
-        public bool Raised;
-        /// <summary>This frame's walk is a plain walk (actor code 9, set by <see cref="RaisedEdges"/>): no run and no nudge off a wall.</summary>
-        public bool Plain;
-        /// <summary>The point it walks or hops by (+0x17c, +0x180): the same words as a flyer's course across.</summary>
-        public (int X, int Z) GoalPoint { get => ((int)Course.X, (int)Course.Z); set => Course = new Vector3(value.X, Course.Y, value.Z); }
-
-        /// <summary>Whether it routes between zones by the room's links (+0x29, AI word bit 14; a walk record's always).</summary>
-        public bool Routes;
-
-        /// <summary>
-        /// A record for a scripted walk (BATTLE.PRG 0x800e51c8): the whole record copied, then a step height of 320 and a
-        /// reach of 3, routing between zones, no detour; its scripted walk is itself.
-        /// </summary>
-        public Mind Walker()
-        {
-            var r = (Mind)MemberwiseClone();
-            r.Relations = (uint[])Relations.Clone();
-            r.Distances = (uint[])Distances.Clone();
-            r.UnstickDirections = (int[])UnstickDirections.Clone();
-            r.RingX = (byte[])RingX.Clone();
-            r.RingZ = (byte[])RingZ.Clone();
-            r.Looks = ((int, int)[])Looks.Clone();
-            (r.StepHeight, r.StepReach, r.Routes, r.Detour) = (320, 3, true, 0);
-            r.Script = r;
-            return r;
-        }
     }
 
     private readonly BattleNavGrid _nav = new();
@@ -209,7 +91,7 @@ public sealed partial class FieldBattle
     internal static int Toward(int dx, int dz) => BattleNavGrid.Toward(dx, dz);
 
     /// <summary>Where another stands for the tile tests (BATTLE.PRG 0x800d954c, 0x800d98e8): bound for a tile mid-leap or warp, else where it is.</summary>
-    private static Vector3 Placed(Combatant k) => k.Index != 0 && k.BodyBusy && k.Mind != null ? k.Mind.Bound : k.Actor.Position;
+    private static Vector3 Placed(Combatant k) => k.Index != 0 && k.BodyBusy && k.Mind != null ? ToGodot(k.Mind.Bound) : k.Actor.Position;
 
     /// <summary>Starts the frame's tests afresh for an actor (the scratch word cleared, 0x800db080).</summary>
     private void Afresh(Mind m)
@@ -1055,7 +937,7 @@ public sealed partial class FieldBattle
     {
         var m = c.Mind!;
         int a = (3072 - h) & 0xFFF;
-        m.Course = StepFloor(c, h) + Cruise < (int)c.Actor.Position.Y ? new Vector3(0, -4096, 0) : new Vector3(Cos(a), 0, Sin(a));
+        m.Course = StepFloor(c, h) + Cruise < (int)c.Actor.Position.Y ? new System.Numerics.Vector3(0, -4096, 0) : new System.Numerics.Vector3(Cos(a), 0, Sin(a));
         if (!m.Airborne) { Issue(c, 12); return; }
         m.Aground = 0;
         Issue(c, code);
@@ -1086,12 +968,12 @@ public sealed partial class FieldBattle
             if (Math.Abs(t - y) < spd)
             {
                 int ox = m.Tile.X * 128 + 64, oz = m.Tile.Z * 128 + 64, b = (3072 - Angle(x - ox, z - oz)) & 0xFFF;
-                m.Course = new Vector3(Math.Abs(x - ox) < spd ? ox : ((x << 12) + spd * Cos(b)) / 4096, t, Math.Abs(z - oz) < spd ? oz : ((z << 12) + spd * Sin(b)) / 4096);
+                m.Course = new System.Numerics.Vector3(Math.Abs(x - ox) < spd ? ox : ((x << 12) + spd * Cos(b)) / 4096, t, Math.Abs(z - oz) < spd ? oz : ((z << 12) + spd * Sin(b)) / 4096);
                 Issue(c, 8);
                 return;
             }
-            m.Course = new Vector3(0, t - y, 0);
-            if (t - y > 0 && Occupied(c, 0, 0) != 0) m.Course = Vector3.Zero;
+            m.Course = new System.Numerics.Vector3(0, t - y, 0);
+            if (t - y > 0 && Occupied(c, 0, 0) != 0) m.Course = System.Numerics.Vector3.Zero;
             Issue(c, pace.Code);
             return;
         }
@@ -1102,7 +984,7 @@ public sealed partial class FieldBattle
             float ey = s3 - y;
             if (At(m.FaceTarget) is { } on && TileOf(on) == m.Goal) ey = on.Actor.Position.Y - (on.Mind?.Head ?? 128) / 2 - y;
             if (ey > 0 && s3 < y + spd) ey = 0;
-            m.Course = new Vector3(Math.Abs(gx - x) < spd ? 0 : gx - x, ey, Math.Abs(gz - z) < spd ? 0 : gz - z);
+            m.Course = new System.Numerics.Vector3(Math.Abs(gx - x) < spd ? 0 : gx - x, ey, Math.Abs(gz - z) < spd ? 0 : gz - z);
             Issue(c, pace.Code);
             return;
         }
@@ -1111,7 +993,7 @@ public sealed partial class FieldBattle
         {
             int h = (short)m.Direction;
             int a = (3072 - h) & 0xFFF;
-            m.Course = StepFloor(c, h) + Cruise < y ? new Vector3(0, -4096, 0) : new Vector3(Cos(a), 0, Sin(a));
+            m.Course = StepFloor(c, h) + Cruise < y ? new System.Numerics.Vector3(0, -4096, 0) : new System.Numerics.Vector3(Cos(a), 0, Sin(a));
             Issue(c, pace.Code);
             return;
         }
@@ -1123,7 +1005,7 @@ public sealed partial class FieldBattle
         int dist = Root((long)(gx - x) * (gx - x) + (long)(gz - z) * (gz - z));
         if (y + spd < top)
         {
-            m.Course = new Vector3(gx - x, spd < end - y ? end - y : 0, gz - z);
+            m.Course = new System.Numerics.Vector3(gx - x, spd < end - y ? end - y : 0, gz - z);
             m.Aground = 0;
             Issue(c, pace.Code);
             return;
@@ -1140,13 +1022,13 @@ public sealed partial class FieldBattle
         if (arc < top) arc = top;
         else if (step < arc)
         {
-            if (top < y) { m.Course = new Vector3(0, -4096, 0); Issue(c, pace.Code); return; }
+            if (top < y) { m.Course = new System.Numerics.Vector3(0, -4096, 0); Issue(c, pace.Code); return; }
             arc = step;
         }
         m.Aground = 0;
         int dy = arc - y;
-        if (spd < Math.Abs(dy)) { m.Course = new Vector3((ax >> 12) - x, dy, (az >> 12) - z); Issue(c, pace.Code); }
-        else { m.Course = new Vector3(ax / 4096, arc, az / 4096); Issue(c, 8); }
+        if (spd < Math.Abs(dy)) { m.Course = new System.Numerics.Vector3((ax >> 12) - x, dy, (az >> 12) - z); Issue(c, pace.Code); }
+        else { m.Course = new System.Numerics.Vector3(ax / 4096, arc, az / 4096); Issue(c, 8); }
     }
 
     /// <summary>
@@ -1402,7 +1284,7 @@ public sealed partial class FieldBattle
                 break;
             case Order.Fly:
                 // Guildenstern's final form's command 8: the point it flies to, the whole way in the frame.
-                m.Course = new Vector3(m.FlyTo.X, m.FlyTo.Y, m.FlyTo.Z);
+                m.Course = new System.Numerics.Vector3(m.FlyTo.X, m.FlyTo.Y, m.FlyTo.Z);
                 m.Command = Body.Glide;
                 break;
         }
@@ -1796,7 +1678,7 @@ public sealed partial class FieldBattle
         int speed = m.Run && (m.FlagsA & 0x84) != 0 ? m.SpeedA : m.Run && (m.FlagsB & 0x84) != 0 ? m.SpeedB
             : (m.FlagsA & 0x42) != 0 ? m.SpeedA : (m.FlagsB & 0x42) != 0 ? m.SpeedB : -1;
         if (speed < 0) { m.Command = Body.Stand; return; }
-        m.Bound = new Vector3(m.LeapTile.X * 128 + 64, FloorOf(m.LeapTile), m.LeapTile.Z * 128 + 64);
+        m.Bound = new System.Numerics.Vector3(m.LeapTile.X * 128 + 64, FloorOf(m.LeapTile), m.LeapTile.Z * 128 + 64);
         if (c.Index != 0) Reserve(m.LeapTile, true);
         m.Code = code;
         m.CodeValue = speed;
@@ -2010,7 +1892,8 @@ public sealed partial class FieldBattle
         var spot = Centre(m.LeapTile, 0);
         if (_view.FloorAt(spot) is not { } landing) return;
         Reserve(m.LeapTile, true);
-        enemy.HopTo = m.Bound = spot with { Y = landing };
+        enemy.HopTo = spot with { Y = landing };
+        m.Bound = ToNumerics(enemy.HopTo);
         enemy.HopState = 1;
         _view.Materialise(actor, appear: false);
         if (Play(enemy, 19, 8, once: true) is { } set) actor.Queue($"{set}_20", 8);
@@ -2059,7 +1942,7 @@ public sealed partial class FieldBattle
         int x = (short)(int)MathF.Round(actor.Position.X), y = (short)(int)MathF.Round(actor.Position.Y), z = (short)(int)MathF.Round(actor.Position.Z);
         int cx = m.LeapTile.X * 128 + 64, cz = m.LeapTile.Z * 128 + 64;
         int ty = landing ? Ground(cx, cz) : FloorOf(m.LeapTile) + Cruise;
-        m.SettleTo = new Vector3(cx, ty, cz);
+        m.SettleTo = new System.Numerics.Vector3(cx, ty, cz);
         m.SettleFacing = At(m.FaceTarget) is { } t ? Angle((int)t.Actor.Position.X - x, (int)t.Actor.Position.Z - z) + 2048
             : landing ? Angle(-m.LeapTile.X, -m.LeapTile.Z) + 2048 : Angle(-x, -z) + 2048;
         if (landing) Pose(enemy, 9, 8);

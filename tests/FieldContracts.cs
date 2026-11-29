@@ -6565,7 +6565,7 @@ public partial class FieldContracts : Node
             m.TurnTo = 2048;
             m.TurnRate = 128;
             m.BodyTurn = false;
-            m.Command = FieldBattle.Body.Turn;
+            m.Command = Wol.Games.Vagrant.Battle.EnemyBodyCommand.Turn;
             battle.Post(enemy);
             Frame();
             yaws.Add((int)MathF.Round(actor.Facing) & 0xFFF);

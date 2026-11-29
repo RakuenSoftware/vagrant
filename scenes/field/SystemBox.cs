@@ -79,17 +79,14 @@ public sealed partial class SystemBox : RetailScreen
     public static string Fill(Godot.Collections.Dictionary entry, string[]? strings = null, int[]? numbers = null)
     {
         string text = entry["text"].AsString();
-        var tokens = entry.GetValueOrDefault("tokens", new Godot.Collections.Array()).AsGodotArray();
-        // From the last place back, so the earlier places stand.
-        for (int i = tokens.Count - 1; i >= 0; i--)
+        var rawTokens = entry.GetValueOrDefault("tokens", new Godot.Collections.Array()).AsGodotArray();
+        var tokens = new Wol.Games.Vagrant.Field.RetailTextToken[rawTokens.Count];
+        for (int i = 0; i < rawTokens.Count; i++)
         {
-            var token = tokens[i].AsGodotDictionary();
-            int at = Math.Clamp(token["offset"].AsInt32(), 0, text.Length), slot = token.GetValueOrDefault("slot", 0).AsInt32();
-            string kind = token["type"].AsString();
-            string fill = kind == "string" ? (strings != null && slot < strings.Length ? strings[slot] : "") : kind == "number" ? (numbers != null && slot < numbers.Length ? numbers[slot].ToString() : "") : "";
-            text = text.Insert(at, fill);
+            var t = rawTokens[i].AsGodotDictionary();
+            tokens[i] = new(t["offset"].AsInt32(), t.GetValueOrDefault("slot", 0).AsInt32(), t["type"].AsString());
         }
-        return text;
+        return Wol.Games.Vagrant.Field.RetailText.Fill(text, tokens, strings, numbers);
     }
 
     public override void _Draw()

@@ -36,6 +36,7 @@ BattleNavGridContracts.Check();
 MemoryCardStateContracts.Check();
 MapScreenStateContracts.Check();
 EffectSimulationContracts.Check();
+EnemyMindAndTextContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

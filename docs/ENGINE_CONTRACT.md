@@ -116,6 +116,9 @@ read-only `IBattleRules` contract implemented by `FieldContent`, while
 `gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI navigation map
 (tile attributes, pit flood-fill, crate stacks, trap/reserve marks, walls,
 bounds and flyer ceiling).
+`gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, behaviour/order/body
+enums, planned moves and scripted-walk cloning, while `gameplay/field/RetailText.cs`
+owns retail string/number token substitution.
 `gameplay/field/RoomTraps.cs` owns room trap reveal/clear state, 30 Hz floor
 panel fade/animation timing and trap/save-circle step triggers.
 `gameplay/field/ActorSoundMix.cs` owns retail actor sound-mix slides and head-turn

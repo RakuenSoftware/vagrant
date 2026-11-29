@@ -187,6 +187,11 @@ public class BattleFighter
     }
 
     public readonly List<BattleLimb> Limbs = new();
+    public readonly List<EnemyPlanEntry> Plans = new();
+    public EnemyMind? Mind;
+    public int Index = 16;
+    public bool PassingThrough;
+    public bool Pitched;
     public bool Engaged;
     public int Faction, Cooldown, Recovery, RecoveryBonus;
     public bool LastResorts, WeighsLightly;
