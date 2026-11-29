@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using Godot;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -32,19 +33,11 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// </summary>
 public sealed partial class MapCanvas : RetailScreen
 {
-    private const float Projection = 512, CentreX = 144, CentreY = 136, FogNear = 768;
-
+    private readonly MapScreenState _state = new();
     private readonly List<GDictionary> _rooms = new();
     private readonly List<bool> _visited = new();
-    private readonly List<Vector3[]> _points = new();
-    private int _chosen, _ashleyRoom = -1, _entered = -1, _frames, _slide = -384, _ui = -128;
-    private Vector3 _centre;
-    private float _yaw, _pitch = 568, _distance = 768, _panX, _panY;
-    private bool _hidden;
+    private readonly List<System.Numerics.Vector3[]> _points = new();
     private float _openedYaw;
-
-    /// <summary>The legend's state (retail's command state): 0 all lit, 2 zoom, 3 rotation, 5 none.</summary>
-    private int _commands = 5;
 
     private Texture2D? _backdrop, _buttons, _icons, _ashleyIcon, _labels;
     private Texture2D? _compassRim, _compassNorth, _compassMark, _compassMarkLit, _compassRing, _compassNeedle;
@@ -54,17 +47,13 @@ public sealed partial class MapCanvas : RetailScreen
     private GArray _connecting = new();
     private List<int> _areasVisited = new();
     private GArray _areaNames = new();
-
-    /// <summary>Whether MENU's list of the areas visited is up (Circle), and the one pointed at.</summary>
-    private bool _picking;
-    private int _pick;
     private Texture2D? _cursor;
 
     /// <summary>The area shown, by scene id.</summary>
-    public int Scene { get; private set; }
+    public int Scene => _state.Scene;
 
     /// <summary>The chosen room's name, as its box shows it.</summary>
-    public string RoomName => _chosen >= 0 && _chosen < _rooms.Count ? _rooms[_chosen].GetValueOrDefault("name", "").AsString() : "";
+    public string RoomName => _state.Chosen >= 0 && _state.Chosen < _rooms.Count ? _rooms[_state.Chosen].GetValueOrDefault("name", "").AsString() : "";
 
     public void Configure(Wol.Games.Vagrant.Runtime.RetailContent content)
     {
@@ -117,16 +106,8 @@ public sealed partial class MapCanvas : RetailScreen
     /// </summary>
     public void Open(FieldView view, int area, float yaw)
     {
-        _yaw = _openedYaw = 2048 - yaw;
-        _pitch = 568;
-        _distance = 768;
-        (_panX, _panY) = (0, 0);
-        _slide = -384;
-        _ui = -128;
-        _frames = 0;
-        _hidden = false;
-        _picking = false;
-        _commands = 5;
+        _openedYaw = 2048 - yaw;
+        _state.Open(yaw);
         Load(view, area);
     }
 
@@ -137,155 +118,59 @@ public sealed partial class MapCanvas : RetailScreen
         _visited.Clear();
         _points.Clear();
         int own = view.Document.GetValueOrDefault("scene", -1).AsInt32();
-        Scene = area > 0 ? area : own;
+        int scene = area > 0 ? area : own;
         _areasVisited = Areas(view);
-        _ashleyRoom = -1;
-        _chosen = 0;
-        if (Scene <= 0 || !view.Content.Has($"area_{Scene:d2}")) { QueueRedraw(); return; }
-        foreach (var value in view.Content.Data($"area_{Scene:d2}")["rooms"].AsGodotArray())
+        int ashleyRoom = -1;
+        var nodes = new List<MapRoomNode>();
+        if (scene > 0 && view.Content.Has($"area_{scene:d2}"))
         {
-            var room = value.AsGodotDictionary();
-            var key = (room["zone"].AsInt32(), room["map"].AsInt32());
-            bool here = key == (view.Zone, view.Map);
-            if (here) _ashleyRoom = _rooms.Count;
-            _rooms.Add(room);
-            _visited.Add(here || view.Visited.Contains(key));
-            var points = new List<Vector3>();
-            foreach (var v in room["vertices"].AsGodotArray())
+            var rawRooms = view.Content.Data($"area_{scene:d2}")["rooms"].AsGodotArray();
+            for (int r = 0; r < rawRooms.Count; r++)
             {
-                var p = v.AsGodotArray();
-                points.Add(new Vector3(p[0].AsInt32(), p[1].AsInt32(), p[2].AsInt32()) * 4);
+                var room = rawRooms[r].AsGodotDictionary();
+                var key = (room["zone"].AsInt32(), room["map"].AsInt32());
+                bool here = key == (view.Zone, view.Map);
+                if (here) ashleyRoom = _rooms.Count;
+                bool visited = here || view.Visited.Contains(key);
+                _rooms.Add(room);
+                _visited.Add(visited);
+                var verts = room["vertices"].AsGodotArray();
+                var points = new System.Numerics.Vector3[verts.Count];
+                for (int i = 0; i < verts.Count; i++)
+                {
+                    var p = verts[i].AsGodotArray();
+                    points[i] = new System.Numerics.Vector3(p[0].AsInt32(), p[1].AsInt32(), p[2].AsInt32()) * 4f;
+                }
+                _points.Add(points);
+                nodes.Add(new MapRoomNode(
+                    room.GetValueOrDefault("next", r).AsInt32(),
+                    room.GetValueOrDefault("prev", r).AsInt32(),
+                    visited,
+                    MapScreenState.ComputeMiddle(points)));
             }
-            _points.Add(points.ToArray());
         }
-        _chosen = _ashleyRoom >= 0 ? _ashleyRoom : Math.Max(0, _visited.IndexOf(true));
-        _entered = Scene == own ? view.EnteredMarker : -1;
-        _centre = Middle(_chosen);
+        _state.LoadArea(scene, nodes, ashleyRoom, scene == own ? view.EnteredMarker : -1);
         QueueRedraw();
     }
 
-    /// <summary>A room's middle: its x and z halfway across, its lowest y (MENU5 0x80105D2C).</summary>
-    private Vector3 Middle(int room)
-    {
-        if (room < 0 || room >= _points.Count || _points[room].Length == 0) return Vector3.Zero;
-        var lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
-        var hi = new Vector3(float.MinValue, float.MinValue, float.MinValue);
-        foreach (var p in _points[room]) { lo = lo.Min(p); hi = hi.Max(p); }
-        return new Vector3(MathF.Truncate((lo.X + hi.X) / 2), hi.Y, MathF.Truncate((lo.Z + hi.Z) / 2));
-    }
-
-    /// <summary>
-    /// A frame of the map screen: the pad pans; L2 with it turns, R2 with up and down zooms; L1 and R1 step through the
-    /// visited rooms by the area's order; Start sets the view back; Select hides the legend; Circle (MENU) lists the
-    /// areas Ashley has been to, to show another. Returns how Cross or Triangle
-    /// leaves: 1 back to the command list; 0 while it stays.
-    /// </summary>
     public int Step(FieldView view, Func<string, bool> pressed, float fieldYaw)
     {
-        _frames++;
-        if (_slide < 0) _slide = Math.Min(0, _slide + 64);
-        if (_ui < 0) _ui = Math.Min(0, _ui + 16);
-        // Cross and Triangle both leave the map for the command list (MENU5's two ways out hand back to the menu).
-        if (_picking)
-        {
-            // MENU: up and down choose an area, Circle shows it (the map slides out and the new one in), Cross and
-            // Triangle put the list away.
-            _commands = 5;
-            var areas = Areas(view);
-            int moved = (pressed("ps_down") ? 1 : 0) - (pressed("ps_up") ? 1 : 0);
-            if (moved != 0 && areas.Count > 1) { _pick = (_pick + moved + areas.Count) % areas.Count; view.MenuSound(FieldView.MenuChange); }
-            if (pressed("ps_circle") && _pick < areas.Count)
-            {
-                view.MenuSound(FieldView.MenuSelect);
-                _picking = false;
-                if (areas[_pick] != Scene) { Load(view, areas[_pick]); _slide = -384; }
-            }
-            else if (pressed("ps_cross") || pressed("ps_triangle")) { view.MenuSound(FieldView.MenuLeave); _picking = false; }
-            QueueRedraw();
-            return 0;
-        }
-        if (pressed("ps_cross") || pressed("ps_triangle")) { view.MenuSound(6); return 1; }
-        if (pressed("ps_circle"))
-        {
-            // MENU (MENU5 0x80103B44: sound 0x7E 5) lists the areas visited, on the one shown.
-            view.MenuSound(5);
-            _picking = true;
-            _pick = Math.Max(0, Areas(view).IndexOf(Scene));
-            QueueRedraw();
-            return 0;
-        }
-        if (pressed("ps_select")) _hidden = !_hidden;
-        bool Held(string action) => Input.IsActionPressed(action);
-        int was = _chosen;
-        _commands = 0;
-        if (Held("ps_l2"))
-        {
-            _commands = 3;
-            if (Held("ps_left")) _yaw -= 64;
-            else if (Held("ps_right")) _yaw += 64;
-            if (Held("ps_down") && _pitch > 0) _pitch -= 64;
-            else if (Held("ps_up") && _pitch < 1024) _pitch += 64;
-        }
-        else if (Held("ps_r2"))
-        {
-            _commands = 2;
-            if (Held("ps_up") && _distance > 512) _distance -= 16;
-            else if (Held("ps_down") && _distance < 1024) _distance += 16;
-        }
-        else if (pressed("ps_start"))
-        {
-            (_panX, _panY, _distance, _pitch, _yaw) = (0, 0, 768, 0x238, 2048 - fieldYaw);
-            _chosen = _ashleyRoom >= 0 ? _ashleyRoom : _chosen;
-            _centre = Middle(_chosen);
-        }
-        else
-        {
-            if (Held("ps_up") && _panY > -80) _panY -= 4;
-            else if (Held("ps_down") && _panY < 80) _panY += 4;
-            if (Held("ps_left") && _panX > -96) _panX -= 4;
-            else if (Held("ps_right") && _panX < 96) _panX += 4;
-            if (!(Held("ps_l1") && Held("ps_r1")) && _rooms.Count > 0)
-            {
-                int step = pressed("ps_r1") ? 1 : pressed("ps_l1") ? -1 : 0;
-                if (step != 0)
-                {
-                    // Along the area's order to the next room visited (0x80105EF8), then eased to its middle.
-                    int room = _chosen;
-                    for (int n = 0; n < _rooms.Count; n++)
-                    {
-                        room = _rooms[room].GetValueOrDefault(step > 0 ? "next" : "prev", room).AsInt32();
-                        if (room < 0 || room >= _rooms.Count) { room = _chosen; break; }
-                        if (_visited[room]) break;
-                    }
-                    _chosen = room;
-                    if (_chosen != was) view.MenuSound(0xB);
-                }
-            }
-        }
-        // The map eases to the chosen room's middle: an eighth of the way a frame, at least 8 units, the rest once less.
-        var target = Middle(_chosen);
-        var left = target - _centre;
-        float Ease(float d) => Math.Abs(d) < 8 ? d : Math.Abs(d) > 128 ? MathF.Truncate(d / 8) : Math.Sign(d) * 8;
-        _centre += new Vector3(Ease(left.X), Ease(left.Y), Ease(left.Z));
-        QueueRedraw();
-        return 0;
-    }
-
-    /// <summary>The eye's view of a point (MENU5 0x80104558): yaw then pitch, about the eye on its sphere.</summary>
-    private Vector3 View(Vector3 point)
-    {
-        float a = _yaw * Mathf.Tau / 4096, b = _pitch * Mathf.Tau / 4096;
-        var eye = new Vector3(Mathf.Sin(a) * _distance * Mathf.Cos(b), -Mathf.Sin(b) * _distance, -Mathf.Cos(a) * _distance * Mathf.Cos(b));
-        var v = point - _centre - eye;
-        // Turned by the yaw, then the pitch.
-        var y = new Vector3(Mathf.Cos(a) * v.X + Mathf.Sin(a) * v.Z, v.Y, -Mathf.Sin(a) * v.X + Mathf.Cos(a) * v.Z);
-        return new Vector3(y.X, Mathf.Cos(b) * y.Y - Mathf.Sin(b) * y.Z, Mathf.Sin(b) * y.Y + Mathf.Cos(b) * y.Z);
+        _areasVisited = Areas(view);
+        int result = _state.Step(
+            pressed,
+            action => Input.IsActionPressed(action),
+            _areasVisited,
+            fieldYaw,
+            view.MenuSound,
+            nextArea => Load(view, nextArea));
+        if (result == 0) QueueRedraw();
+        return result;
     }
 
     /// <summary>A colour after the depth cue at depth <paramref name="z"/>: whole to 768, then towards black, gone at five times it.</summary>
     private static Color Cue(Color colour, float z)
     {
-        float p = Math.Clamp(1.25f * (1 - FogNear / Math.Max(1, z)), 0, 1);
+        float p = MapScreenState.DepthCueFactor(z);
         return new Color(colour.R * (1 - p), colour.G * (1 - p), colour.B * (1 - p), colour.A);
     }
 
@@ -294,8 +179,7 @@ public sealed partial class MapCanvas : RetailScreen
         var (unit, middle) = FieldView.Pin(Size, 1);
         DrawRect(new Rect2(Vector2.Zero, Size), Colors.Black);
         DrawSetTransform(middle);
-        // The backdrop, brightening in to five eighths as the map slides in (MENU5: (brightness + 128) / 2).
-        float shade = _slide < 0 ? 1 - 0.375f * (1 + _slide / 384f) : 0.625f;
+        float shade = _state.BackdropShade;
         if (_backdrop != null) DrawTextureRect(_backdrop, new Rect2(Vector2.Zero, new Vector2(320, 240) * unit), false, new Color(shade, shade, shade));
         DrawRooms(unit);
         DrawLegend(unit);
@@ -306,7 +190,7 @@ public sealed partial class MapCanvas : RetailScreen
     private void DrawRooms(Vector2 unit)
     {
         var shapes = new List<(float Depth, Action Draw)>();
-        var origin = new Vector2(CentreX + _panX + _slide, CentreY + _panY);
+        var origin = new Vector2(MapScreenState.CentreX + _state.PanX + _state.Slide, MapScreenState.CentreY + _state.PanY);
         for (int r = 0; r < _rooms.Count; r++)
         {
             if (!_visited[r]) continue;
@@ -317,14 +201,13 @@ public sealed partial class MapCanvas : RetailScreen
             bool kept = true;
             for (int i = 0; i < points.Length && kept; i++)
             {
-                var v = View(points[i]);
-                // RotTransPers's otz is a quarter of the depth; outside 64 to 2046 the room is not drawn.
+                var v = _state.View(points[i]);
                 if (v.Z / 4 < 64 || v.Z / 4 - 64 >= 0x7BF) kept = false;
                 depth[i] = v.Z;
-                screen[i] = v.Z > 0 ? origin + new Vector2(v.X, v.Y) * Projection / v.Z : origin;
+                screen[i] = v.Z > 0 ? origin + new Vector2(v.X, v.Y) * MapScreenState.Projection / v.Z : origin;
             }
             if (!kept) continue;
-            bool chosen = r == _chosen;
+            bool chosen = r == _state.Chosen;
             var floor = chosen ? Color.Color8(0, 0x80, 0x40) : Color.Color8(0, 0x40, 0x80);
             bool Fits(GArray e, int n) { for (int k = 0; k < n; k++) if (e[k].AsInt32() >= points.Length) return false; return true; }
             foreach (var value in room["triangles"].AsGodotArray())
@@ -402,28 +285,28 @@ public sealed partial class MapCanvas : RetailScreen
             if (vertex >= screen.Length) continue;
             var at = screen[vertex];
             Color? cross = null;
-            bool entered = r == _ashleyRoom && index == _entered;
+            bool entered = r == _state.AshleyRoom && index == _state.Entered;
             if ((flags & 4) != 0)
             {
                 shapes.Add((0, () => Icon(0, at, unit)));
                 labels.Add((at, label));
-                cross = entered ? ((_frames & 0x10) != 0 ? Color.Color8(0xFF, 0, 0x80) : null) : Color.Color8(0, 0xC0, 0xC0);
+                cross = entered ? ((_state.Frames & 0x10) != 0 ? Color.Color8(0xFF, 0, 0x80) : null) : Color.Color8(0, 0xC0, 0xC0);
             }
-            if (flags == 0) cross = entered ? ((_frames & 0x10) != 0 ? Color.Color8(0xFF, 0, 0x80) : null) : Color.Color8(0xC0, 0xC0, 0xC0);
+            if (flags == 0) cross = entered ? ((_state.Frames & 0x10) != 0 ? Color.Color8(0xFF, 0, 0x80) : null) : Color.Color8(0xC0, 0xC0, 0xC0);
             // Ashley's mark at her room's anchor, save point and workshop; the room's save point, workshop and
             // container icons; each shown in turn for 32 frames.
             var turns = new List<int>();
-            if ((flags & 0xB) != 0 && r == _ashleyRoom) turns.Add(0);
+            if ((flags & 0xB) != 0 && r == _state.AshleyRoom) turns.Add(0);
             if ((flags & 2) != 0) turns.Add(1);
             if ((flags & 8) != 0) { turns.Add(2); turns.Add(1); turns.Add(3); }
             if ((flags & 0x10) != 0) turns.Add(3);
             if (turns.Count > 0)
             {
                 cross = Color.Color8(0xA0, 0xA0, 0);
-                int shown = turns[(_frames >> 5) % turns.Count];
+                int shown = turns[(_state.Frames >> 5) % turns.Count];
                 if (shown == 0 && _ashleyIcon != null)
                 {
-                    float bright = Pulse[_frames & 15] / 128f;
+                    float bright = Pulse[_state.Frames & 15] / 128f;
                     shapes.Add((0, () => DrawTextureRectRegion(_ashleyIcon, new Rect2((at - new Vector2(8, 8)) * unit, new Vector2(16, 16) * unit), new Rect2(64, 128, 16, 16), new Color(bright, bright, bright))));
                 }
                 else if (shown > 0) shapes.Add((0, () => Icon(shown switch { 1 => 2, 2 => 1, _ => 3 }, at, unit)));
@@ -440,7 +323,7 @@ public sealed partial class MapCanvas : RetailScreen
         }
         // The exits' areas down the right from y 188, each joined to its exit by a line bent towards x 170
         // (MENU5 0x80108100); an area not yet visited reads as the table's last name.
-        if (_hidden || _commands == 5) return;
+        if (_state.Hidden || _state.Commands == 5) return;
         float y = 188;
         foreach (var (at, area) in labels)
         {
@@ -486,16 +369,16 @@ public sealed partial class MapCanvas : RetailScreen
             DrawSetTransform(FieldView.Pin(Size, 1).Offset);
         }
         if (Scene > 0) Row(180, 34, 140, MenuList.HeaderLight, MenuList.HeaderDark, Name(Scene));
-        if (!_picking) return;
+        if (!_state.Picking) return;
         for (int i = 0; i < _areasVisited.Count; i++)
         {
-            bool chosen = i == _pick;
+            bool chosen = i == _state.Pick;
             Row(194, 50 + 16 * i, 126, chosen ? MenuList.ChosenLight : MenuList.BarDark, chosen ? MenuList.ChosenDark : MenuList.BarLight, Name(_areasVisited[i]));
         }
         if (_cursor != null)
         {
             DrawSetTransform(pin);
-            DrawTextureRectRegion(_cursor, new Rect2(new Vector2(180, 50 + 16 * _pick - 10) * unit, new Vector2(17, 20) * unit), new Rect2(31, 44, 17, 20));
+            DrawTextureRectRegion(_cursor, new Rect2(new Vector2(180, 50 + 16 * _state.Pick - 10) * unit, new Vector2(17, 20) * unit), new Rect2(31, 44, 17, 20));
             DrawSetTransform(FieldView.Pin(Size, 1).Offset);
         }
     }
@@ -515,8 +398,8 @@ public sealed partial class MapCanvas : RetailScreen
     /// </summary>
     private void DrawLegend(Vector2 unit)
     {
-        if (_hidden) return;
-        float x = _ui;
+        if (_state.Hidden) return;
+        float x = _state.UiSlide;
         // The bands: olive lines shortening by one a row, and a black slant beneath, from x 16.
         foreach (var (top, width) in new[] { (18f, 114), (36f, 96), (54f, 78), (72f, 60) })
         {
@@ -538,7 +421,7 @@ public sealed partial class MapCanvas : RetailScreen
         Button(7, x + 8, 52);
         Button(2, x + 8, 70);
         // Which words are lit by the state: BACK and NEXT, ROTATION, ZOOM, MENU.
-        bool[] lit = _commands switch
+        bool[] lit = _state.Commands switch
         {
             0 => new[] { true, true, true, true, true },
             2 => new[] { false, false, false, true, true },
@@ -558,7 +441,7 @@ public sealed partial class MapCanvas : RetailScreen
         // The chosen room's name in its box, rising with the legend from y 224 to 160 at x 60.
         if (_system != null && RoomName.Length > 0)
         {
-            float y = 160 + -_ui / 2f;
+            float y = 160 + -_state.UiSlide / 2f;
             DrawSetTransform(FieldView.Pin(Size, 1).Offset, 0, unit);
             DrawString(_system, new Vector2(65, y + 3 + 12), RoomName, HorizontalAlignment.Left, -1, 12);
             DrawSetTransform(FieldView.Pin(Size, 1).Offset);
@@ -572,7 +455,7 @@ public sealed partial class MapCanvas : RetailScreen
     /// </summary>
     private void DrawCompass(Vector2 at, Vector2 unit)
     {
-        float angle = _yaw * Mathf.Tau / 4096;
+        float angle = _state.Yaw * Mathf.Tau / 4096;
         void Quad(Texture2D? texture, Vector2 centre, float halfW, float halfH, float turn, Rect2 source, Color? tint = null)
         {
             if (texture == null) return;
@@ -594,7 +477,7 @@ public sealed partial class MapCanvas : RetailScreen
             Quad(i == 0 ? _compassNorth : _compassMark, corner, 3.5f, 3.5f, 0, new Rect2(letters[i], 128, 7, 7));
         }
         // The needle stands at a corner of a square 15 wide about the middle, turned from the view the map opened on.
-        float needle = (_yaw - _openedYaw) * Mathf.Tau / 4096;
+        float needle = (_state.Yaw - _openedYaw) * Mathf.Tau / 4096;
         Quad(_compassNeedle, at + Rotate(new Vector2(-7.5f, -7.5f), needle + Mathf.Tau / 8), 7.5f, 8.5f, needle, new Rect2(0x14, 0x88, 15, 17), new Color(1, 1, 1, 0.5f));
     }
 
