@@ -41,6 +41,7 @@ BattleHudStateContracts.Check();
 BattlePlannerContracts.Check();
 SaveCardStoreContracts.Check();
 WeaponNamingStateContracts.Check();
+FieldSessionContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

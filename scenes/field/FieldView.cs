@@ -24,8 +24,9 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// The room event's flows run in the shared flow runtime on the retail 30 Hz event clock; this view presents their
 /// presentation commands for the event camera, actors, text boxes and fades.
 /// </summary>
-public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<EventCommand>, IRoomConditionContext
+public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<EventCommand>, IRoomConditionContext, IFieldHost
 {
+    private readonly FieldSession _session = new();
     /// <summary>The room the view opens in (zone, map index); New Game begins in zone 1, map 0.</summary>
     [Export] public int StartZone { get; set; } = 1;
     [Export] public int StartMap { get; set; }
@@ -201,7 +202,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         return ImageTexture.CreateFromImage(image);
     }
 
-    private bool _zoomPressed;
+    private bool _zoomPressed { get => _session.ZoomPressed; set => _session.ZoomPressed = value; }
     private FieldPlayer? _control;
     /// <summary>The room's battle: Ashley and the characters the room placed.</summary>
     public FieldBattle? Battle { get; private set; }
@@ -267,9 +268,10 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private int _playerHp = -1, _playerMp = -1;
     private bool _playerDrawn;
     /// <summary>Buttons newly pressed since the last 30 Hz step, for the battle.</summary>
-    private readonly HashSet<string> _presses = new();
+    private HashSet<string> _presses => _session.Presses;
     private static readonly string[] BattleButtons = { "ps_circle", "ps_cross", "ps_left", "ps_right", "ps_triangle", "ps_square", "ps_up", "ps_down", "ps_l1", "ps_r1", "ps_l2", "ps_r2", "ps_start", "ps_select" };
-    private bool _gameOverShown, _gameOverEvent;
+    private bool _gameOverShown { get => _session.GameOverShown; set => _session.GameOverShown = value; }
+    private bool _gameOverEvent { get => _session.GameOverEvent; set => _session.GameOverEvent = value; }
 
     /// <summary>Set once the game is over and its scene has played; the field then goes back to the title.</summary>
     public bool GameEnded { get; private set; }
@@ -2935,7 +2937,6 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     public bool Perceived(int x, int z) => _collision.Perceived(x, z);
     public float? FloorAt(Vector3 position) => FloorAt(ToNumeric(position));
 
-    private bool _jumpPressed;
 
     public bool Stairs(Vector3 position) => _collision.Stairs(ToNumeric(position));
 
@@ -3156,144 +3157,81 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// <summary>
     /// Once no event runs and the camera has come back to Ashley, the player has her and the gameplay camera follows.
     /// </summary>
-    private void StepControl()
+    private void StepControl() => _session.StepControl(this);
+
+    bool IFieldHost.Controlled { get => Controlled; set => Controlled = value; }
+    bool IFieldHost.Settled => Settled;
+    bool IFieldHost.HasPlayer => Player != null;
+    bool IFieldHost.HasControl => _control != null;
+    bool IFieldHost.PlayerBusy => _control?.Busy == true;
+    bool IFieldHost.CarryingCrate => _crates.Carrying;
+    bool IFieldHost.DoorActive => _door != null;
+    bool IFieldHost.LidWaiting => _afterLid != null;
+    bool IFieldHost.MenuOpen => _menu.Open;
+    bool IFieldHost.EventChainPending => _events.ChainPending;
+    bool IFieldHost.GameplayCameraInEvent => _events.GameplayCameraInEvent;
+    bool IFieldHost.BattleBusy => Battle is { Busy: true };
+    bool IFieldHost.BattleDrawn => Battle is { Drawn: true };
+    bool IFieldHost.BattleGameOver => Battle?.GameOver == true;
+    bool IFieldHost.HasGameOverEvent => _content.Has("event_evt0000");
+    bool IFieldHost.HasBattle => Battle != null;
+    Battle.BattleFighter? IFieldHost.Ashley => Battle?.Ashley;
+    System.Numerics.Vector3 IFieldHost.PlayerPosition => Player != null ? ToNumeric(Player.Position) : System.Numerics.Vector3.Zero;
+    bool IFieldHost.OddFrame => _oddFrame;
+    (int X, int Z) IFieldHost.LastTile { get => _tile; set => _tile = value; }
+    int IFieldHost.SavePoint { set => SavePoint = value; }
+    void IFieldHost.StepDoor() => StepDoor();
+    void IFieldHost.OpenGameOverLoad() { FreezeActors(true); Field!.ClearScreenPictures(); _menu.OpenLoad(); }
+    void IFieldHost.EnterPlayerControl()
     {
-        if (_door != null) { StepDoor(); return; }
-        if (!Controlled && Settled && _gameOverEvent)
-        {
-            _gameOverEvent = false;
-            // Then the LOAD screens: a game loaded from them resumes, and leaving them goes to the title.
-            // The GAME OVER picture goes as the screens come.
-            FreezeActors(true);
-            Field.ClearScreenPictures();
-            _menu.OpenLoad();
-            return;
-        }
-        if (!Controlled && Settled && Player is { } ashley)
-        {
-            Controlled = true;
-            if (!_unmapped) Visited.Add((Zone, Map));
-            _minimap.SetRooms(Document.GetValueOrDefault("minimap", default).AsGodotArray(), Visited, flag => FlagValue(flag) != 0, EnteredMarker);
-            // Presses that answered the event's text are not the player's first moves.
-            _presses.Clear();
-            ashley.Visible = true;
-            // An event's clip scripts show and hide held weapons only while it plays; in play the draw state does.
-            foreach (var actor in Actors.Values) actor.WeaponOut = null;
-            Battle?.EndSphere();
-            _control = new FieldPlayer(ashley, FloorAt, Stairs) { Set = Battle?.Drawn == true && Battle.Ashley != null ? Battle.Ashley.BattleSet : "base", Crowded = (mover, next) => Battle?.Crowded((EventActor)mover, ToGodot(next)) == true, Ceiling = CeilingAt };
-            Gameplay.Place(ToNumeric(ashley.Position));
-            if (_eventCamera) Gameplay.LookAt = ToNumeric(EventLookAt);
-        }
-        // The game over's LOAD screens run with no one in control.
-        if (!Controlled && _menu.Open) { _menu.Step(button => _presses.Contains(button)); _presses.Clear(); return; }
-        // An event in the gameplay camera keeps the camera following Ashley as play does.
-        if (_events.GameplayCameraInEvent && !Controlled && Player is { } followed)
-        {
-            Gameplay.Step(ToNumeric(followed.Position), 0, false);
-            Field.SnapCamera(Wol.Engine.World.CameraPart.Target, EventActor.RetailSpace * ToGodot(Gameplay.LookAt));
-            Field.SnapCamera(Wol.Engine.World.CameraPart.Eye, EventActor.RetailSpace * ToGodot(Gameplay.Eye));
-        }
-        if (!Controlled || Player is not { } player || _control == null) { _presses.Clear(); StepMessage(); return; }
-        StepMessage();
-        // While a lid swings open she waits.
-        if (_afterLid != null) { StepAfterLid(); _presses.Clear(); return; }
-        OfferDrops();
-        // Once the drops are offered, a reclaim due after her action.
-        if (!_menu.Open) { CheckReclaim(); if (_menu.Open) FreezeActors(true); }
-        // Triangle opens the menu, and time stands still while it is open.
-        if (_menu.Open)
-        {
-            // A page may close the menu as it steps, as well as by saying so.
-            if (!_menu.Step(button => _presses.Contains(button)) || !_menu.Open) FreezeActors(false);
-            _presses.Clear();
-            return;
-        }
-        if (StepShortcuts()) { _presses.Clear(); return; }
-        if (_presses.Contains("ps_triangle") && Battle is { Busy: false } && !_control.Busy)
-        {
-            _presses.Clear();
-            _control.Halt();
-            FreezeActors(true);
-            _menu.Show(true);
-            return;
-        }
-        // Start with the weapon sheathed is the manual's free-look, through Ashley's eyes; Start, Cross or Triangle looks back.
-        if (_lookAround)
-        {
-            if (_presses.Contains("ps_start") || _presses.Contains("ps_cross") || _presses.Contains("ps_triangle")) LookAround(player, false);
-            else
-            {
-                var look = Input.GetVector("ps_left", "ps_right", "ps_up", "ps_down");
-                _lookYaw = Mathf.PosMod(_lookYaw - look.X * 32, 4096);
-                _lookPitch = Math.Clamp(_lookPitch - look.Y * 24, -0x300, 0x300);
-            }
-            _presses.Clear();
-            return;
-        }
-        if (_presses.Contains("ps_start") && Battle is { Drawn: false, Busy: false } && !_control.Busy && !_crates.Carrying)
-        {
-            _presses.Clear();
-            _control.Halt();
-            LookAround(player, true);
-            return;
-        }
-        // Cross with the weapon sheathed acts on what is in front of Ashley.
-        if (_presses.Contains("ps_cross") && Battle is { Drawn: false, Busy: false } && !_control.Busy)
-        {
-            _presses.Remove("ps_cross"); Interact(player);
-            if (!Controlled || _events.ChainPending) { _presses.Clear(); return; }
-        }
-        if (Battle is { } battle)
-        {
-            battle.Step(_control, button => !_control.Busy && _presses.Contains(button));
-            if (battle.GameOver && !_gameOverShown)
-            {
-                _gameOverShown = true;
-                // The game-over scene (EVENT 0000) plays, then the game returns to the title.
-                if (_content.Has("event_evt0000")) { _gameOverEvent = true; StartEvent("event_evt0000"); }
-                else ShowNotice("Ashley has fallen.\n\nGame over.");
-            }
-        }
-        _jumpPressed = _presses.Contains("ps_square") && Battle is not { Busy: true };
-        _presses.Clear();
-        if (Battle is not { Busy: true } && Battle?.GameOver != true)
-        {
-            var stick = Input.GetVector("ps_left", "ps_right", "ps_up", "ps_down");
-            // Paralysis holds her.
-            var fighter = Battle?.Ashley;
-            // Slow or numbness halve the pace, else Quicken adds a quarter (BATTLE.PRG 0x80086fa8, on any of statuses 0x8810).
-            _control.Pace = fighter == null ? 1 : (fighter.Status & 0x8010) != 0 ? 0.5f : fighter.Has(FieldBattle.Quicken) ? 1.25f : 1;
-            if (fighter?.Has(FieldBattle.Paralysis) == true) stick = Vector2.Zero;
-            // Carrying a block she walks, and does not jump; the block rides on her head.
-            _control.Step(stick.Length() > 0.25f ? Gameplay.Heading(new System.Numerics.Vector2(stick.X, stick.Y)) : null, Input.IsActionPressed("ps_r2") || _crates.Carrying, _jumpPressed && !_crates.Carrying);
-            if (_crates.Carried is { } carriedCrate) ShowCrate(carriedCrate, player.Position + new Vector3(0, -460, 0));
-        }
-        int turn = (Input.IsActionPressed("ps_l1") ? 1 : 0) - (Input.IsActionPressed("ps_r1") ? 1 : 0);
-        Gameplay.Step(ToNumeric(player.Position), turn, _zoomPressed);
-        _zoomPressed = false;
-        // The timer counts two sixtieths a frame of retail's 30 Hz play.
-        if (_oddFrame) StepTimer();
-        // Conditions on where Ashley is and what is left in the room are tested every frame of play.
-        CheckConditions(0x20);
-        // Stepping onto a tile tests what the tile holds: its conditions (bit 13), then a door (bit 14).
-        var tile = ((int)Mathf.Floor(player.Position.X / 128), (int)Mathf.Floor(player.Position.Z / 128));
-        int platformLevel = PlatformUnder(player.Position) + 2;
-        long attributes = TileAttributes(tile.Item1, tile.Item2, platformLevel >= 2 ? platformLevel : 0);
-        // A tile event can require standing still (condition 9); it must still be tested after movement stops
-        // on the tile, as in room 9,11's timed lever exit.
-        if ((attributes & 1 << 13) != 0) CheckConditions(0x02);
-        if ((tile != _tile || platformLevel >= 2) && Controlled)
-        {
-            _tile = tile;
-            SavePoint = 0;
-            if (Controlled && (attributes & 1 << 16) != 0) StepOnTrap(tile);
-            if (Controlled && (attributes & 1 << 14) != 0) EnterDoor(tile, platformLevel >= 2 ? platformLevel : 0);
-        }
-        // Retail checks a pit even without a tile change, once the body falls below Y = 16.
-        // Crossing its tile in the air, or on a platform or block, does not fall (0x80074f20..0x80075184).
-        if (Controlled && (attributes & 1 << 17) != 0 && player.Position.Y > 16
-            && _mechanics.PlatformTop(ToNumeric(player.Position)) == null && _crates.CrateTop(ToNumeric(player.Position)) == null) FallInPit();
+        var ashley = Player!;
+        if (!_unmapped) Visited.Add((Zone, Map));
+        _minimap.SetRooms(Document.GetValueOrDefault("minimap", default).AsGodotArray(), Visited, flag => FlagValue(flag) != 0, EnteredMarker);
+        ashley.Visible = true;
+        foreach (var actor in Actors.Values) actor.WeaponOut = null;
+        Battle?.EndSphere();
+        _control = new FieldPlayer(ashley, FloorAt, Stairs) { Set = Battle?.Drawn == true && Battle.Ashley != null ? Battle.Ashley.BattleSet : "base", Crowded = (mover, next) => Battle?.Crowded((EventActor)mover, ToGodot(next)) == true, Ceiling = CeilingAt };
+        Gameplay.Place(ToNumeric(ashley.Position));
+        if (_eventCamera) Gameplay.LookAt = ToNumeric(EventLookAt);
     }
+    bool IFieldHost.StepMenu(Func<string, bool> pressed) => _menu.Step(pressed);
+    void IFieldHost.FreezeActors(bool frozen) => FreezeActors(frozen);
+    void IFieldHost.OpenMenu() => _menu.Show(true);
+    void IFieldHost.StepGameplayCameraInEvent()
+    {
+        Gameplay.Step(ToNumeric(Player!.Position), 0, false);
+        Field!.SnapCamera(Wol.Engine.World.CameraPart.Target, EventActor.RetailSpace * ToGodot(Gameplay.LookAt));
+        Field.SnapCamera(Wol.Engine.World.CameraPart.Eye, EventActor.RetailSpace * ToGodot(Gameplay.Eye));
+    }
+    void IFieldHost.StepMessage() => StepMessage();
+    void IFieldHost.StepAfterLid() => StepAfterLid();
+    void IFieldHost.OfferDrops() => OfferDrops();
+    void IFieldHost.CheckReclaim() => CheckReclaim();
+    bool IFieldHost.StepShortcuts() => StepShortcuts();
+    void IFieldHost.SetLookAround(bool on) => LookAround(Player!, on);
+    System.Numerics.Vector2 IFieldHost.ReadStick() { var v = Input.GetVector("ps_left", "ps_right", "ps_up", "ps_down"); return new(v.X, v.Y); }
+    bool IFieldHost.ReadWalkHeld() => Input.IsActionPressed("ps_r2");
+    int IFieldHost.ReadCameraTurn() => (Input.IsActionPressed("ps_l1") ? 1 : 0) - (Input.IsActionPressed("ps_r1") ? 1 : 0);
+    void IFieldHost.HaltPlayer() => _control?.Halt();
+    void IFieldHost.Interact() => Interact(Player!);
+    void IFieldHost.StepBattle(Func<string, bool> pressed) => Battle?.Step(_control!, pressed);
+    void IFieldHost.StartGameOverEvent() => StartEvent("event_evt0000");
+    void IFieldHost.ShowGameOverNotice() => ShowNotice("Ashley has fallen.\n\nGame over.");
+    void IFieldHost.StepPlayerLocomotion(float pace, System.Numerics.Vector2 stick, bool walk, bool jump)
+    {
+        _control!.Pace = pace;
+        _control.Step(stick.Length() > 0.25f ? Gameplay.Heading(stick) : null, walk, jump);
+        if (_crates.Carried is { } carriedCrate) ShowCrate(carriedCrate, Player!.Position + new Vector3(0, -460, 0));
+    }
+    void IFieldHost.StepGameplayCamera(int turn, bool zoomPressed) => Gameplay.Step(ToNumeric(Player!.Position), turn, zoomPressed);
+    void IFieldHost.StepTimer() => StepTimer();
+    void IFieldHost.CheckConditions(int kind) => CheckConditions(kind);
+    int IFieldHost.PlatformLevelUnderPlayer() => PlatformUnder(Player!.Position) + 2;
+    long IFieldHost.TileAttributes(int x, int z, int level) => TileAttributes(x, z, level);
+    void IFieldHost.StepOnTrap((int X, int Z) tile) => StepOnTrap(tile);
+    void IFieldHost.EnterDoor((int X, int Z) tile, int level) => EnterDoor(tile, level);
+    bool IFieldHost.HasFloorSupportUnderPlayer() => _mechanics.PlatformTop(ToNumeric(Player!.Position)) != null || _crates.CrateTop(ToNumeric(Player.Position)) != null;
+    void IFieldHost.FallInPit() => FallInPit();
 
     /// <summary>Stops or restarts every actor's animation.</summary>
     private void FreezeActors(bool frozen)
@@ -4418,8 +4356,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     /// above her feet. The stick turns the view (32 units a frame across, 24 up and down, up to 0x300 either way),
     /// and the room's first-person parts are drawn while it lasts.
     /// </summary>
-    private bool _lookAround;
-    private float _lookYaw, _lookPitch;
+    private bool _lookAround { get => _session.LookAround; set => _session.LookAround = value; }
+    private float _lookYaw { get => _session.LookYaw; set => _session.LookYaw = value; }
+    private float _lookPitch { get => _session.LookPitch; set => _session.LookPitch = value; }
     private const float EyeHeight = 160;
 
     /// <summary>Whether the view is Ashley's own.</summary>

@@ -115,16 +115,27 @@ while `gameplay/field/SaveCardStore.cs` owns portable memory-card JSON persisten
 cleared-game New Game+ save transform.
 `gameplay/field/MapScreenState.cs` owns the 30 Hz area-map screen (MENU5)
 state machine, orbit/zoom/pan, visited-room stepping, area picker and 3D view math.
-`gameplay/field/EffectSimulation.cs` owns visual-effect curve/envelope/cubic
-interpolation, 4-channel camera shake, particle physics and sprite-program bytecode.
-`gameplay/battle/BattleModels.cs`, `gameplay/battle/BattleResolver.cs` and
-`gameplay/battle/BattleTargeting.cs` own the retail BATTLE.PRG combat data model
-(`BattleGear`, `BattleLimb`, `BattleFighter`, `BattleShape`, `BattleOutcome`,
-`BattleResolution`), action resolver (hit rolls, physical/magic/healing/trap
-formulas, limb splits, gear wear/drift, status timers/settling, body collision
-and cost payment) and spatial targeting/AoE/32-step projectile line-of-fire
-raycasting over the read-only `IBattleRules` contract implemented by
-`FieldContent`, while `gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI
+`gameplay/field/EffectSimulation.cs` and `gameplay/field/EffectRuntime.cs` own
+visual-effect curve/envelope/cubic interpolation, 4-channel camera shake,
+camera look-at moves (`EffectCameraMove`), particle physics, sprite-program
+bytecode and the BATTLE.PRG effect script bytecode VM (`EffectScriptVm` over
+`IEffectScriptHost`).
+`gameplay/field/FieldInventory.cs` owns portable player items, stored items,
+spells, arts, abilities, button bindings, visited rooms, permanent stat gains,
+teleport eligibility and results-music selection, while
+`gameplay/field/FieldSession.cs` owns the top-level 30 Hz field gameplay control
+loop (event-to-control handoff, menu/shortcut/free-look/interact routing,
+battle/game-over transitions, locomotion pace, traps, doors and pits) over
+`IFieldHost`.
+`gameplay/battle/BattleModels.cs`, `gameplay/battle/BattleResolver.cs`,
+`gameplay/battle/BattleTargeting.cs` and `gameplay/battle/BattleSession.cs` own
+the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
+`BattleFighter`, `BattleShape`, `BattleOutcome`, `BattleResolution`), action
+resolver (hit rolls, physical/magic/healing/trap formulas, limb splits, gear
+wear/drift, status timers/settling, body collision and cost payment), spatial
+targeting/AoE/32-step projectile line-of-fire raycasting over `IBattleRules`,
+and the top-level 30 Hz combat phase machine (`BattleSession` over
+`IBattleHost`), while `gameplay/battle/BattleNavGrid.cs` owns the 32×32 enemy AI
 navigation map (tile attributes, pit flood-fill, crate stacks, trap/reserve
 marks, walls, bounds and flyer ceiling).
 `gameplay/battle/EnemyMind.cs` owns the BATTLE.PRG enemy AI record, AI-word
