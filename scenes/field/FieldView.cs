@@ -24,7 +24,7 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// The room event's flows run in the shared flow runtime on the retail 30 Hz event clock; this view presents their
 /// presentation commands for the event camera, actors, text boxes and fades.
 /// </summary>
-public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<EventCommand>
+public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<EventCommand>, IRoomConditionContext
 {
     /// <summary>The room the view opens in (zone, map index); New Game begins in zone 1, map 0.</summary>
     [Export] public int StartZone { get; set; } = 1;
@@ -87,6 +87,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private readonly RoomCollision _collision = new();
     private readonly RoomMechanics _mechanics = new();
     private readonly RoomCrates _crates = new();
+    private readonly RoomConditions _conditions = new();
+    private readonly PaletteTransforms _palettes = new();
     private readonly Dictionary<string, (Node3D Node, Vector3 RestPosition)> _crateNodes = new();
     private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
     private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
@@ -732,6 +734,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             ReadPlatforms();
             foreach (var platform in _mechanics.Platforms) if (platform.Off) _hiddenGroups.Add(platform.Group);
             ReadFloor();
+            ReadConditions();
             // The camera's yaw and distance carry over between rooms; its pitch and bounds are the room's.
             var bounds = document.GetValueOrDefault("camera_bounds", new GArray()).AsGodotArray();
             Gameplay.Bounds = bounds.Count == 4 ? new CameraBounds(bounds[0].AsSingle(), bounds[1].AsSingle(), bounds[2].AsSingle(), bounds[3].AsSingle()) : default;
@@ -2057,109 +2060,32 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
 
     /// <summary>
     /// A palette transform in effect: every colour of the palettes is <c>scale * original + grey * grey(original) +
-    /// offset</c> in 5-bit units over 31 (grey is (2r + 3g + b) / 6), clamped, fading from one state to the next over
-    /// event frames. No colour falls below <see cref="Floor"/>, and <see cref="Add"/> draws the surfaces added to the
-    /// screen (an actor's materialising, below).
-    /// </summary>
-    private sealed class Palette
-    {
-        public float Scale = 1, Grey;
-        public Vector3 Offset, Floor;
-        public bool Add;
-        public (float Scale, float Grey, Vector3 Offset) From, To;
-        public int Frames, Elapsed;
-        public bool Identity => Scale == 1 && Grey == 0 && Offset == Vector3.Zero && Floor == Vector3.Zero && !Add;
-    }
-
-    /// <summary>Palette transforms by what they cover: "room", or an actor's reference.</summary>
-    private readonly Dictionary<string, Palette> _palettes = new();
-
     /// <summary>The crate the attack sphere has chosen and how it is drawn.</summary>
     private string? _litCrate;
-    private readonly Palette _crateLight = new() { Scale = 0, Grey = 1 };
+    private readonly PaletteState _crateLight = new() { Scale = 0, Grey = 1 };
 
-    /// <summary>
-    /// Draws a crate as the attack sphere's chosen target, or puts the one lit back (null): its colours turn to their
-    /// grey with teal added, <paramref name="pulse"/> its strength (Episode 4, 6:01: the lit crate's red falls about
-    /// 11 of 255 and its green and blue rise about 16; the teal is added before the room's warm light, so it is set
-    /// to give that after it).
-    /// </summary>
     public void LightCrate(string? id, float pulse)
     {
-        if (_litCrate != null && _litCrate != id) ShowPalette(_litCrate, _palettes.GetValueOrDefault(_litCrate) ?? new Palette());
+        if (_litCrate != null && _litCrate != id) ShowPalette(_litCrate, _palettes.GetOrIdentity(_litCrate));
         _litCrate = id;
         if (id == null) return;
-        _crateLight.Offset = new Vector3(0, 0.17f, 0.13f) * pulse;
+        _crateLight.Offset = new System.Numerics.Vector3(0, 0.17f, 0.13f) * pulse;
         ShowPalette(id, _crateLight);
     }
 
-    /// <summary>
-    /// Starts a retail palette operation from the state now shown: 0, 10 and 14 add the change to the current colours,
-    /// 1 halves them first, 2 and 3 take their grey (3 halved), 4 and 9 add it to the original colours, 5 halves them,
-    /// 6 and 7 take their grey (7 halved), 8 and 15 restore them, 12 inverts the current colours, 13 takes three
-    /// quarters of the originals, and 11 stops a fade where it is. The fade is retail's (the executable's stepper,
-    /// 0x800483FC): 0 changes the colours at once; otherwise they move in 16 steps, one every fade / 8 frames, from 8
-    /// up, and from below 8 in steps of 2, 4 or 8 a frame (fade 4 to 7, 2 and 3, 1), so 8, 4 or 2 frames.
-    /// </summary>
-    private void TransformPalette(string target, int op, Vector3 delta, int fade)
-    {
-        fade &= 0xFF;
-        int frames = fade == 0 ? 0 : fade >= 8 ? 16 * (fade >> 3) : fade >= 4 ? 8 : fade >= 2 ? 4 : 2;
-        if (!_palettes.TryGetValue(target, out var palette)) _palettes[target] = palette = new Palette();
-        float scale = palette.Scale, grey = palette.Grey;
-        var offset = palette.Offset;
-        float offsetGrey = (2 * offset.X + 3 * offset.Y + offset.Z) / 6;
-        (float, float, Vector3) to = op switch
-        {
-            1 => (scale / 2, grey / 2, offset / 2 + delta),
-            2 => (0, scale + grey, new Vector3(offsetGrey, offsetGrey, offsetGrey) + delta),
-            3 => (0, (scale + grey) / 2, new Vector3(offsetGrey, offsetGrey, offsetGrey) / 2 + delta),
-            4 or 9 => (1, 0, delta),
-            5 => (0.5f, 0, delta),
-            6 => (0, 1, delta),
-            7 => (0, 0.5f, delta),
-            8 or 15 => (1, 0, Vector3.Zero),
-            12 => (-scale, -grey, Vector3.One - offset + delta),
-            13 => (0.75f, 0, delta),
-            _ => (scale, grey, offset + delta),
-        };
-        if (op == 11) to = (scale, grey, offset);
-        palette.From = (scale, grey, offset);
-        palette.To = to;
-        palette.Frames = op == 11 ? 0 : frames;
-        palette.Elapsed = 0;
-        if (palette.Frames == 0) (palette.Scale, palette.Grey, palette.Offset) = to;
-        ShowPalette(target, palette);
-    }
+    private void TransformPalette(string target, int op, Vector3 delta, int fade) =>
+        ShowPalette(target, _palettes.Transform(target, op, ToNumeric(delta), fade));
 
-    private void StepPalettes()
-    {
-        foreach (var (target, palette) in _palettes)
-        {
-            if (palette.Elapsed < palette.Frames)
-            {
-                float t = (float)++palette.Elapsed / palette.Frames;
-                palette.Scale = Mathf.Lerp(palette.From.Scale, palette.To.Scale, t);
-                palette.Grey = Mathf.Lerp(palette.From.Grey, palette.To.Grey, t);
-                palette.Offset = palette.From.Offset.Lerp(palette.To.Offset, t);
-            }
-            ShowPalette(target, palette);
-        }
-    }
+    private void StepPalettes() => _palettes.Step(ShowPalette);
 
-    /// <summary>
-    /// Draws a palette transform. Each covered surface takes a copy of its material's own shader with the transform
-    /// applied to the texel (in display space, as the palette holds it) before the vertex colour; the identity gives
-    /// the surface back its material.
-    /// </summary>
-    private void ShowPalette(string target, Palette palette)
+    private void ShowPalette(string target, PaletteState palette)
     {
         if (Field == null) return;
-        if (target == "sky") { Field.SetDomeTransform(new Wol.Engine.World.ColourTransform(palette.Scale, palette.Grey, palette.Offset, Vector3.Zero, false)); return; }
+        if (target == "sky") { Field.SetDomeTransform(new Wol.Engine.World.ColourTransform(palette.Scale, palette.Grey, ToGodot(palette.Offset), Vector3.Zero, false)); return; }
         var ids = new List<string>();
         foreach (var key in Field.Actors.Keys)
             if (target == "room" ? int.TryParse(key, out _) : key == target) ids.Add(key);
-        Field.SetColourTransform(ids, new Wol.Engine.World.ColourTransform(palette.Scale, palette.Grey, palette.Offset, palette.Floor, palette.Add));
+        Field.SetColourTransform(ids, new Wol.Engine.World.ColourTransform(palette.Scale, palette.Grey, ToGodot(palette.Offset), ToGodot(palette.Floor), palette.Add));
     }
 
     /// <summary>
@@ -2645,7 +2571,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         {
             var state = _materialising[actor];
             if (!actor.Node.IsInsideTree()) { _materialising.Remove(actor); continue; }
-            if (!_palettes.TryGetValue(actor.Id, out var palette)) _palettes[actor.Id] = palette = new Palette();
+            var palette = _palettes.GetOrCreate(actor.Id);
             var light = state.Tinted ? state.Light : actor.Parent != null ? actor.Parent.Light : FloorLight(actor);
             int frames = state.Frames;
             int mode = state.Mode;
@@ -2653,7 +2579,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             switch (mode)
             {
                 case 9:
-                    palette.Floor = Vector3.One;
+                    palette.Floor = System.Numerics.Vector3.One;
                     actor.Tinted = true;
                     Light(actor, new Vector3(255, 255, 255));
                     mode = 10;
@@ -2663,7 +2589,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 {
                     frames++;
                     float floor = step(31 - 2 * frames);
-                    palette.Floor = new Vector3(floor, floor, floor);
+                    palette.Floor = new System.Numerics.Vector3(floor, floor, floor);
                     var colour = new Vector3(Math.Max(light.X, 255 - 8 * frames), Math.Max(light.Y, 255 - 8 * frames), Math.Max(light.Z, 255 - 8 * frames));
                     Light(actor, colour);
                     if (floor == 0 && colour == light) mode = 11;
@@ -2671,21 +2597,21 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 }
                 case 6:
                     frames++;
-                    palette.Offset = new Vector3(step(frames), step(2 * frames), step(2 * frames));
+                    palette.Offset = new System.Numerics.Vector3(step(frames), step(2 * frames), step(2 * frames));
                     if (frames >= 15) { mode = 7; frames = 0; }
                     break;
                 case 7:
                     frames++;
                     // From here it is drawn added.
                     palette.Add = true;
-                    palette.Offset = new Vector3(step(15) - 4 * frames / 31f, step(30) - 4 * frames / 31f, step(30) - 4 * frames / 31f);
+                    palette.Offset = new System.Numerics.Vector3(step(15) - 4 * frames / 31f, step(30) - 4 * frames / 31f, step(30) - 4 * frames / 31f);
                     if (4 * frames >= 31 + 30) mode = 8;
                     break;
             }
             if (mode is 8 or 11)
             {
                 if (mode == 8) actor.Visible = false;
-                palette.Floor = palette.Offset = Vector3.Zero;
+                palette.Floor = palette.Offset = System.Numerics.Vector3.Zero;
                 palette.Add = false;
                 ShowPalette(actor.Id, palette);
                 _palettes.Remove(actor.Id);
@@ -4631,7 +4557,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         foreach (var crate in _crates.All) crateIds.Add(crate.Id);
         Field.SetFieldLight(dim ? new Color(0.25f, 0.27f, 0.53f) : Colors.White, crateIds);
         // A palette transform's stand-in shaders take the colour from their materials.
-        foreach (var (target, palette) in _palettes) ShowPalette(target, palette);
+        foreach (var (target, palette) in _palettes.All) ShowPalette(target, palette);
     }
 
     /// <summary>The open container's location number (0x40 and above), which a save from it records.</summary>
@@ -5107,83 +5033,42 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
 
     /// <summary>
-    /// Tests the room's event conditions of a trigger type while the player has control, and starts the first
-    /// event whose tests all hold: one of the room's own, or an event file. Type 0x20 is tested every frame of play,
-    /// 0x08 when an enemy falls, 0x10 when the puzzle timer runs out.
-    /// </summary>
-    private void CheckConditions(int type, (int X, int Z)? interaction = null, (string Source, string Target)? participants = null)
+    private void ReadConditions()
     {
-        if (!Controlled || _events.ChainPending || Battle?.GameOver == true) return;
+        var list = new List<RoomCondition>();
         foreach (var value in Document.GetValueOrDefault("conditions", new GArray()).AsGodotArray())
         {
             var record = value.AsGodotDictionary();
-            if ((record["types"].AsInt32() & type) == 0) continue;
-            bool holds = true;
-            foreach (var test in record["tests"].AsGodotArray())
+            var rawTests = record["tests"].AsGodotArray();
+            var tests = new RoomConditionTest[rawTests.Count];
+            for (int i = 0; i < rawTests.Count; i++)
             {
-                var entry = test.AsGodotDictionary();
-                if (Condition(entry["op"].AsInt32(), entry["bytes"].AsGodotArray(), interaction, participants) == entry["negate"].AsBool()) { holds = false; break; }
+                var entry = rawTests[i].AsGodotDictionary();
+                var rawBytes = entry["bytes"].AsGodotArray();
+                var bytes = new int[rawBytes.Count];
+                for (int j = 0; j < rawBytes.Count; j++) bytes[j] = rawBytes[j].AsInt32();
+                tests[i] = new RoomConditionTest(entry["op"].AsInt32(), bytes, entry["negate"].AsBool());
             }
-            if (!holds) continue;
-            int id = record["event"].AsInt32();
-            Play(record["local"].AsBool() ? $"event_z{Zone:d3}_m{Map:d2}_l{id}" : $"event_evt{id:d4}");
-            return;
+            list.Add(new RoomCondition(record["types"].AsInt32(), record["event"].AsInt32(), record["local"].AsBool(), tests));
         }
+        _conditions.Load(list);
     }
 
-    /// <summary>
-    /// One retail condition test on its bytes after the opcode:
-    /// <list type="bullet">
-    /// <item>1 Ashley on a tile, 2 within a tile rectangle;</item>
-    /// <item>3 a flag against a value and 15 a flag against a flag, compared by the high nibble (≤, ≥, ==, !=, &lt;, &gt;);</item>
-    /// <item>4 an actor present;</item>
-    /// <item>5 any living characters of a class (4 is hostile), and 7 an actor's hit-point percentage, either
-    /// optionally stored in a flag (which then holds);</item>
-    /// <item>9 Ashley standing still;</item>
-    /// <item>16 an actor marked by its room record.</item>
-    /// </list>
-    /// Other tests do not hold yet.
-    /// </summary>
-    private bool Condition(int op, GArray bytes, (int X, int Z)? interaction, (string Source, string Target)? participants)
+    (int X, int Z) IRoomConditionContext.AshleyTile =>
+        Player is { } a ? ((int)Mathf.Floor(a.Position.X / 128), (int)Mathf.Floor(a.Position.Z / 128)) : (-1, -1);
+    bool IRoomConditionContext.StandingStill => _control != null && !_control.Moving && Battle is not { Busy: true };
+    int IRoomConditionContext.HostileCount => Battle?.HostileCount() ?? 0;
+    string IRoomConditionContext.ResolveActor(int value) => (value & 0x1000) != 0 ? "slot:" + (value & 0x1F) : FindById(value) ?? "slot:1";
+    bool IRoomConditionContext.IsActorVisible(string id) => Actors.TryGetValue(id, out var actor) && actor.Visible;
+    int? IRoomConditionContext.HitPointPercent(string id) =>
+        Actors.ContainsKey(id) && Battle != null && Battle.Combatants.ContainsKey(id) ? Battle.HitPointPercent(id) : null;
+    bool IRoomConditionContext.IsActorMarked(string id) =>
+        Battle != null && Battle.Combatants.TryGetValue(id, out var marked) && marked.Marked;
+
+    private void CheckConditions(int type, (int X, int Z)? interaction = null, (string Source, string Target)? participants = null)
     {
-        int B(int i) => bytes[i].AsInt32();
-        int U16(int i) => B(i) | B(i + 1) << 8;
-        int FlagAt(int index) => Flags[index];
-        string Reference(int value) => (value & 0x1000) != 0 ? "slot:" + (value & 0x1F) : FindById(value) ?? "slot:1";
-        var ashleyTile = Player is { } a ? ((int)Mathf.Floor(a.Position.X / 128), (int)Mathf.Floor(a.Position.Z / 128)) : (-1, -1);
-        bool Compare(int left, int right, int how) => (how & 0xF0) switch
-        {
-            0x00 => left <= right, 0x10 => left >= right, 0x20 => left == right, 0x30 => left != right, 0x40 => left < right, 0x50 => left > right, _ => false,
-        };
-        void Store(int flag, int value) => Flags[flag] = value & 0xFF;
-        switch (op)
-        {
-            case 1: return ashleyTile == (B(0), B(1));
-            case 2: return ashleyTile.Item1 >= B(0) && ashleyTile.Item1 < B(0) + B(2) && ashleyTile.Item2 >= B(1) && ashleyTile.Item2 < B(1) + B(3);
-            case 3: return Compare(FlagAt(((B(0) & 0xF) << 6) | (B(1) >> 2)), B(2), B(0));
-            case 15: return Compare(FlagAt(((B(0) & 0xF) << 6) | (B(1) >> 2)), FlagAt(((B(1) & 3) << 8) | B(2)), B(0));
-            case 4: return Actors.ContainsKey(Reference(U16(0))) && Actors[Reference(U16(0))].Visible;
-            case 5:
-            {
-                int count = B(0) == 4 ? Battle?.HostileCount() ?? 0 : 0, flag = U16(1);
-                if (flag != 0) { Store(flag, count); return true; }
-                return count != 0;
-            }
-            case 6: return interaction == null && participants == (Reference(U16(0)), Reference(U16(2)));
-            case 7:
-            {
-                string actor = Reference(U16(0));
-                if (!Actors.ContainsKey(actor) || Battle == null || !Battle.Combatants.ContainsKey(actor)) return false;
-                int percent = Battle.HitPointPercent(actor), flag = U16(2);
-                if (flag != 0) { Store(flag, percent); return true; }
-                return percent != 0;
-            }
-            // 0x800bf258 requires the interaction-position argument, then compares its x/z bytes.
-            case 8: return interaction == (B(0), B(1));
-            case 9: return _control != null && !_control.Moving && Battle is not { Busy: true };
-            case 16: return Battle != null && Battle.Combatants.TryGetValue(Reference(U16(0)), out var marked) && marked.Marked;
-            default: return false;
-        }
+        if (!Controlled || _events.ChainPending || Battle?.GameOver == true) return;
+        if (_conditions.Evaluate(Zone, Map, type, this, interaction, participants) is { } triggered) Play(triggered);
     }
 
     /// <summary>

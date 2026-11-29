@@ -96,7 +96,9 @@ and A* pathfinding in portable `System.Numerics` coordinates.
 `gameplay/field/RoomMechanics.cs` owns scripted room geometry groups, swinging
 lids/doors and moving platforms/lifts. `gameplay/field/RoomCrates.cs` owns
 crate and magnetic block lifting, placing, repulsion, pushing, breaking,
-collapsing and stacked-crate falling.
+collapsing and stacked-crate falling. `gameplay/field/RoomConditions.cs` owns
+room event trigger evaluation over `IRoomConditionContext`, and
+`gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
