@@ -74,9 +74,15 @@ awaits the host's load acknowledgement when the event continues across it.
 
 The interpreter owns game music slots and binds music, sound and actor audio
 as typed commands, including waits for the current bar or a fade. The Godot
-host applies the audio commands. Vagrant's verified-disc sound driver retains
-its source clock, while wol-engine's `PcmStreamOutput` owns Godot's streamed
-PCM device and buffers.
+host applies the audio commands. Vagrant's verified-disc sound driver
+(`gameplay/audio/VagrantSoundDriver.cs`) runs in `Vagrant.Gameplay` against
+`WolEngine.Core`'s portable `IPs1AudioSandbox` and `IPcmAudioOutput` interfaces,
+while wol-engine's `GodotPs1AudioSandbox` and `PcmStreamOutput` own the Godot
+GDExtension and streamed PCM device.
+
+`gameplay/field/GameplayCamera.cs` owns the 30 Hz gameplay camera's octant
+turning, near/far zoom, room-bounds clamping, action views and stick heading
+in portable `System.Numerics` coordinates.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
@@ -91,7 +97,7 @@ field rule commands bind to typed `FieldCommand` records at load time;
 `FieldView` no longer parses `JsonElement` or `GDictionary` event arguments.
 
 The matching wol-engine source revision is
-`cc66d222e3d7ac17feec68340b01d4136790b19f` on `refactor/portable-flow-runtime`.
+`c63582a4c4d863796bd379facf5742ecec682700` on `refactor/portable-flow-runtime`.
 Use a locally built SDK from that revision for development. The default build
 and preview CI use the checked-in SDK, which predates the portable flow and
 field command contracts.

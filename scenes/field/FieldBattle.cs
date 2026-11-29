@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Installation;
 using Wol.Games.Vagrant.Runtime;
 
@@ -2324,7 +2325,8 @@ public sealed partial class FieldBattle
         var from = actor.Actor.Position + new Vector3(0, -GameplayCamera.LookHeight, 0);
         var to = target.Actor.Position + new Vector3(0, -GameplayCamera.LookHeight, 0);
         if (view == 1 && (to - from).Length() >= 0x1C1) view = 0;
-        _view.Gameplay.Act((from + to) / 2, view);
+        var mid = (from + to) / 2;
+        _view.Gameplay.Act(new System.Numerics.Vector3(mid.X, mid.Y, mid.Z), view);
         _onSettled = start;
         _frames = 1;
     }

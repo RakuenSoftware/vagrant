@@ -84,6 +84,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     }
     /// <summary>The field camera around Ashley once the events hand control back.</summary>
     public readonly GameplayCamera Gameplay = new();
+    private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
+    private static System.Numerics.Vector3 ToNumeric(Vector3 v) => new(v.X, v.Y, v.Z);
     /// <summary>Whether Ashley is under the player's control: no event runs and the camera is back on her.</summary>
     public bool Controlled { get; private set; }
     /// <summary>The player's actor, Ashley, in slot 0.</summary>
@@ -726,7 +728,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             ReadFloor();
             // The camera's yaw and distance carry over between rooms; its pitch and bounds are the room's.
             var bounds = document.GetValueOrDefault("camera_bounds", new GArray()).AsGodotArray();
-            Gameplay.Bounds = bounds.Count == 4 ? new Rect2(bounds[0].AsSingle(), bounds[1].AsSingle(), bounds[2].AsSingle() - bounds[0].AsSingle(), bounds[3].AsSingle() - bounds[1].AsSingle()) : new Rect2();
+            Gameplay.Bounds = bounds.Count == 4 ? new CameraBounds(bounds[0].AsSingle(), bounds[1].AsSingle(), bounds[2].AsSingle(), bounds[3].AsSingle()) : default;
             Gameplay.Pitch = GameplayCamera.DefaultPitch;
             Gameplay.Distance = Gameplay.TargetDistance;
             // Music slots outlast the room; the zone's own music replaces what its slot held.
@@ -784,9 +786,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 ashley.Apply();
                 // The room fades in on the view play has of her where she arrives, as retail's does, until an event
                 // places the camera.
-                Gameplay.Place(ashley.Position);
-                Field.CameraEye = EventActor.RetailSpace * Gameplay.Eye;
-                Field.CameraTarget = EventActor.RetailSpace * Gameplay.LookAt;
+                Gameplay.Place(ToNumeric(ashley.Position));
+                Field.CameraEye = EventActor.RetailSpace * ToGodot(Gameplay.Eye);
+                Field.CameraTarget = EventActor.RetailSpace * ToGodot(Gameplay.LookAt);
                 Field.Camera.KeepAspect = Camera3D.KeepAspectEnum.Height;
                 Field.Camera.Fov = Mathf.RadToDeg(2 * Mathf.Atan(VisibleLines / 2f / DefaultProjection));
             }
@@ -1179,7 +1181,7 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
                 if (volume > 0) PlaySound(key, volume, pan);
             },
             Camera = () => Controlled
-                ? (Gameplay.Eye, Gameplay.LookAt, Gameplay.Projection)
+                ? (ToGodot(Gameplay.Eye), ToGodot(Gameplay.LookAt), Gameplay.Projection)
                 : (EventActor.RetailSpace.AffineInverse() * Field.CameraEye, EventActor.RetailSpace.AffineInverse() * Field.CameraTarget, EventProjection),
             Sequence = id => _driver.PlaySequence(_content.EffectSequence(id)),
             SequenceEnded = () => _driver.StopSequence(),
@@ -2038,9 +2040,9 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     private void ReturnCamera(bool immediate = false)
     {
         if (Player is not { } ashley) return;
-        Gameplay.Place(ashley.Position);
-        var look = Gameplay.LookAt;
-        var eye = Gameplay.Eye;
+        Gameplay.Place(ToNumeric(ashley.Position));
+        var look = ToGodot(Gameplay.LookAt);
+        var eye = ToGodot(Gameplay.Eye);
         int frames = (int)(((eye - EventEye).Length() + (look - EventLookAt).Length()) / 40);
         Field.SetCameraAnchor("");
         // Before any event has placed the camera in this room it already stands where play puts it (the room's entry
@@ -3979,17 +3981,17 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             foreach (var actor in Actors.Values) actor.WeaponOut = null;
             Battle?.EndSphere();
             _control = new FieldPlayer(ashley, FloorAt, Stairs) { Set = Battle?.Drawn == true && Battle.Ashley != null ? Battle.Ashley.BattleSet : "base", Crowded = (mover, next) => Battle?.Crowded(mover, next) == true, Ceiling = CeilingAt };
-            Gameplay.Place(ashley.Position);
-            if (_eventCamera) Gameplay.LookAt = EventLookAt;
+            Gameplay.Place(ToNumeric(ashley.Position));
+            if (_eventCamera) Gameplay.LookAt = ToNumeric(EventLookAt);
         }
         // The game over's LOAD screens run with no one in control.
         if (!Controlled && _menu.Open) { _menu.Step(button => _presses.Contains(button)); _presses.Clear(); return; }
         // An event in the gameplay camera keeps the camera following Ashley as play does.
         if (_events.GameplayCameraInEvent && !Controlled && Player is { } followed)
         {
-            Gameplay.Step(followed.Position, 0, false);
-            Field.SnapCamera(Wol.Engine.World.CameraPart.Target, EventActor.RetailSpace * Gameplay.LookAt);
-            Field.SnapCamera(Wol.Engine.World.CameraPart.Eye, EventActor.RetailSpace * Gameplay.Eye);
+            Gameplay.Step(ToNumeric(followed.Position), 0, false);
+            Field.SnapCamera(Wol.Engine.World.CameraPart.Target, EventActor.RetailSpace * ToGodot(Gameplay.LookAt));
+            Field.SnapCamera(Wol.Engine.World.CameraPart.Eye, EventActor.RetailSpace * ToGodot(Gameplay.Eye));
         }
         if (!Controlled || Player is not { } player || _control == null) { _presses.Clear(); StepMessage(); return; }
         StepMessage();
@@ -4063,11 +4065,11 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             _control.Pace = fighter == null ? 1 : (fighter.Status & 0x8010) != 0 ? 0.5f : fighter.Has(FieldBattle.Quicken) ? 1.25f : 1;
             if (fighter?.Has(FieldBattle.Paralysis) == true) stick = Vector2.Zero;
             // Carrying a block she walks, and does not jump; the block rides on her head.
-            _control.Step(stick.Length() > 0.25f ? Gameplay.Heading(stick) : null, Input.IsActionPressed("ps_r2") || _carried != null, _jumpPressed && _carried == null);
+            _control.Step(stick.Length() > 0.25f ? Gameplay.Heading(new System.Numerics.Vector2(stick.X, stick.Y)) : null, Input.IsActionPressed("ps_r2") || _carried != null, _jumpPressed && _carried == null);
             if (_carried != null) ShowCrate(_carried, player.Position + new Vector3(0, -460, 0));
         }
         int turn = (Input.IsActionPressed("ps_l1") ? 1 : 0) - (Input.IsActionPressed("ps_r1") ? 1 : 0);
-        Gameplay.Step(player.Position, turn, _zoomPressed);
+        Gameplay.Step(ToNumeric(player.Position), turn, _zoomPressed);
         _zoomPressed = false;
         // The timer counts two sixtieths a frame of retail's 30 Hz play.
         if (_oddFrame) StepTimer();
@@ -6054,8 +6056,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
         if (Controlled)
         {
             // The gameplay projection: H 512 on the 320-pixel screen, near 64 and far 4096.
-            Field.CameraEye = EventActor.RetailSpace * Gameplay.Eye;
-            Field.CameraTarget = EventActor.RetailSpace * Gameplay.LookAt;
+            Field.CameraEye = EventActor.RetailSpace * ToGodot(Gameplay.Eye);
+            Field.CameraTarget = EventActor.RetailSpace * ToGodot(Gameplay.LookAt);
             float projection = Gameplay.Projection;
             // An effect's camera move sets the camera while it runs and leaves it where it ends (BATTLE.PRG 0x800D1B80).
             foreach (var effect in _effects)
@@ -6087,8 +6089,8 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
             {
                 Field.StopCameraPoints();
                 Field.SetCameraAnchor("");
-                Field.CameraEye = EventActor.RetailSpace * Gameplay.Eye;
-                Field.CameraTarget = EventActor.RetailSpace * Gameplay.LookAt;
+                Field.CameraEye = EventActor.RetailSpace * ToGodot(Gameplay.Eye);
+                Field.CameraTarget = EventActor.RetailSpace * ToGodot(Gameplay.LookAt);
             }
             return;
         }

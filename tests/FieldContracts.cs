@@ -4,6 +4,7 @@ using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using Godot;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Title;
 using Wol.Games.Vagrant.Runtime;
 using Wol.Games.Vagrant.Scenes.Field;
@@ -4396,7 +4397,8 @@ public partial class FieldContracts : Node
             if (!_view.Controlled || _view.Player == null) { Finish("control did not pass to the player after the prologue"); return; }
             if (CheckCombatRules() is { Length: > 0 } rules) { Finish(rules); return; }
             _start = _view.Player.Position;
-            _startEye = _view.Gameplay.Eye;
+            var eye = _view.Gameplay.Eye;
+            _startEye = new Vector3(eye.X, eye.Y, eye.Z);
             Input.ActionPress("ps_up");
         }
         if (_capture.Length != 0 && DisplayServer.GetName() != "headless" && elapsed % 20 == 0) Capture($"control_{elapsed:d3}");
@@ -4412,7 +4414,8 @@ public partial class FieldContracts : Node
                 GD.Print($"FIELD: Ashley's idle, walk and run last {string.Join(", ", new[] { 1, 13, 19 }.Select(n => clips.HasAnimation($"base_{n}") ? $"{clips.GetAnimation($"base_{n}").Length:f2} s" : "-"))}");
             GD.Print($"FIELD: control from {_start} moved {moved} (yaw {_view.Gameplay.Yaw}), eye {_startEye} -> {_view.Gameplay.Eye}");
             if (new Vector3(moved.X, 0, moved.Z).Length() < 64 || moved.Normalized().Dot(away) < 0.5f) { Finish("Ashley did not run where the stick pointed"); return; }
-            if ((_view.Gameplay.Eye - _startEye).Length() < 32) { Finish("the gameplay camera did not follow Ashley"); return; }
+            var nowEye = _view.Gameplay.Eye;
+            if ((new Vector3(nowEye.X, nowEye.Y, nowEye.Z) - _startEye).Length() < 32) { Finish("the gameplay camera did not follow Ashley"); return; }
             _startEye = new Vector3(_view.Gameplay.Yaw, 0, 0);
             Input.ActionPress("ps_l1");
         }
@@ -4569,7 +4572,7 @@ public partial class FieldContracts : Node
                     if (fighter.Hostile && !fighter.Dead)
                     {
                         ashley.Position = fighter.Actor.Position + new Vector3(160, 0, 160);
-                        _view.Gameplay.Place(ashley.Position);
+                        _view.Gameplay.Place(new System.Numerics.Vector3(ashley.Position.X, ashley.Position.Y, ashley.Position.Z));
                         break;
                     }
             var topics = _view.Content.Has("manual") ? _view.Content.Data("manual")["topics"].AsGodotArray() : new Godot.Collections.Array();
@@ -4814,7 +4817,7 @@ public partial class FieldContracts : Node
                             var spot = new Vector3((tx + dx) * 128 + 64, 0, (tz + dz) * 128 + 64);
                             if (_view.FloorAt(spot) is not { } beside || beside != floor) continue;
                             stander.Position = spot with { Y = beside };
-                            _view.Gameplay.Place(stander.Position);
+                            _view.Gameplay.Place(new System.Numerics.Vector3(stander.Position.X, stander.Position.Y, stander.Position.Z));
                             break;
                         }
                         break;
@@ -5821,7 +5824,7 @@ public partial class FieldContracts : Node
             var start = record["start"].AsGodotArray();
             var top = new Vector3(start[0].AsSingle() + (footprint[0].AsSingle() + footprint[1].AsSingle()) / 2, start[1].AsSingle() + footprint[2].AsSingle(), start[2].AsSingle() + (footprint[4].AsSingle() + footprint[5].AsSingle()) / 2);
             ashley.Position = top;
-            _view.Gameplay.Place(top);
+            _view.Gameplay.Place(new System.Numerics.Vector3(top.X, top.Y, top.Z));
             _liftFrom = top;
             _liftAt = _frame;
             GD.Print($"FIELD: Ashley boards the lift of group {record["group"]} at {top}");

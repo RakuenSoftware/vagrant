@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
-using Godot;
+using System.Numerics;
 
-namespace Wol.Games.Vagrant.Scenes.Field;
+namespace Wol.Games.Vagrant.Field;
+
+/// <summary>Room camera bounds in retail tiles (min x, min z, max x, max z).</summary>
+public readonly record struct CameraBounds(float MinX, float MinZ, float MaxX, float MaxZ)
+{
+    public bool HasSize => MaxX != MinX || MaxZ != MinZ;
+}
 
 /// <summary>
 /// The retail field camera while Ashley is under control. It orbits a look-at point 90 units above her at a fixed
@@ -14,7 +20,6 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 public sealed class GameplayCamera
 {
     public const float Near = 0x600, Far = 0x900, DefaultPitch = -0x180, LookHeight = 90;
-
     public const float DefaultProjection = 512;
 
     public float Yaw = 0x800, Pitch = DefaultPitch, Distance = Near, TargetDistance = Near;
@@ -49,15 +54,21 @@ public sealed class GameplayCamera
 
     public bool Acting => _action != null;
     /// <summary>The room's camera bounds in tiles: min x, min z, max x, max z.</summary>
-    public Rect2 Bounds;
+    public CameraBounds Bounds;
 
     private int _turning;     // 0 idle, -1 toward lower yaw (R1), 1 toward higher yaw (L1)
     private float _turnTarget, _turnSpeed, _zoomSpeed;
 
     /// <summary>The eye: the look-at plus the spherical offset. Yaw 0 puts the eye on the +z side, a negative pitch above.</summary>
-    public Vector3 Eye => LookAt + Distance * new Vector3(Mathf.Cos(Angle(Pitch)) * Mathf.Sin(Angle(Yaw)), Mathf.Sin(Angle(Pitch)), Mathf.Cos(Angle(Pitch)) * Mathf.Cos(Angle(Yaw)));
+    public Vector3 Eye => LookAt + Distance * new Vector3(MathF.Cos(Angle(Pitch)) * MathF.Sin(Angle(Yaw)), MathF.Sin(Angle(Pitch)), MathF.Cos(Angle(Pitch)) * MathF.Cos(Angle(Yaw)));
 
-    private static float Angle(float units) => units * Mathf.Tau / 4096f;
+    private static float Angle(float units) => units * MathF.Tau / 4096f;
+
+    private static float PosMod(float value, float divisor)
+    {
+        float result = value % divisor;
+        return result < 0 ? result + divisor : result;
+    }
 
     /// <summary>Where the look-at wants to be for Ashley at <paramref name="ashley"/>: above her, inside the bounds.</summary>
     public Vector3 Target(Vector3 ashley, float distance)
@@ -67,10 +78,10 @@ public sealed class GameplayCamera
         float margin = distance * 360 / 2304;
         float Clamp(float value, float min, float max) =>
             max - min < margin * 2 ? (min + max) / 2 : Math.Clamp(value, min + margin, max - margin);
-        if (Bounds.Size != Vector2.Zero)
+        if (Bounds.HasSize)
         {
-            target.X = MathF.Truncate(Clamp(target.X, Bounds.Position.X * 128, Bounds.End.X * 128));
-            target.Z = MathF.Truncate(Clamp(target.Z, Bounds.Position.Y * 128, Bounds.End.Y * 128));
+            target.X = MathF.Truncate(Clamp(target.X, Bounds.MinX * 128, Bounds.MaxX * 128));
+            target.Z = MathF.Truncate(Clamp(target.Z, Bounds.MinZ * 128, Bounds.MaxZ * 128));
         }
         return target;
     }
@@ -95,7 +106,8 @@ public sealed class GameplayCamera
         if (_action is { } action)
         {
             var offset = action.Look - LookAt;
-            LookAt = offset.Length() <= 40 ? action.Look : LookAt + offset.Normalized() * 40;
+            float length = offset.Length();
+            LookAt = length <= 40 ? action.Look : LookAt + offset / length * 40;
             if (action.View == 1)
             {
                 Projection = Math.Min(768, Projection + 64);
@@ -148,7 +160,7 @@ public sealed class GameplayCamera
         _turnSpeed = remaining <= 120 ? Math.Max(8, _turnSpeed - 8) : Math.Min(40, _turnSpeed + 8);
         if (remaining <= _turnSpeed)
         {
-            Yaw = Mathf.PosMod(_turnTarget, 4096);
+            Yaw = PosMod(_turnTarget, 4096);
             _turning = 0;
             _turnSpeed = 0;
             return;
@@ -164,7 +176,7 @@ public sealed class GameplayCamera
     }
 
     private static float NextOctant(float yaw, int direction) =>
-        direction > 0 ? Mathf.Floor(yaw / 512 + 1) * 512 : Mathf.Ceil(yaw / 512 - 1) * 512;
+        direction > 0 ? MathF.Floor(yaw / 512 + 1) * 512 : MathF.Ceiling(yaw / 512 - 1) * 512;
 
     /// <summary>Distance eases toward its target: speed rises by 16 a frame to 64, and within 160 units falls to 16.</summary>
     private void StepZoom()
@@ -176,8 +188,8 @@ public sealed class GameplayCamera
     }
 
     /// <summary>
-    /// The retail facing the stick points in (x right, y down as Godot reports it), relative to the camera: up faces
+    /// The retail facing the stick points in (x right, y down), relative to the camera: up faces
     /// away from the eye, which is the camera's yaw, and right is a quarter turn on.
     /// </summary>
-    public float Heading(Vector2 stick) => Mathf.PosMod(Yaw + Mathf.Atan2(stick.X, -stick.Y) * 4096 / Mathf.Tau, 4096);
+    public float Heading(Vector2 stick) => PosMod(Yaw + MathF.Atan2(stick.X, -stick.Y) * 4096 / MathF.Tau, 4096);
 }
