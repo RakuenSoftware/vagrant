@@ -850,4 +850,138 @@ public sealed class EnemyMind
         int free = Direction, side = f1 ? 1 : -1;
         return StartDetour(mode, () => DetourOne(free, side, isFree, roll, () => look(8, 1))) ? Detoured() : -1;
     }
+
+    private static readonly int[] JumpHoldFrames = { 5, 5, 5, 10, 12, 12 }, JumpLifts = { 63, 63, 63, 30, 42, 42 };
+    private static readonly int[] JumpCrouchEnds = { 44, 48, 53, 0, 35, 32, 92 }, JumpTops = { 49, 49, 54, 0, 36, 33, 92 };
+    private static readonly int[] JumpFalls = { 45, 50, 55, 0, 38, 34, 92 }, JumpLandings = { 46, 51, 56, 0, 31, 36, 93 };
+
+    /// <summary>
+    /// Computes the fixed-point jump arc to <see cref="LeapTile"/> (BATTLE.PRG 0x800a208c).
+    /// Returns (Launched, CryOut, NewFacing).
+    /// </summary>
+    public (bool Launched, bool CryOut, float Facing) LaunchJump(
+        int speed,
+        int facing,
+        int actorIndex,
+        Vector3 position,
+        float currentFacing,
+        int targetFloorY)
+    {
+        if (Jump != 0) return (false, false, currentFacing);
+        int quick = SpeedB > SpeedA ? SpeedB : 255;
+        JumpWait = speed >= quick ? 2 : 6;
+        if (speed < 18) speed = 18;
+        int x = (short)(int)MathF.Round(position.X), y = (short)(int)MathF.Round(position.Y), z = (short)(int)MathF.Round(position.Z);
+        int tx = LeapTile.X * 128 + 64, tz = LeapTile.Z * 128 + 64, ty = targetFloorY;
+        (JumpX, JumpZ) = (tx, tz);
+        int dx = tx - x, dz = tz - z, dy = ty - y, t0 = Math.Max(Math.Abs(dx), Math.Abs(dz)) / speed;
+        const int g = 6;
+        int frames, vx, vy, vz;
+        bool cry = false;
+        if (dy > 0)
+        {
+            int hold = JumpHoldFrames[2];
+            dy += JumpLifts[2];
+            int vel = 0, fall = 0;
+            frames = 0;
+            if (dy > 0) do { vel += g; fall += vel >> 1; frames++; } while (fall < dy);
+            frames += hold;
+            if (frames < t0) { hold = hold + 1 + ((t0 - frames) >> 1); frames = t0; }
+            (vx, vz, vy) = (dx / frames, dz / frames, -(hold + 1) * g / 2);
+        }
+        else
+        {
+            cry = actorIndex != 0 && position.Y < 3000;
+            int k = dy >= -64 ? 1 : 0, hold = JumpHoldFrames[k], h = dy - JumpLifts[k];
+            while (true)
+            {
+                int vel = 0, rise = 0;
+                frames = 0;
+                if (h < 0) do { vel += g; rise -= vel >> 1; frames++; } while (h < rise);
+                frames += hold;
+                (vx, vz, vy) = (dx / frames, dz / frames, -vel / 2);
+                if (Math.Abs(vx) <= speed && Math.Abs(vz) <= speed) break;
+                hold++;
+                h -= (hold + 1) * g / 2;
+            }
+        }
+        JumpStep = (vx, vy, vz);
+        JumpFrames = frames;
+        JumpMode = 2;
+        Jump = 2;
+        float nextFacing = AimTurn(currentFacing, WrapAngle((facing & 0xFFF) - ((int)MathF.Round(currentFacing) & 0xFFF)), -1, 8);
+        return (true, cry, nextFacing);
+    }
+
+    /// <summary>Advances an active jump by one frame (BATTLE.PRG 0x800ac690).</summary>
+    public Vector3 StepJump(
+        int actorIndex,
+        int girth,
+        Vector3 position,
+        Func<int, int, float> ceilingAt,
+        Func<int, int, int, int?> platformLandingAt,
+        Func<int, int, int, int> airFloor,
+        Action<int, int> setPose,
+        Action<(int X, int Z), bool> reserve,
+        (int X, int Z) currentTile)
+    {
+        int set = Airborne ? 5 : JumpSet;
+        switch (Jump)
+        {
+            case 2:
+                if (JumpWait > 0)
+                {
+                    JumpWait--;
+                    if (JumpWait < 2) { setPose(JumpCrouchEnds[set], 8); JumpWait = 0; }
+                    return position;
+                }
+                Jump = 3;
+                return position;
+            case 3:
+            {
+                int x = (short)(int)MathF.Round(position.X), y = (short)(int)MathF.Round(position.Y), z = (short)(int)MathF.Round(position.Z);
+                var (vx, vy, vz) = JumpStep;
+                vy += 3;
+                if (vy < 0 && y + vy - 192 < ceilingAt(x, z))
+                {
+                    vy = -vy;
+                    if (actorIndex != 0) { vx = vz = 0; JumpMode = 0; reserve(LeapTile, false); }
+                }
+                if (vy > 9) setPose(JumpFalls[set], 8);
+                else if (vy >= -9) setPose(JumpTops[set], 16);
+                JumpStep = (vx, vy, vz);
+                int? onto = null;
+                if (JumpMode == 2)
+                {
+                    --JumpFrames;
+                    if (vy >= 0) onto = platformLandingAt(x + vx, y + vy, z + vz);
+                    if (onto != null) { Raised = true; reserve(LeapTile, false); }
+                }
+                bool look = onto != null || (JumpMode == 2 ? JumpFrames <= 0 && vy >= 0 : vy >= 0);
+                if (!look) return new Vector3((short)(x + vx), (short)(y + vy), (short)(z + vz));
+                if (JumpMode == 2)
+                {
+                    if (vx > 0 && JumpX < x + vx || vx < 0 && x + vx < JumpX) vx = 0;
+                    if (vz > 0 && JumpZ < z + vz || vz < 0 && z + vz < JumpZ) vz = 0;
+                    JumpStep = (vx, vy, vz);
+                }
+                int floor = onto ?? airFloor(x + vx, y, z + vz);
+                if (y + vy < floor) return new Vector3((short)(x + vx), (short)(y + vy), (short)(z + vz));
+                JumpMode = 0;
+                setPose(JumpLandings[set], 8);
+                Airborne = false;
+                JumpWait = (girth >= 128 ? 16 : 8) - 1;
+                Jump = 4;
+                return new Vector3((short)(x + vx), floor, (short)(z + vz));
+            }
+            case 4:
+                if (--JumpWait > 0) return position;
+                setPose(1, 8);
+                reserve(currentTile, false);
+                Jump = 0;
+                Settled = true;
+                return position;
+        }
+        return position;
+    }
 }

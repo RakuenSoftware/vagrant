@@ -127,6 +127,21 @@ internal static class EnemyMindAndTextContracts
         if (!unsticking || stuck.Order != EnemyOrder.Path || stuck.Goal != (2, 3))
             throw new InvalidOperationException("StepUnstick did not step onto walkable neighbour.");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick) and EnemyPlanEntry without Godot");
+        // StepTwist + LaunchJump/StepJump full crouch -> air -> land -> recover arc.
+        var jumper2 = new EnemyMind { Twists = true, LeapTile = (1, 0), SpeedA = 16, SpeedB = 24 };
+        jumper2.SetTwist(0, 0, 200, 50);
+        var (upd, yaw) = jumper2.StepTwist(0, 0f);
+        if (!upd || yaw != 50) throw new InvalidOperationException($"StepTwist expected (true, 50), got ({upd}, {yaw}).");
+
+        var pos = new Vector3(64, 0, 64);
+        var (launched, cry, _) = jumper2.LaunchJump(20, 0, 1, pos, 0f, 0);
+        if (!launched || !cry || jumper2.Jump != 2)
+            throw new InvalidOperationException("LaunchJump did not start crouch phase with cry.");
+        for (int i = 0; i < 60 && jumper2.Jump != 0; i++)
+            pos = jumper2.StepJump(1, 63, pos, (_, _) => -1000f, (_, _, _) => null, (_, _, _) => 0, (_, _) => { }, (_, _) => { }, (1, 0));
+        if (jumper2.Jump != 0 || !jumper2.Settled || pos.Y != 0)
+            throw new InvalidOperationException($"StepJump did not complete landing/recovery: Jump={jumper2.Jump}, Settled={jumper2.Settled}, Pos={pos}.");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick/jump) and EnemyPlanEntry without Godot");
     }
 }

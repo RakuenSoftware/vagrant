@@ -1128,149 +1128,40 @@ public sealed partial class FieldBattle
     // the kind of jump (a drop 2, a small rise or level 1, a big rise 0; a floating body's 5, 4, 3); and the jump's
     // animations by its set (0x800e92e8 the crouch's end, 0x800e92f0 near the top, 0x800e92f8 falling, 0x800e9300 the
     // landing).
-    private static readonly int[] HoldFrames = { 5, 5, 5, 10, 12, 12 }, Lifts = { 63, 63, 63, 30, 42, 42 };
-    private static readonly int[] CrouchEnds = { 44, 48, 53, 0, 35, 32, 92 }, Tops = { 49, 49, 54, 0, 36, 33, 92 }, Falls = { 45, 50, 55, 0, 38, 34, 92 }, Landings = { 46, 51, 56, 0, 31, 36, 93 };
-
-    /// <summary>
-    /// Launches a jump to the tile it is bound for (BATTLE.PRG 0x800a208c): it crouches 2 frames when its speed is its
-    /// run's (the second profile's when faster than the first) or more, else 6; its speed is at least 18; the point is
-    /// the tile's centre at its floor (<see cref="JumpFloor"/>). Dropping, the arc's frames are those gravity (6 a frame,
-    /// halved into the fall) takes to cover the drop and the lift, plus those held, no fewer than its speed across
-    /// needs (the hold growing by half the lack); rising or level, those of the climb to the lift above the higher end,
-    /// plus those held, growing the hold until the step across is within its speed (and it cries out, its sound 12).
-    /// Each frame's step across is the distance over the frames, truncated. It plays 47 (blend 4) and turns to face the
-    /// centre at 8 frames a turn.
-    /// </summary>
     private void Launch(Combatant enemy, int speed, int facing)
     {
         var m = enemy.Mind!;
         var actor = enemy.Actor;
-        if (m.Jump != 0) return;
-        int quick = m.SpeedB > m.SpeedA ? m.SpeedB : 255;
-        m.JumpWait = speed >= quick ? 2 : 6;
-        if (speed < 18) speed = 18;
-        int x = (short)(int)MathF.Round(actor.Position.X), y = (short)(int)MathF.Round(actor.Position.Y), z = (short)(int)MathF.Round(actor.Position.Z);
-        int tx = m.LeapTile.X * 128 + 64, tz = m.LeapTile.Z * 128 + 64, ty = JumpFloor(tx, tz);
-        (m.JumpX, m.JumpZ) = (tx, tz);
-        int dx = tx - x, dz = tz - z, dy = ty - y, t0 = Math.Max(Math.Abs(dx), Math.Abs(dz)) / speed;
-        const int g = 6;
-        int frames, vx, vy, vz;
-        if (dy > 0)
-        {
-            int hold = HoldFrames[2];
-            dy += Lifts[2];
-            int vel = 0, fall = 0;
-            frames = 0;
-            if (dy > 0) do { vel += g; fall += vel >> 1; frames++; } while (fall < dy);
-            frames += hold;
-            if (frames < t0) { hold = hold + 1 + ((t0 - frames) >> 1); frames = t0; }
-            (vx, vz, vy) = (dx / frames, dz / frames, -(hold + 1) * g / 2);
-        }
-        else
-        {
-            if (enemy.Index != 0 && actor.Position.Y < 3000) _view.PlayActorSound(actor, $"c{actor.Character:X2}_12_p128");
-            int k = dy >= -64 ? 1 : 0, hold = HoldFrames[k], h = dy - Lifts[k];
-            while (true)
-            {
-                int vel = 0, rise = 0;
-                frames = 0;
-                if (h < 0) do { vel += g; rise -= vel >> 1; frames++; } while (h < rise);
-                frames += hold;
-                (vx, vz, vy) = (dx / frames, dz / frames, -vel / 2);
-                if (Math.Abs(vx) <= speed && Math.Abs(vz) <= speed) break;
-                hold++;
-                h -= (hold + 1) * g / 2;
-            }
-        }
-        m.JumpStep = (vx, vy, vz);
-        m.JumpFrames = frames;
-        m.JumpMode = 2;
+        int tx = m.LeapTile.X * 128 + 64, tz = m.LeapTile.Z * 128 + 64;
+        var (launched, cry, nextFacing) = m.LaunchJump(speed, facing, enemy.Index, ToNumerics(actor.Position), actor.Facing, JumpFloor(tx, tz));
+        if (!launched) return;
+        if (cry) _view.PlayActorSound(actor, $"c{actor.Character:X2}_12_p128");
         Pose(enemy, 47, 4);
-        m.Jump = 2;
-        AimTurn(enemy, Wrap((facing & 0xFFF) - ((int)MathF.Round(actor.Facing) & 0xFFF)), -1, 8);
+        actor.Facing = nextFacing;
     }
 
-    /// <summary>
-    /// A frame of a jump (BATTLE.PRG 0x800ac690). Crouching, its frames run down and at the last but one it plays the
-    /// crouch's end (blend 8); the next frame it is in the air. In the air, gravity adds 3 to its fall first; rising
-    /// into the ceiling (192 above it) it bounces down, and stops across and lets its tile go; it plays the falling
-    /// animation (blend 8) once falling faster than 9, or the top's (blend 16) between 9 either way; it does not look
-    /// for the floor while rising or before its frames are out, and then each frame keeps short of the centre across
-    /// and lands where the next step would meet the floor (<see cref="AirFloor"/>): on it there, as far across as it
-    /// came, playing the landing (blend 8), grounded. Recovering, it waits out the landing's blend (7 frames, 15 for a
-    /// body 128 or more wide), then idles (blend 8), lets the tile it stands on go and is done.
-    /// </summary>
     private void StepJump(Combatant enemy)
     {
-        var m = enemy.Mind!;
         var actor = enemy.Actor;
-        // The animation set (0x800ac690): 5 aloft (a flyer's leap), else the jump's own.
-        int set = m.Airborne ? 5 : m.JumpSet;
-        switch (m.Jump)
+        int under = _view.PlatformUnder(actor.Position);
+        int? PlatformLanding(int nx, int ny, int nz)
         {
-            case 2:
-                if (m.JumpWait > 0)
-                {
-                    m.JumpWait--;
-                    if (m.JumpWait < 2) { Pose(enemy, CrouchEnds[set], 8); m.JumpWait = 0; }
-                    return;
-                }
-                m.Jump = 3;
-                return;
-            case 3:
+            for (int i = _view.PlatformCount - 1; i >= 0; i--)
             {
-                int x = (short)(int)MathF.Round(actor.Position.X), y = (short)(int)MathF.Round(actor.Position.Y), z = (short)(int)MathF.Round(actor.Position.Z);
-                var (vx, vy, vz) = m.JumpStep;
-                vy += 3;
-                if (vy < 0 && y + vy - 192 < _view.CeilingAt(x, z))
-                {
-                    vy = -vy;
-                    if (enemy.Index != 0) { vx = vz = 0; m.JumpMode = 0; Reserve(m.LeapTile, false); }
-                }
-                if (vy > 9) Pose(enemy, Falls[set], 8);
-                else if (vy >= -9) Pose(enemy, Tops[set], 16);
-                m.JumpStep = (vx, vy, vz);
-                int? onto = null;
-                if (m.JumpMode == 2)
-                {
-                    --m.JumpFrames;
-                    // Coming down onto a platform it is not on (0x800a9378's second way, 128 below to just under it):
-                    // it lands on its top, and is marked as landed there (0x800e6764), its tile let go.
-                    int nx = x + vx, ny = y + vy, nz = z + vz, under = _view.PlatformUnder(actor.Position);
-                    for (int i = _view.PlatformCount - 1; i >= 0 && vy >= 0 && onto == null; i--)
-                    {
-                        if (i == under || _view.PlatformState(i) is not { Off: false } platform) continue;
-                        int ex = (int)platform.Now.X, ez = (int)platform.Now.Z, top = (int)platform.Now.Y;
-                        if (ex - 64 <= nx && nx < ex + 64 && ez - 64 <= nz && nz < ez + 64 && ny - 128 <= top && top < ny) onto = top;
-                    }
-                    if (onto != null) { m.Raised = true; Reserve(m.LeapTile, false); }
-                }
-                bool look = onto != null || (m.JumpMode switch { 2 => m.JumpFrames <= 0 && vy >= 0, _ => vy >= 0 });
-                if (!look) { actor.Position = new Vector3((short)(x + vx), (short)(y + vy), (short)(z + vz)); return; }
-                if (m.JumpMode == 2)
-                {
-                    if (vx > 0 && m.JumpX < x + vx || vx < 0 && x + vx < m.JumpX) vx = 0;
-                    if (vz > 0 && m.JumpZ < z + vz || vz < 0 && z + vz < m.JumpZ) vz = 0;
-                    m.JumpStep = (vx, vy, vz);
-                }
-                int floor = onto ?? AirFloor(x + vx, y, z + vz);
-                if (y + vy < floor) { actor.Position = new Vector3((short)(x + vx), (short)(y + vy), (short)(z + vz)); return; }
-                actor.Position = new Vector3((short)(x + vx), floor, (short)(z + vz));
-                m.JumpMode = 0;
-                Pose(enemy, Landings[set], 8);
-                m.Airborne = false;
-                m.JumpWait = (enemy.Girth >= 128 ? 16 : 8) - 1;
-                m.Jump = 4;
-                return;
+                if (i == under || _view.PlatformState(i) is not { Off: false } platform) continue;
+                int ex = (int)platform.Now.X, ez = (int)platform.Now.Z, top = (int)platform.Now.Y;
+                if (ex - 64 <= nx && nx < ex + 64 && ez - 64 <= nz && nz < ez + 64 && ny - 128 <= top && top < ny) return top;
             }
-            case 4:
-                if (--m.JumpWait > 0) return;
-                Pose(enemy, 1, 8);
-                Reserve(TileOf(enemy), false);
-                m.Jump = 0;
-                m.Settled = true;
-                return;
+            return null;
         }
+        actor.Position = ToGodot(enemy.Mind!.StepJump(
+            enemy.Index, enemy.Girth, ToNumerics(actor.Position),
+            (x, z) => _view.CeilingAt(x, z),
+            PlatformLanding,
+            AirFloor,
+            (num, blend) => Pose(enemy, num, blend),
+            Reserve,
+            TileOf(enemy)));
     }
 
     /// <summary>A warp (command 13, actor code 23, 0x800df4ec and 0x800a29e8): it fades out (19 then 20) to reappear on the tile, taking it until it lands.</summary>
