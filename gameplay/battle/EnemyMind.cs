@@ -581,4 +581,135 @@ public sealed class EnemyMind
         Detour = w;
         return -1;
     }
+
+    /// <summary>Sets the movement mode (BATTLE.PRG 0x800db4ac), resetting mode-specific latches and look-around.</summary>
+    public void SetMode(int mode)
+    {
+        if (mode == Mode) return;
+        if (mode == 1)
+        {
+            Searching = false;
+            ChaseTarget = 0;
+            SearchTimer = 0;
+            FaceLatch = false;
+            Band = 0;
+        }
+        if (mode == 6) { TurnLatch = false; TurnGoal = (-1, -1); }
+        Mode = mode;
+        Looks[mode] = (0, 0);
+    }
+
+    /// <summary>Looks about (BATTLE.PRG 0x800e4180): returns true while still looking.</summary>
+    public bool LookAround(int chance, int kind, int slot, Func<int, int> roll)
+    {
+        var (ticks, held) = Looks[slot];
+        if (ticks == 0)
+        {
+            if (kind == 3 || chance < roll(128)) return false;
+            ticks = kind switch { 0 => 20, 1 => 70, 2 => 24, _ => 1 };
+            held = kind;
+        }
+        Looks[slot] = (ticks - 1, held);
+        if (kind is not (1 or 2)) return false;
+        Glance = kind == 2 ? ticks < 11 ? 0 : 1280 : ticks >= 53 ? 800 : ticks >= 18 ? -800 : 0;
+        Order = EnemyOrder.Stand;
+        Command = EnemyBodyCommand.Stand;
+        return ticks >= 2;
+    }
+
+    /// <summary>Updates the wander stall timer (60 frames while still on one tile).</summary>
+    public void StepStall()
+    {
+        if (!Still) Stall = 60;
+        else if (Stall != 0) Stall--;
+    }
+
+    /// <summary>One step of the wander random walk (BATTLE.PRG 0x800e1bb8): -1 none, 0 continuing, 1 finished.</summary>
+    public int RandomWalk((int X, int Z) from, int radius, Func<(int X, int Z), bool> walkable, Func<int, int> roll)
+    {
+        if (radius == 0) return -1;
+        if (WalkSteps == 0) WalkTile = from;
+        var free = new System.Collections.Generic.List<int>();
+        for (int d = 0; d < 8; d += 2)
+            if (walkable(BattleNavGrid.Step(WalkTile, d))) free.Add(d);
+        if (free.Count == 0) return -1;
+        int k = roll(4096) % free.Count;
+        if ((short)WanderHeading > 0 && free[k] == ((WanderHeading + 4) & 7)) k = roll(4096) % free.Count;
+        WalkTile = BattleNavGrid.Step(WalkTile, free[k]);
+        WalkSteps++;
+        WanderHeading = free[k];
+        return radius < WalkSteps ? 1 : 0;
+    }
+
+    /// <summary>Advances the patrol route state machine (BATTLE.PRG 0x800db5fc / 0x800e23ac); returns true if facing in place.</summary>
+    public bool StepPatrol(int[] route, Func<int, int> roll)
+    {
+        static (int X, int Z) Point(int word) => (word & 31, word >> 5 & 31);
+        if (Mode != 5)
+        {
+            int least = int.MaxValue;
+            for (int i = 0; i < route.Length; i++)
+            {
+                if ((route[i] & 0x8000) == 0) continue;
+                var p = Point(route[i]);
+                int d = Math.Abs(p.X - Tile.X) + Math.Abs(p.Z - Tile.Z);
+                if (d < least) { least = d; PatrolPoint = i; }
+            }
+            PatrolTimer = 0;
+        }
+        SetMode(5);
+        if (!Array.Exists(route, word => (word & 0x8000) != 0) || PatrolPoint >= route.Length) return true;
+        bool advance = Point(route[PatrolPoint]) == Tile;
+        if (!advance)
+        {
+            if (PatrolTimer != 0) PatrolTimer--;
+            if (roll(1 << PatrolTurns) == 0 && PatrolTimer == 0) { PatrolStep = -PatrolStep; advance = true; }
+        }
+        if (advance)
+        {
+            do PatrolPoint = (PatrolPoint + PatrolStep + 8) & 7;
+            while ((route[PatrolPoint] & 0x8000) == 0);
+            PatrolTimer = 10;
+        }
+        Goal = Point(route[PatrolPoint]);
+        if (Goal == Tile) return true;
+        Order = EnemyOrder.Path;
+        return false;
+    }
+
+    /// <summary>Steps off a remembered failure/stuck tile (BATTLE.PRG 0x800db0bc); returns true if handling unstick.</summary>
+    public bool StepUnstick(
+        bool blockedByFinalForm,
+        float currentFacing,
+        Func<(int X, int Z), float> facingTowardTile,
+        Func<(int X, int Z), bool> walkable,
+        Func<int, int> roll)
+    {
+        if (blockedByFinalForm) return false;
+        if (Memory != Tile) { Unstick = 0; return false; }
+        CrossesZones = true;
+        if (Unstick == 0)
+        {
+            int o = ((int)facingTowardTile(Goal) >> 9) & 7, o2 = (o + 2) & 7;
+            int facing = (int)currentFacing & 0xFFF;
+            int q = 2 * (((facing >> 10) + ((facing & 0x3FF) > 512 ? 1 : 0)) & 3);
+            (UnstickDirections[0], UnstickDirections[1]) = q == o ? (o, o2) : (o2, o);
+            (UnstickDirections[2], UnstickDirections[3]) = roll(2) != 0 ? ((o + 4) & 7, (o2 + 4) & 7) : ((o2 + 4) & 7, (o + 4) & 7);
+            for (int i = 0; i < 4; i++)
+                if (walkable(BattleNavGrid.Step(Tile, UnstickDirections[i]))) { Unstick = i; break; }
+            Unstick++;
+        }
+        if (Unstick >= 5)
+        {
+            Memory = null;
+            Stuck = false;
+            Unstick = 0;
+            return false;
+        }
+        Goal = BattleNavGrid.Step(Tile, UnstickDirections[Unstick - 1]);
+        FaceTarget = UnstickFace;
+        if (walkable(Goal)) Order = EnemyOrder.Path;
+        else Unstick++;
+        return true;
+    }
 }

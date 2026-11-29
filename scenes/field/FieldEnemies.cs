@@ -834,22 +834,7 @@ public sealed partial class FieldBattle
     /// Sets the movement mode (BATTLE.PRG 0x800db4ac): changing it resets that mode's state (the chase's latches, the
     /// mode-6 turn) and its look-around.
     /// </summary>
-    private static void SetMode(Combatant c, int mode)
-    {
-        var m = c.Mind!;
-        if (mode == m.Mode) return;
-        if (mode == 1)
-        {
-            m.Searching = false;
-            m.ChaseTarget = 0;
-            m.SearchTimer = 0;
-            m.FaceLatch = false;
-            m.Band = 0;
-        }
-        if (mode == 6) { m.TurnLatch = false; m.TurnGoal = (-1, -1); }
-        m.Mode = mode;
-        m.Looks[mode] = (0, 0);
-    }
+    private static void SetMode(Combatant c, int mode) => c.Mind!.SetMode(mode);
 
     /// <summary>
     /// Chases a target to a stop distance (BATTLE.PRG 0x800db370 and 0x800e24ec). Seeing it, its range band moves with
@@ -1083,25 +1068,7 @@ public sealed partial class FieldBattle
     /// while its head turns (command 16, at 64 a frame, held by the body as it stands, <see cref="Perform"/>): kind 1 800 to its left for 17 frames, 800
     /// to its right for 35, then ahead; kind 2 1280 for 13 frames (no more than 800 shows), then ahead.
     /// </summary>
-    private bool LookAround(Combatant c, int chance, int kind, int slot)
-    {
-        var m = c.Mind!;
-        var (ticks, held) = m.Looks[slot];
-        if (ticks == 0)
-        {
-            if (kind == 3 || chance < Roll(128)) return false;
-            ticks = new[] { 20, 70, 24, 1 }[kind];
-            held = kind;
-        }
-        m.Looks[slot] = (ticks - 1, held);
-        // The glance is by the kind asked for now (retail's switch on its argument): a call of another kind only counts.
-        if (kind is not (1 or 2)) return false;
-        // Its upper body turns (command 16): a glance back of 1280 for its first 13 frames, or right, left, then ahead.
-        m.Glance = kind == 2 ? ticks < 11 ? 0 : 1280 : ticks >= 53 ? 800 : ticks >= 18 ? -800 : 0;
-        m.Order = Order.Stand;
-        m.Command = Body.Stand;
-        return ticks >= 2;
-    }
+    private bool LookAround(Combatant c, int chance, int kind, int slot) => c.Mind!.LookAround(chance, kind, slot, Roll);
 
     /// <summary>
     /// Flees (BATTLE.PRG 0x800db61c, mode 4): from the average of the foes it is aware of (or, for 90 frames after it
@@ -1235,114 +1202,25 @@ public sealed partial class FieldBattle
     }
 
     /// <summary>The wander's stall timer: 60 frames, run down while it stays on one tile.</summary>
-    private static void Stalled(Mind m)
-    {
-        if (!m.Still) m.Stall = 60;
-        else if (m.Stall != 0) m.Stall--;
-    }
+    private static void Stalled(Mind m) => m.StepStall();
 
-    /// <summary>
-    /// A step of the wander's random walk (BATTLE.PRG 0x800e1bb8): from the tile (or where it got to) to a free cardinal
-    /// neighbour, at random, once more at random if that turns straight back; -1 with none, 1 once past the radius.
-    /// </summary>
-    private int RandomWalk(Combatant c, (int X, int Z) from, int radius)
-    {
-        var m = c.Mind!;
-        if (radius == 0) return -1;
-        if (m.WalkSteps == 0) m.WalkTile = from;
-        var free = new List<int>();
-        for (int d = 0; d < 8; d += 2) if (Walkable(c, Step(m.WalkTile, d))) free.Add(d);
-        if (free.Count == 0) return -1;
-        int k = Roll(4096) % free.Count;
-        if ((short)m.WanderHeading > 0 && free[k] == ((m.WanderHeading + 4) & 7)) k = Roll(4096) % free.Count;
-        m.WalkTile = Step(m.WalkTile, free[k]);
-        m.WalkSteps++;
-        m.WanderHeading = free[k];
-        return radius < m.WalkSteps ? 1 : 0;
-    }
+    private int RandomWalk(Combatant c, (int X, int Z) from, int radius) =>
+        c.Mind!.RandomWalk(from, radius, t => Walkable(c, t), Roll);
 
-    /// <summary>
-    /// Walks its patrol route (BATTLE.PRG 0x800db5fc and 0x800e23ac, mode 5). Taking up the patrol it makes for the
-    /// route's point in use nearest its tile (Manhattan distance, the first of equals; 0x800db4ac) and may turn back at
-    /// once. On its point it goes on to the next in use along its way; between points, once its 10 frames since the last
-    /// are out, a roll of one in two to its odds turns it back (the roll is made every frame). It walks for its point,
-    /// and on it faces about.
-    /// No room of the disc gives a character behaviour 6 (the room actor records' word +0x10 bits 4-8 are 0, 1, 3 or 4
-    /// throughout), so retail never runs this routine. Were it run, 0x800db5fc would skip the patrol whenever the a2
-    /// register left by the code before it were 0 (it often is: the tick's step 19 leaves 0 there), and a route with
-    /// no point in use would search forever (0x800e245c); the port's patrol walks and faces about instead. Both are
-    /// beyond what any retail data reaches.
-    /// </summary>
     private void Patrol(Combatant c)
     {
         var m = c.Mind!;
         int[] route = m.Route < Routes.Length ? Routes[m.Route] : Array.Empty<int>();
-        static (int X, int Z) Point(int word) => (word & 31, word >> 5 & 31);
-        if (m.Mode != 5)
-        {
-            int least = int.MaxValue;
-            for (int i = 0; i < route.Length; i++)
-            {
-                if ((route[i] & 0x8000) == 0) continue;
-                var p = Point(route[i]);
-                int d = Math.Abs(p.X - m.Tile.X) + Math.Abs(p.Z - m.Tile.Z);
-                if (d < least) { least = d; m.PatrolPoint = i; }
-            }
-            m.PatrolTimer = 0;
-        }
-        SetMode(c, 5);
-        if (!Array.Exists(route, word => (word & 0x8000) != 0) || m.PatrolPoint >= route.Length) { Face(c); return; }
-        bool advance = Point(route[m.PatrolPoint]) == m.Tile;
-        if (!advance)
-        {
-            if (m.PatrolTimer != 0) m.PatrolTimer--;
-            if (Roll(1 << m.PatrolTurns) == 0 && m.PatrolTimer == 0) { m.PatrolStep = -m.PatrolStep; advance = true; }
-        }
-        if (advance)
-        {
-            do m.PatrolPoint = (m.PatrolPoint + m.PatrolStep + 8) & 7;
-            while ((route[m.PatrolPoint] & 0x8000) == 0);
-            m.PatrolTimer = 10;
-        }
-        m.Goal = Point(route[m.PatrolPoint]);
-        if (m.Goal == m.Tile) Face(c);
-        else m.Order = Order.Path;
+        if (m.StepPatrol(route, Roll)) Face(c);
     }
 
-    /// <summary>
-    /// Steps off the tile it remembers (BATTLE.PRG 0x800db0bc): from it, to the first walkable of four neighbouring
-    /// tiles, toward its goal and aside first and then back the other two in a rolled order, facing whom it failed on;
-    /// with none, it forgets.
-    /// </summary>
-    private bool Unstick(Combatant c)
-    {
-        var m = c.Mind!;
-        // With Guildenstern's final form's block about, no one steps off (0x800db0bc returns at once).
-        if (_finalForm != null) return false;
-        if (m.Memory != m.Tile) { m.Unstick = 0; return false; }
-        m.CrossesZones = true;
-        if (m.Unstick == 0)
-        {
-            int o = ((int)c.Actor.FacingToward(Centre(m.Goal, c.Actor.Position.Y)) >> 9) & 7, o2 = (o + 2) & 7;
-            int facing = (int)c.Actor.Facing & 0xFFF, q = 2 * (((facing >> 10) + ((facing & 0x3FF) > 512 ? 1 : 0)) & 3);
-            (m.UnstickDirections[0], m.UnstickDirections[1]) = q == o ? (o, o2) : (o2, o);
-            (m.UnstickDirections[2], m.UnstickDirections[3]) = Roll(2) != 0 ? ((o + 4) & 7, (o2 + 4) & 7) : ((o2 + 4) & 7, (o + 4) & 7);
-            for (int i = 0; i < 4; i++) if (Walkable(c, Step(m.Tile, m.UnstickDirections[i]))) { m.Unstick = i; break; }
-            m.Unstick++;
-        }
-        if (m.Unstick >= 5)
-        {
-            m.Memory = null;
-            m.Stuck = false;
-            m.Unstick = 0;
-            return false;
-        }
-        m.Goal = Step(m.Tile, m.UnstickDirections[m.Unstick - 1]);
-        m.FaceTarget = m.UnstickFace;
-        if (Walkable(c, m.Goal)) m.Order = Order.Path;
-        else m.Unstick++;
-        return true;
-    }
+    private bool Unstick(Combatant c) =>
+        c.Mind!.StepUnstick(
+            blockedByFinalForm: _finalForm != null,
+            currentFacing: c.Actor.Facing,
+            facingTowardTile: tile => c.Actor.FacingToward(Centre(tile, c.Actor.Position.Y)),
+            walkable: t => Walkable(c, t),
+            roll: Roll);
 
     private static (int X, int Z) Step((int X, int Z) tile, int direction) => (tile.X + Directions[direction].X, tile.Z + Directions[direction].Z);
 

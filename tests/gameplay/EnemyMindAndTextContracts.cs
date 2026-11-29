@@ -95,6 +95,38 @@ internal static class EnemyMindAndTextContracts
         if (leapKind != 1 || leapTile != (2, 4))
             throw new InvalidOperationException($"StepClimb over pit returned ({leapTile}, kind={leapKind}) instead of ((2,4), 1).");
 
-        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb) and EnemyPlanEntry without Godot");
+        // SetMode, LookAround, StepStall, RandomWalk, StepPatrol, StepUnstick.
+        var patrol = new EnemyMind { Tile = (1, 1), Mode = 0 };
+        patrol.SetMode(1);
+        patrol.Searching = true;
+        patrol.SetMode(6);
+        patrol.SetMode(1);
+        if (patrol.Searching || patrol.Mode != 1)
+            throw new InvalidOperationException("SetMode(1) did not reset search latches.");
+
+        if (!patrol.LookAround(128, 1, 1, _ => 0) || patrol.Glance != 800 || patrol.Order != EnemyOrder.Stand)
+            throw new InvalidOperationException("LookAround kind 1 did not start 70-frame glance.");
+
+        patrol.Still = true;
+        patrol.Stall = 2;
+        patrol.StepStall();
+        if (patrol.Stall != 1) throw new InvalidOperationException("StepStall did not decrement while still.");
+        patrol.Still = false;
+        patrol.StepStall();
+        if (patrol.Stall != 60) throw new InvalidOperationException("StepStall did not reset to 60 when moving.");
+
+        var route = new int[8];
+        route[0] = 0x8000 | (1 << 5) | 1; // (1,1)
+        route[1] = 0x8000 | (3 << 5) | 1; // (1,3)
+        bool faced = patrol.StepPatrol(route, _ => 1);
+        if (faced || patrol.Goal != (1, 3) || patrol.Order != EnemyOrder.Path)
+            throw new InvalidOperationException("StepPatrol on route point (1,1) did not advance to (1,3).");
+
+        var stuck = new EnemyMind { Tile = (2, 2), Memory = (2, 2), Goal = (2, 4), UnstickFace = 0 };
+        bool unsticking = stuck.StepUnstick(false, 0f, _ => 2048f, t => t == (2, 3), _ => 0);
+        if (!unsticking || stuck.Order != EnemyOrder.Path || stuck.Goal != (2, 3))
+            throw new InvalidOperationException("StepUnstick did not step onto walkable neighbour.");
+
+        Console.WriteLine("ENEMY_MIND_AND_TEXT_CONTRACTS_OK: RetailText, EnemyMind (Walker/turn/twist/pace/detours/legal/climb/patrol/unstick) and EnemyPlanEntry without Godot");
     }
 }
