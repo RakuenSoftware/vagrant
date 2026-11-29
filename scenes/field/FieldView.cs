@@ -525,22 +525,17 @@ public partial class FieldView : Node3D, IScenePresentation, IFlowPresentation<E
     {
         if (!_content.Has("memory_card")) return 0;
         var card = _content.Data("memory_card");
-        var rooms = card["rooms"].AsGodotArray();
-        var counted = card["counted"].AsGodotArray();
-        // A room's location number is the first pair naming it.
-        var seen = new System.Collections.Generic.HashSet<int>();
-        var named = new System.Collections.Generic.HashSet<(int, int)>();
-        for (int i = 0; i < rooms.Count; i++)
+        var rawRooms = card["rooms"].AsGodotArray();
+        var rooms = new (int Zone, int Map)[rawRooms.Count];
+        for (int i = 0; i < rawRooms.Count; i++)
         {
-            var pair = rooms[i].AsGodotArray();
-            var room = (pair[0].AsInt32(), pair[1].AsInt32());
-            if (named.Add(room) && Visited.Contains(room)) seen.Add(i);
+            var pair = rawRooms[i].AsGodotArray();
+            rooms[i] = (pair[0].AsInt32(), pair[1].AsInt32());
         }
-        if (seen.Contains(55)) seen.Add(54);
-        int count = 0;
-        foreach (int room in seen)
-            if (room < 512 && (counted[room >> 5].AsInt64() >> (room & 31) & 1) != 0) count++;
-        return Math.Max(BestMapPercent, count * 100 / 361);
+        var rawCounted = card["counted"].AsGodotArray();
+        var counted = new long[rawCounted.Count];
+        for (int i = 0; i < rawCounted.Count; i++) counted[i] = rawCounted[i].AsInt64();
+        return PlayRecord.MapPercent(rooms, counted, Visited, BestMapPercent);
     }
 
     /// <summary>

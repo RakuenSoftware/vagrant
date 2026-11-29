@@ -33,6 +33,7 @@ BattleContracts.Check();
 RoomTrapsAndActorContracts.Check();
 WorkshopRulesContracts.Check();
 BattleNavGridContracts.Check();
+MemoryCardStateContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

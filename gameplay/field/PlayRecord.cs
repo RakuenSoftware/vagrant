@@ -90,4 +90,25 @@ public sealed class PlayRecord
         if (_streakCategory != category) { _streakCategory = category; _weaponStreak = 0; }
         else if (_weaponStreak < 100) _weaponStreak++;
     }
+
+    /// <summary>
+    /// MAP%: of the 361 rooms the disc counts (BATTLE.PRG's mask, by location number), how many Ashley has visited.
+    /// Retail marks location 54 seen whenever location 55 is seen.
+    /// </summary>
+    public static int MapPercent(
+        IReadOnlyList<(int Zone, int Map)> rooms,
+        IReadOnlyList<long> countedMasks,
+        IReadOnlySet<(int Zone, int Map)> visited,
+        int bestPercent)
+    {
+        var seen = new HashSet<int>();
+        var named = new HashSet<(int, int)>();
+        for (int i = 0; i < rooms.Count; i++)
+            if (named.Add(rooms[i]) && visited.Contains(rooms[i])) seen.Add(i);
+        if (seen.Contains(55)) seen.Add(54);
+        int count = 0;
+        foreach (int room in seen)
+            if (room < 512 && (room >> 5) < countedMasks.Count && (countedMasks[room >> 5] >> (room & 31) & 1) != 0) count++;
+        return Math.Max(bestPercent, count * 100 / 361);
+    }
 }

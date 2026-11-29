@@ -100,7 +100,9 @@ collapsing and stacked-crate falling. `gameplay/field/RoomConditions.cs` owns
 room event trigger evaluation over `IRoomConditionContext`, and
 `gameplay/field/PaletteTransforms.cs` owns 30 Hz retail palette fade math.
 `gameplay/field/PlayRecord.cs` owns playthrough kill/attack counts, kill
-streaks, heal bonuses and ENDING/MENUF clear title bits.
+streaks, heal bonuses, MAP% reckoning and ENDING/MENUF clear title bits.
+`gameplay/field/MemoryCardState.cs` owns the 30 Hz memory-card SAVE/LOAD
+state machine, slide-stop animations, overwrite prompts and card-slot selection.
 `gameplay/battle/BattleModels.cs` and `gameplay/battle/BattleResolver.cs` own
 the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
 `BattleFighter`, `BattleShape`, `BattleOutcome`, `BattleResolution`) and action
