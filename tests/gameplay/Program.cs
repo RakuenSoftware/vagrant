@@ -35,6 +35,7 @@ WorkshopRulesContracts.Check();
 BattleNavGridContracts.Check();
 MemoryCardStateContracts.Check();
 MapScreenStateContracts.Check();
+EffectSimulationContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

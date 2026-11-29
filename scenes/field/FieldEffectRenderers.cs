@@ -239,7 +239,7 @@ public sealed partial class FieldEffect
             tiled ? new Vector2(side, rowV[row]) :
             transposed ? new Vector2(rowV[row], (quad + side) / (float)spread) :
             new Vector2((quad % textureColumns + side) / (float)textureColumns, rowV[row]), closed);
-        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Particle { Position = centre * 4096 }, r.Age);
+        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Wol.Games.Vagrant.Field.EffectParticle { Position = ToNumerics(centre * 4096) }, r.Age);
     }
 
     /// <summary>
@@ -409,7 +409,7 @@ public sealed partial class FieldEffect
             r.Triangles.Add(new Triangle(0, blend, ab, pb, bc, uv[1], uv[3], uv[4], mc, cc, mc));
             r.Triangles.Add(new Triangle(0, blend, ca, bc, pc, uv[2], uv[4], uv[5], mc, mc, cc));
         }
-        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Particle { Position = centre * 4096 }, r.Age);
+        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Wol.Games.Vagrant.Field.EffectParticle { Position = ToNumerics(centre * 4096) }, r.Age);
     }
 
     /// <summary>
@@ -583,7 +583,7 @@ public sealed partial class FieldEffect
                 colours.Add(colour * (r.Fade[Math.Min(samples - 1, fade)] / 128f));
             }
             Ribbon(r, camera, points, widths, texture, colours, mode);
-            if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Particle { Position = t.Points[t.Current] * 4096 }, r.Age);
+            if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Wol.Games.Vagrant.Field.EffectParticle { Position = ToNumerics(t.Points[t.Current] * 4096) }, r.Age);
         }
     }
 

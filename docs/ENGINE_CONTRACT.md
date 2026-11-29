@@ -105,6 +105,8 @@ streaks, heal bonuses, MAP% reckoning and ENDING/MENUF clear title bits.
 state machine, slide-stop animations, overwrite prompts and card-slot selection.
 `gameplay/field/MapScreenState.cs` owns the 30 Hz area-map screen (MENU5)
 state machine, orbit/zoom/pan, visited-room stepping, area picker and 3D view math.
+`gameplay/field/EffectSimulation.cs` owns visual-effect curve/envelope/cubic
+interpolation, 4-channel camera shake, particle physics and sprite-program bytecode.
 `gameplay/battle/BattleModels.cs` and `gameplay/battle/BattleResolver.cs` own
 the retail BATTLE.PRG combat data model (`BattleGear`, `BattleLimb`,
 `BattleFighter`, `BattleShape`, `BattleOutcome`, `BattleResolution`) and action

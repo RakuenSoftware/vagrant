@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Numerics;
+using Wol.Games.Vagrant.Field;
+
+internal static class EffectSimulationContracts
+{
+    public static void Check()
+    {
+        // Curve sampling wraps negative and positive ticks; id 0 returns 0.
+        var curves = new[] { new[] { 10, 20, 30 } };
+        if (EffectCurves.Sample(curves, 0, 5) != 0 || EffectCurves.Sample(curves, 1, 4) != 20 || EffectCurves.Sample(curves, 1, -1) != 30)
+            throw new InvalidOperationException("EffectCurves.Sample wrapping mismatch.");
+
+        // Cubic spline interpolates control points at u=0 (p1) and u=4096 (p2).
+        if (EffectCurves.Cubic(0, 100, 200, 300, 0) != 100 || EffectCurves.Cubic(0, 100, 200, 300, 4096) != 200)
+            throw new InvalidOperationException("EffectCurves.Cubic endpoint interpolation mismatch.");
+
+        // Envelope linearly interpolates segments and returns -1 past the end.
+        var envelopes = new[] { new[] { 4, 0, 0, 100 } };
+        if (EffectCurves.Envelope(envelopes, 0, 0) != 0 || EffectCurves.Envelope(envelopes, 0, 2) != 50
+            || EffectCurves.Envelope(envelopes, 0, 4) != 100 || EffectCurves.Envelope(envelopes, 0, 5) != -1)
+            throw new InvalidOperationException("EffectCurves.Envelope interpolation/termination mismatch.");
+
+        // Rotate: 1024 (quarter turn) around Y sends (0, 0, 1) to (1, 0, 0).
+        var turned = EffectCurves.Rotate(new Vector3(0, 0, 1), new Vector3(0, 1024, 0));
+        if (MathF.Abs(turned.X - 1f) > 0.01f || MathF.Abs(turned.Z) > 0.01f)
+            throw new InvalidOperationException($"EffectCurves.Rotate quarter turn mismatch: {turned}.");
+
+        // EffectShake: triggers channel 0, produces non-zero shake during envelope, and clears once envelope ends.
+        var shake = new EffectShake();
+        // mask=1 (ch0), env=0, gain=64, speed=32, jitter=0
+        uint word = 1u | (0u << 4) | (64u << 9) | (32u << 17);
+        shake.Trigger(word, curves, _ => 0);
+        int Sin(int a) => (int)(MathF.Sin(a * MathF.Tau / 4096f) * 4096f);
+        shake.Step(envelopes, curves, Sin, _ => 0); // time=0, v=0, phase->32
+        shake.Step(envelopes, curves, Sin, _ => 0); // time=1, v=25, phase=32 (sin(1024)=4096)
+        if (shake.Current.X <= 0f || shake.MostShake <= 0f)
+            throw new InvalidOperationException($"EffectShake did not produce positive shake: {shake.Current}.");
+        for (int i = 0; i < 6; i++) shake.Step(envelopes, curves, Sin, _ => 0);
+        if (shake.Current != Vector4.Zero)
+            throw new InvalidOperationException("EffectShake did not clear after envelope ended.");
+
+        // EffectParticle physics + sprite program (frame 3 for 4 ticks, then loop, then stop).
+        var programs = new[]
+        {
+            new uint[]
+            {
+                (0u << 28) | (1u << 24) | (4u << 16) | 3u, // frame 3, time 4, layer 1
+                (3u << 28),                                 // stop
+            },
+        };
+        var p = new EffectParticle { Mass = 4096, GravityScale = 4096, Force = new Vector3(1, 0, 0), Program = 0 };
+        p.StepPhysics(new Vector3(0, 10, 0), dragNow: 0);
+        if (MathF.Abs(p.Velocity.X - 1f) > 0.01f || MathF.Abs(p.Velocity.Y - 10f) > 0.01f || p.Position != p.Velocity)
+            throw new InvalidOperationException($"EffectParticle.StepPhysics mismatch: pos={p.Position}, vel={p.Velocity}.");
+        p.StepProgram(programs);
+        if (p.Frame != 3 || p.Layer != 1 || p.Stopped)
+            throw new InvalidOperationException("EffectParticle.StepProgram did not load frame 3.");
+        p.StepProgram(programs); // TimeLeft 2 -> 0
+        p.StepProgram(programs); // hits stop opcode 3
+        if (!p.Stopped) throw new InvalidOperationException("EffectParticle.StepProgram did not stop on opcode 3.");
+
+        Console.WriteLine("EFFECT_SIMULATION_CONTRACTS_OK: curves, cubic splines, envelopes, GTE rotate, camera shake and particle physics/programs without Godot");
+    }
+}
