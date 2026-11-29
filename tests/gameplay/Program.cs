@@ -23,6 +23,7 @@ SoundDriverContracts.Check();
 GameplayCameraContracts.Check();
 FieldPlayerContracts.Check();
 ResultsStateContracts.Check();
+WeatherAndCanvasContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

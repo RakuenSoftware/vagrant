@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using Godot;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Engine.Imaging;
 using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
@@ -191,7 +192,7 @@ public sealed partial class ResultsScreen : RetailScreen
     {
         var s = Sprite(index);
         int u1 = (s.U + s.Width) & 255, v1 = (s.V + s.Height) & 255;
-        var corners = new Corner[]
+        var corners = new Ps1Corner[]
         {
             new(x, y, s.U, s.V, left.R, left.G, left.B), new(x + s.Width, y, u1, s.V, right.R, right.G, right.B),
             new(x, y + s.Height, s.U, v1, left.R, left.G, left.B), new(x + s.Width, y + s.Height, u1, v1, right.R, right.G, right.B),
@@ -238,7 +239,7 @@ public sealed partial class ResultsScreen : RetailScreen
             int width = Math.Min(12, s.Width - column);
             int near = Math.Clamp(edge - x, 0, 64), far = Math.Clamp(edge - (x + width), 0, 64);
             int u0 = (s.U + column) & 255, u1 = (s.U + column + width) & 255, v1 = (s.V + s.Height) & 255;
-            var corners = new Corner[]
+            var corners = new Ps1Corner[]
             {
                 new(x, y, u0, s.V, left.R * near >> 6, left.G * near >> 6, left.B * near >> 6),
                 new(x + width, y, u1, s.V, right.R * far >> 6, right.G * far >> 6, right.B * far >> 6),
@@ -254,7 +255,7 @@ public sealed partial class ResultsScreen : RetailScreen
     {
         var s = Sprite(index);
         int u1 = (s.U + s.Width) & 255, v0 = (s.V + row) & 255, v1 = (s.V + row + rows) & 255;
-        var corners = new Corner[]
+        var corners = new Ps1Corner[]
         {
             new(x, y, s.U, v0, shade, shade, shade), new(x + s.Width, y, u1, v0, shade, shade, shade),
             new(x, y + rows, s.U, v1, shade, shade, shade), new(x + s.Width, y + rows, u1, v1, shade, shade, shade),
@@ -301,7 +302,7 @@ public sealed partial class ResultsScreen : RetailScreen
             int shade = Math.Clamp(Time(0), 0, 64) * 2;
             for (int i = 0; i < 5; i++)
             {
-                var corners = new Corner[] { new(i * 64, 8, 0, 0, shade, shade, shade), new(i * 64 + 64, 8, 64, 0, shade, shade, shade), new(i * 64, 232, 0, 224, shade, shade, shade), new(i * 64 + 64, 232, 64, 224, shade, shade, shade) };
+                var corners = new Ps1Corner[] { new(i * 64, 8, 0, 0, shade, shade, shade), new(i * 64 + 64, 8, 64, 0, shade, shade, shade), new(i * 64, 232, 0, 224, shade, shade, shade), new(i * 64 + 64, 232, 64, 224, shade, shade, shade) };
                 int page = (i + 16) | 0x180;
                 if (shade > 0) Order(1, () => Polygon(corners, page, 0, false, false));
             }

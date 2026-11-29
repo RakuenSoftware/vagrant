@@ -2,6 +2,7 @@
 using System;
 using System.Numerics;
 using Godot;
+using Wol.Engine.Imaging;
 using Wol.Engine;
 using Wol.Games.Vagrant.Installation;
 using Wol.Games.Vagrant.Runtime;
@@ -328,8 +329,8 @@ public partial class Ending : RetailScreen
         Mode(2047, 44);
         Sprite(2047, 256, 10, 64, 204, 0, 10, 16368, shade, false);
         Mode(2047, 45);
-        Order(2, () => Polygon(new Corner[] { new(0, 10, 0, 0, 255, 255, 255), new(320, 10, 0, 0, 255, 255, 255), new(0, 30, 0, 0, 0, 0, 0), new(320, 30, 0, 0, 0, 0, 0) }, -1, 0, true, true));
-        Order(2, () => Polygon(new Corner[] { new(0, 194, 0, 0, 0, 0, 0), new(320, 194, 0, 0, 0, 0, 0), new(0, 214, 0, 0, 255, 255, 255), new(320, 214, 0, 0, 255, 255, 255) }, -1, 0, true, true));
+        Order(2, () => Polygon(new Ps1Corner[] { new(0, 10, 0, 0, 255, 255, 255), new(320, 10, 0, 0, 255, 255, 255), new(0, 30, 0, 0, 0, 0, 0), new(320, 30, 0, 0, 0, 0, 0) }, -1, 0, true, true));
+        Order(2, () => Polygon(new Ps1Corner[] { new(0, 194, 0, 0, 0, 0, 0), new(320, 194, 0, 0, 0, 0, 0), new(0, 214, 0, 0, 255, 255, 255), new(320, 214, 0, 0, 255, 255, 255) }, -1, 0, true, true));
         Order(2, () => Tile(0, 0, 320, 10, 0, 0, 0, false));
         Order(2, () => Tile(0, 0, 320, 10, 0, 0, 0, false));
         Order(2, () => Tile(0, 214, 320, 10, 0, 0, 0, false));
@@ -385,7 +386,7 @@ public partial class Ending : RetailScreen
             Sprite(3, left, at, 16, 3, 0, 208, 30780, shade, false);
             left += 16;
             int end = left + width;
-            Order(3, () => Polygon(new Corner[] { new(left, at, 8, 208, shade, shade, shade), new(end, at, 16, 208, shade, shade, shade), new(left, at + 3, 8, 211, shade, shade, shade), new(end, at + 3, 16, 211, shade, shade, shade) }, 31, 30780, false, false));
+            Order(3, () => Polygon(new Ps1Corner[] { new(left, at, 8, 208, shade, shade, shade), new(end, at, 16, 208, shade, shade, shade), new(left, at + 3, 8, 211, shade, shade, shade), new(end, at + 3, 16, 211, shade, shade, shade) }, 31, 30780, false, false));
             Sprite(3, end, at, 16, 3, 168, 208, 30780, shade, false);
         }
         Mode(3, 31);
@@ -479,7 +480,7 @@ public partial class Ending : RetailScreen
                 var c = Project(column * 9 - 72, (row + 1) * 4 - 8, Depth((row + 1) * 16 + column));
                 var d = Project((column + 1) * 9 - 72, (row + 1) * 4 - 8, Depth((row + 1) * 16 + column + 1));
                 int u0 = column * 9, u1 = (column + 1) * 9, v0 = (row * 4 - 76) & 255, v1 = ((row + 1) * 4 - 76) & 255;
-                var corners = new Corner[] { new(a.X, a.Y, u0, v0, shade, shade, shade), new(b.X, b.Y, u1, v0, shade, shade, shade), new(c.X, c.Y, u0, v1, shade, shade, shade), new(d.X, d.Y, u1, v1, shade, shade, shade) };
+                var corners = new Ps1Corner[] { new(a.X, a.Y, u0, v0, shade, shade, shade), new(b.X, b.Y, u1, v0, shade, shade, shade), new(c.X, c.Y, u0, v1, shade, shade, shade), new(d.X, d.Y, u1, v1, shade, shade, shade) };
                 Order(3, () => Polygon(corners, 46, 5368, false, true));
             }
     }

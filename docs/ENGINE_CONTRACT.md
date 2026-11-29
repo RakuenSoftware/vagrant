@@ -87,6 +87,9 @@ owns 30 Hz on-foot locomotion (walking, running, wall sliding, climbing,
 ledge grabs, jumping, ceiling bounces and falling) over the engine-agnostic
 `IFieldActorBody` port. `gameplay/field/ResultsState.cs` owns MENUF/ENDING
 score reckoning, rank thresholds, bonus reel selection and 30 Hz timing.
+`gameplay/field/WeatherState.cs` owns 30 Hz rain and ember simulation, while
+`WolEngine.Core`'s `Ps1GpuCanvas` owns the reusable PlayStation 1 2D GPU
+VRAM/ordering-table rasterizer behind `RetailScreen`.
 
 Dialogue box definitions, number substitution, input waits and choice results
 belong to the interpreter. It emits text and controls as portable
@@ -101,7 +104,7 @@ field rule commands bind to typed `FieldCommand` records at load time;
 `FieldView` no longer parses `JsonElement` or `GDictionary` event arguments.
 
 The matching wol-engine source revision is
-`c63582a4c4d863796bd379facf5742ecec682700` on `refactor/portable-flow-runtime`.
+`d19590731256791e83e7fc4ade7fee9395e2a5f2` on `refactor/portable-flow-runtime`.
 Use a locally built SDK from that revision for development. The default build
 and preview CI use the checked-in SDK, which predates the portable flow and
 field command contracts.
