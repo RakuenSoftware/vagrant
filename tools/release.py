@@ -59,7 +59,8 @@ class DesktopRelease:
         A runtime pack that the installed workload carries lives in the SDK's packs folder,
         where the restore finds it and never copies it into the NuGet cache.
         """
-        nuget = Path(os.environ.get("NUGET_PACKAGES", Path.home() / ".nuget/packages"))
+        cache = os.environ.get("NUGET_PACKAGES")
+        nuget = Path(cache) if cache else Path.home() / ".nuget" / "packages"
         candidates = [nuget / name.lower() / number]
         roots = []
         if os.environ.get("DOTNET_ROOT"):
@@ -564,7 +565,8 @@ class DesktopRelease:
         if runtime_notices == 0:
             raise RuntimeError("The self-contained .NET runtime/notices could not be identified.")
         native = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in output.rglob("*spatial*") if p.is_file()}
-        if self.args.target in ("android-arm64", "ios-arm64"):
+        if self.args.target == "android-arm64" or (self.args.target == "ios-arm64" and not self.args.project_only):
+            # A phone's package carries the engine's library inside it.
             with zipfile.ZipFile(output / self.executable) as packed:
                 native = {name.rsplit("/", 1)[-1]: hashlib.sha256(packed.read(name)).hexdigest()
                           for name in packed.namelist() if "spatial" in name}
