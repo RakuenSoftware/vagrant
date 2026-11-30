@@ -226,9 +226,12 @@ warnings are errors; solution Release maps to ExportRelease.
 and macOS runners for PRs into main, pushes to main, manual runs and `v*` tags.
 Checkout is an ordinary non-recursive clone using its repository token. PR and
 manual runs upload game archives/checksums as CI artifacts. Every merge to main
-also publishes a preview named `v0.1.0-preview.main.<workflow run number>`, with
+also publishes a preview named `v0.1.0-preview.main.<run id>`, with
 its release tag pointing to the exact merged commit; the preview carries the
-three desktop players and the two phone packages. These automatic previews
+three desktop players and the two phone packages. The number is the workflow
+run's identifier, which advances with every run in the repository and never
+repeats: a per-workflow counter would restart whenever the workflow file is
+renamed and would publish a version below the previous one. These automatic previews
 use a separate name from manually versioned `v*` releases, which remain supported.
 Publication requires all five platform jobs and downloaded checksum checks to
 pass. A failed platform prevents publication. A failed build reports what went

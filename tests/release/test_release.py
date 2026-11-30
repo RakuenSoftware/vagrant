@@ -349,5 +349,17 @@ class MobileReleaseTests(unittest.TestCase):
             self.assertEqual(self.release.package_directory(name, version), cached)
 
 
+class WorkflowVersionTests(unittest.TestCase):
+    def test_preview_version_uses_the_repository_wide_run_id(self):
+        # A per-workflow run counter restarts when the workflow file is renamed, so
+        # the newest preview would sort below the previous one and the counter would
+        # eventually reach a tag that already exists. The repository-wide run id
+        # advances with every run and never repeats.
+        workflow = Path(__file__).resolve().parents[2] / '.github/workflows/players.yml'
+        text = workflow.read_text()
+        self.assertIn("format('v0.1.0-preview.main.{0}', github.run_id)", text)
+        self.assertNotIn('github.run_number', text)
+
+
 if __name__ == '__main__':
     unittest.main()
