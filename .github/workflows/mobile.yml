@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Mobile player packages
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Archive version (letters, digits, dots and hyphens)
+        default: development
+        required: true
+  push:
+    branches: [main]
+    tags: ['v*']
+
+concurrency:
+  group: mobile-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BUILD_VERSION: ${{ (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || inputs.version || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.ref == 'refs/heads/main' && format('v0.1.0-preview.main.{0}', github.run_number)) || github.ref_name }}
+
+jobs:
+  android:
+    name: Android arm64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.403'
+      - name: Install the Android workload
+        run: dotnet workload install android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install the Android SDK
+        shell: bash
+        run: |
+          sdk_root="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          sdkmanager_dir="$sdk_root/cmdline-tools/latest/bin"
+          mkdir -p "$sdkmanager_dir"
+          curl -fsSL -o "$RUNNER_TEMP/commandlinetools.zip" \
+            https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+          unzip -q "$RUNNER_TEMP/commandlinetools.zip" -d "$RUNNER_TEMP/cmdline"
+          mv "$RUNNER_TEMP/cmdline/cmdline-tools" "$sdkmanager_dir"
+          yes | "$sdkmanager_dir/sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager_dir/sdkmanager" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - name: Prepare the signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          if [[ -n "$KEYSTORE" ]]; then
+            printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/keys/release.keystore"
+          else
+            # A pull request from a fork cannot reach the owner's key. The build is still
+            # exercised with a throwaway key, which signs nothing that is distributed.
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/keys/release.keystore" \
+              -storepass throwaway -keypass throwaway -alias vagrant \
+              -keyalg RSA -keysize 2048 -validity 30 \
+              -dname "CN=Project Vagrant, OU=CI, O=Rakuen Software"
+            echo "KEYSTORE_PASSWORD=throwaway" >> "$GITHUB_ENV"
+            echo "KEYSTORE_USER=vagrant" >> "$GITHUB_ENV"
+          fi
+      - name: Build, audit and verify the Android player
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
+        run: |
+          python tools/release.py android-arm64 --version "$BUILD_VERSION" \
+            --keystore "$RUNNER_TEMP/keys/release.keystore" \
+            --keystore-user "$KEYSTORE_USER" --keystore-password "$KEYSTORE_PASSWORD"
+      - name: Upload the Android player
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectVagrant-android-arm64
+          path: |
+            dist/ProjectVagrant-*.zip
+            dist/ProjectVagrant-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+  ios:
+    name: iOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.403'
+      - name: Install the iOS workload
+        run: dotnet workload install ios
+      - name: Select the Xcode
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app
+      - name: Import the signing certificate
+        if: vars.IOS_TEAM_ID != ''
+        env:
+          CERTIFICATE: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$CERTIFICATE" ]]; then
+            echo "The iOS signing certificate is missing: set the IOS_CERTIFICATE_P12_BASE64 secret." >&2
+            exit 1
+          fi
+          printf '%s' "$CERTIFICATE" | base64 -d > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p ci-signing build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p ci-signing build.keychain
+          security import "$RUNNER_TEMP/signing.p12" -k build.keychain \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychain -d user -s build.keychain
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci-signing build.keychain
+      - name: Build, audit and verify the signed iOS player
+        if: vars.IOS_TEAM_ID != ''
+        shell: bash
+        env:
+          SIGNING_IDENTITY: ${{ vars.IOS_SIGNING_IDENTITY || 'Apple Distribution' }}
+          TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+        run: |
+          python tools/release.py ios-arm64 --version "$BUILD_VERSION" \
+            --team-id "$TEAM_ID" --signing-identity "$SIGNING_IDENTITY"
+      - name: Build and audit the iOS project without an Apple identity
+        if: vars.IOS_TEAM_ID == ''
+        shell: bash
+        run: python tools/release.py ios-arm64 --version "$BUILD_VERSION" --project-only
+      - name: Upload the iOS player
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectVagrant-ios-arm64
+          path: |
+            dist/ProjectVagrant-*.zip
+            dist/ProjectVagrant-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+  release:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
+    needs: [android, ios]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+      - name: Verify release archive checksums
+        working-directory: release-dist
+        run: sha256sum -c *.zip.sha256
+      - name: Publish the verified mobile preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The desktop workflow owns the version tag itself, so the mobile preview carries its
+          # own name and never competes for it.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            name="${BUILD_VERSION}-mobile"
+          else
+            name="v0.1.0-preview.mobile.main.${GITHUB_RUN_NUMBER}"
+          fi
+          release_args=(--prerelease --title "Project Vagrant $name — mobile preview" --notes-file distribution/RELEASE-NOTES.txt --target "$GITHUB_SHA")
+          gh release create "$name" release-dist/*.zip release-dist/*.zip.sha256 "${release_args[@]}"

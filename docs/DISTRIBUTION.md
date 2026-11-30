@@ -1,15 +1,18 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
-# Desktop distribution
+# Distribution
 
 Project Vagrant includes the compiled wol-engine dependency in Git at
 `addons/wol_engine`. This is an ordinary vendored directory, not a submodule.
 A fresh clone contains the managed DLLs, native libraries, matching Godot API
-DLLs and runtime resources for all three desktop targets. CI does not download
-anything from private wol-engine and needs no engine access token.
+DLLs and runtime resources for every target: the three desktop targets and the
+two phone targets. CI does not download anything from private wol-engine and
+needs no engine access token.
 
 `WolEngine.dll` contains managed .NET code. Native GDExtensions are `.so` on Linux,
 `.dll` on Windows, and a universal Intel/Apple Silicon `.dylib` on macOS. The
+phone targets add an arm64 `.so` for Android and an arm64 `.dylib` for iOS,
+which the exporter carries as the application's own native code. The
 managed/API assemblies in `platforms/<target>` retain the upstream platform
 builds. Shared resources and native libraries keep stable Godot addon paths.
 C# resource files are empty stubs; C# and C++ implementation sources are absent.
@@ -26,7 +29,7 @@ are normalized to LF, and C# resource stubs contain one newline.
 The current SDK is the public `RakuenSoftware/wol-engine-release` release
 `runtime-86b9cc7bad58554d6b5cccb96098649afdbbd2ed`. Native Linux, Windows and
 universal macOS CI compiled and qualified each SDK from that exact private
-engine tag. A separate job independently audited all three SDKs before
+engine tag. A separate job independently audited every SDK before
 publication. Each archive and every member file has a verified SHA-256 record.
 The game vendors the downloaded release assets; its CI never fetches or builds
 private engine source.
@@ -63,12 +66,13 @@ The updater accepts exact `runtime-<commit>` release URLs from the public releas
 repository, retaining the original engine's exact runtime/resource release URLs
 for older SDK provenance.
 
-Only a maintainer updating the dependency downloads the SDKs. Download all three
-SDK ZIPs and their adjacent `.zip.sha256` files from one published release. Preserve the old addon outside the checkout, then run:
+Only a maintainer updating the dependency downloads the SDKs. Download every SDK
+ZIP and its adjacent `.zip.sha256` file from one published release. Preserve the old addon outside the checkout, then run:
 
 ```sh
 python tools/release.py --vendor-runtime /path/to/linux-sdk.zip \
-  /path/to/windows-sdk.zip /path/to/macos-sdk.zip
+  /path/to/windows-sdk.zip /path/to/macos-sdk.zip \
+  /path/to/android-sdk.zip /path/to/ios-sdk.zip
 ```
 
 The updater checks archive/file hashes, matching commits and targets, compares
@@ -128,6 +132,47 @@ Other game systems, including character rendering, audio playback and scenes,
 still contain Godot dependencies and remain to be extracted. This is an
 incremental boundary, not a claim that the whole application is portable yet.
 
+## Mobile distribution
+
+The phone targets publish the game as one package each: `ProjectVagrant.apk`
+for Android and `Project Vagrant.ipa` for iOS. The player's engine library
+travels as the application's own native code. Android takes the arm64 `.so` in
+the application's `lib/arm64-v8a` directory, where the runtime loads it by its
+file name; iOS takes the arm64 `.dylib` as a framework that the exporter builds
+and embeds in the application bundle's `Frameworks` directory, where the runtime
+loads it by the name the descriptor gives. `editor/MobileNative` registers that
+library with the exporter and leaves the host's own library out of the phone's
+package.
+
+A phone has no pad, so `runtime/TouchPad` draws the console's buttons on the
+screen and gives each one the action a controller's button gives. The pad
+appears when the screen is touched and gives way when a controller is used, so a
+player with both sees only the one they are using. A Bluetooth or USB
+controller keeps working unchanged.
+
+Signing material stays outside the checkout. Android takes a keystore with
+`--keystore`, `--keystore-user` and `--keystore-password`. iOS takes the Apple
+team with `--team-id` and the signing identity with `--signing-identity`, and
+the certificate itself lives in the build machine's keychain. `--project-only`
+stops the iOS export at the Xcode project, which still builds the player's code
+and carries the engine's library without an Apple identity. The iOS player is
+built by Xcode, so it is built on macOS, and its code is compiled ahead of time
+into the application's own framework; that package therefore carries no managed
+assembly, and the audit checks the application's own data and the engine's
+library where the desktop players check their pinned DLLs.
+
+`.github/workflows/mobile.yml` builds the Android player on Ubuntu and the iOS
+player on macOS. The iOS job signs the package when the repository variables
+`IOS_TEAM_ID` and `IOS_SIGNING_IDENTITY` are set and the
+`IOS_CERTIFICATE_P12_BASE64` secret holds the certificate; without them it
+builds the unsigned Xcode project instead, so the iOS build is always checked.
+The Android job signs with the owner's keystore when the
+`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and
+`ANDROID_KEYSTORE_USER` secrets are present, and otherwise exercises the build
+with a throwaway key that signs nothing that is distributed. Each mobile
+preview is published under its own name, so it never competes with the desktop
+workflow for the version tag.
+
 ## Build and CI
 
 Use Python 3.12+ and the pinned .NET SDK 10.0.403 (`global.json` uses
@@ -150,6 +195,16 @@ On the native host:
 ```sh
 python tools/release.py linux-x64 --version development
 # Windows host: windows-x64; macOS host: macos-universal.
+```
+
+On a host with the Android SDK and a Java toolchain, and on a macOS host with
+Xcode:
+
+```sh
+python tools/release.py android-arm64 --version development \
+  --keystore /path/to/release.keystore --keystore-user vagrant --keystore-password secret
+python tools/release.py ios-arm64 --version development \
+  --team-id ABCDE12345 --signing-identity "Apple Distribution"
 ```
 
 The release owner verifies vendored file hashes, downloads the matching official
@@ -205,7 +260,8 @@ stay outside Git. Linux CI builds on Ubuntu 22.04 for host-library compatibility
 
 The display name is Project Vagrant. Archives use `ProjectVagrant-<version>-<target>.zip`;
 Linux and Windows launchers are `ProjectVagrant.x86_64` and `ProjectVagrant.exe`,
-and the macOS application is `Project Vagrant.app`. The original user-data directory
+the macOS application is `Project Vagrant.app`, and the phone packages are
+`ProjectVagrant.apk` and `Project Vagrant.ipa`. The original user-data directory
 and macOS bundle identifier are retained so existing installations, saves and
 preferences remain available after upgrading. Internal C# assembly names remain stable.
 

@@ -22,7 +22,22 @@ class DesktopRelease:
         "linux-x64": ("Linux x86_64", "linux", "x86_64", "ProjectVagrant.x86_64"),
         "windows-x64": ("Windows x86_64", "windows", "x86_64", "ProjectVagrant.exe"),
         "macos-universal": ("macOS Universal", "macos", "universal", "Project Vagrant.app"),
+        "android-arm64": ("Android arm64", "android", "arm64", "ProjectVagrant.apk"),
+        "ios-arm64": ("iOS arm64", "ios", "arm64", "Project Vagrant.ipa"),
     }
+    #: The hosts each target may be built on. Android cross-compiles from Linux or macOS;
+    #: iOS needs Xcode, and so macOS.
+    HOSTS = {
+        "linux-x64": {"Linux"}, "windows-x64": {"Windows"}, "macos-universal": {"Darwin"},
+        "android-arm64": {"Linux", "Darwin"}, "ios-arm64": {"Darwin"},
+    }
+    #: The suffix the engine's native library carries on each platform.
+    NATIVE_SUFFIX = {"linux": "so", "windows": "dll", "macos": "dylib", "android": "so", "ios": "dylib"}
+    #: The targets whose player is an application this host can run and check.
+    RUNNABLE = {"linux-x64", "windows-x64", "macos-universal"}
+    #: The engine's native library for each host, which the editor loads while it exports.
+    HOST_NATIVE = {"Linux": ("linux", "x86_64", "so"), "Windows": ("windows", "x86_64", "dll"),
+                   "Darwin": ("macos", "universal", "dylib")}
 
     def __init__(self, args):
         self.args = args
@@ -31,6 +46,8 @@ class DesktopRelease:
         self.cache = Path.home() / ".cache/vagrant-release-tools" / self.VERSION
         self.cache.mkdir(parents=True, exist_ok=True)
         self.preset, self.native_platform, self.arch, self.executable = self.TARGETS[args.target or "linux-x64"]
+        #: The packages the ahead-of-time compiler used, for the iOS player's own notices.
+        self.aot_packages = {}
 
     def run(self, *command, cwd=None):
         print("+", " ".join(map(str, command)), flush=True)
@@ -41,7 +58,7 @@ class DesktopRelease:
         errors = []
         host = platform.system()
         target = {"Linux": "linux-x64", "Windows": "windows-x64", "Darwin": "macos-universal"}.get(host)
-        if self.args.target != target:
+        if self.args.target != target and host not in self.HOSTS[self.args.target]:
             errors.append(f"Build {self.args.target} on its native host (this host is {host}).")
         if sys.version_info < (3, 12):
             errors.append("Install Python 3.12 or newer.")
@@ -57,6 +74,33 @@ class DesktopRelease:
                     installed = subprocess.run([dotnet, "--list-sdks"], cwd=self.root, capture_output=True, text=True)
                     versions = ", ".join(line.split()[0] for line in installed.stdout.splitlines() if line.strip()) or "none"
                     errors.append(f"Install .NET SDK {requested}, as required by global.json. Installed SDKs: {versions}.")
+            if self.args.target == "android-arm64" and dotnet:
+                # The Android export publishes the game as an Android application, which needs the
+                # Android workload and a Java toolchain beside the SDK.
+                workloads = subprocess.run([dotnet, "workload", "list"], cwd=self.root, capture_output=True, text=True)
+                if "android" not in workloads.stdout:
+                    errors.append("Install the .NET Android workload: dotnet workload install android.")
+                if not os.environ.get("ANDROID_HOME") and not os.environ.get("ANDROID_SDK_ROOT"):
+                    errors.append("Set ANDROID_HOME to an Android SDK with the platform and build tools installed.")
+                if not shutil.which("java"):
+                    errors.append("Install a Java 17 toolchain and put java on PATH for the Android build.")
+                if not self.args.keystore or not Path(self.args.keystore).is_file():
+                    errors.append("Set the Android signing key with --keystore, --keystore-user and --keystore-password.")
+                elif not self.args.keystore_password or not self.args.keystore_user:
+                    errors.append("Give the Android signing key's alias and password with --keystore-user and --keystore-password.")
+            if self.args.target == "ios-arm64":
+                # The iOS player is an Apple application: Xcode builds it and Apple signs it.
+                if not shutil.which("xcodebuild"):
+                    errors.append("Install Xcode and put xcodebuild on PATH for the iOS build.")
+                if dotnet:
+                    workloads = subprocess.run([dotnet, "workload", "list"], cwd=self.root, capture_output=True, text=True)
+                    if "ios" not in workloads.stdout:
+                        errors.append("Install the .NET iOS workload: dotnet workload install ios.")
+                if not self.args.project_only:
+                    if not self.args.team_id:
+                        errors.append("Set the Apple team that owns the application with --team-id.")
+                    if not self.args.signing_identity:
+                        errors.append("Set the Apple signing identity with --signing-identity.")
         identity = {"game_source": "archive", "game_commit": None, "game_worktree_dirty": None}
         if source and (self.root / ".git").exists():
             git = shutil.which("git")
@@ -143,7 +187,7 @@ class DesktopRelease:
                     manifest = json.loads(packed.read("RUNTIME.json"))
                     commit, target = manifest["commit"], manifest["target"]
                     if target not in self.TARGETS or target in release["targets"] or manifest["godot"] != self.VERSION:
-                        raise RuntimeError("Each matching desktop SDK must be provided exactly once")
+                        raise RuntimeError("Each matching SDK must be provided exactly once")
                     if release.setdefault("commit", commit) != commit:
                         raise RuntimeError("Engine SDK commits do not match")
                     source_release = manifest.get("release", "https://github.com/RakuenSoftware/wol-engine/releases/tag/runtime-" + commit)
@@ -189,7 +233,7 @@ class DesktopRelease:
                     (stage / "platforms" / target / "RUNTIME.json").write_bytes(packed.read("RUNTIME.json").replace(b"\r\n", b"\n"))
                     release["targets"][target] = {"asset": archive.name, "sha256": digest}
             if set(release["targets"]) != set(self.TARGETS):
-                raise RuntimeError("All three desktop runtime SDKs are required")
+                raise RuntimeError("Every runtime SDK is required")
             release["files"] = {p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                                 for p in sorted(stage.rglob("*")) if p.is_file()}
             (stage / "VENDOR.json").write_text(json.dumps(release, indent=2) + "\n")
@@ -247,6 +291,7 @@ class DesktopRelease:
         installed = templates / f"{self.VERSION}.stable.mono"
         if not (installed / "version.txt").is_file():
             self.unzip(self.download(f"Godot_v{self.VERSION}-stable_mono_export_templates.tpz"), installed, True)
+        self.templates = installed
         (self.root / ".godot").mkdir(exist_ok=True)
         (self.root / ".godot/extension_list.cfg").write_text("res://addons/wol_engine/native/spatial.gdextension\n")
         return editor, api
@@ -257,33 +302,82 @@ class DesktopRelease:
         retail_hashes = set(retail.values())
         retail_formats = {Path(name).suffix.lower() for name in retail} | {".str", ".xa", ".cue", ".iso", ".chd", ".img"}
         forbidden = {".cs", ".cpp", ".hpp", ".h", ".pdb", ".mdb", ".csproj", ".sln", ".cue", ".iso", ".chd", ".xml"}
+        contents = {}
         for file in output.rglob("*"):
             if file.is_symlink():
                 raise RuntimeError("Player packages must not depend on checkout symlinks: " + str(file))
-            if file.is_file() and file.suffix.lower() in forbidden:
-                raise RuntimeError("Source, symbols or disc image in player: " + str(file))
-            if file.is_file() and file.suffix.lower() in retail_formats:
-                raise RuntimeError("Retail disc file format in player: " + str(file))
-            if file.is_file() and any(p in ("disc", "cache", "captures", "screenshots", "test-results", ".git", ".dependencies") for p in file.relative_to(output).parts):
-                raise RuntimeError("Private/development data in player: " + str(file))
             if file.is_file():
-                with file.open("rb") as source:
-                    signature = source.read(12)
-                    source.seek(0)
-                    digest = hashlib.file_digest(source, "sha256").hexdigest()
-                if (file.stat().st_size >= 32 and digest in retail_hashes) or signature.startswith(b"PS-X EXE") or signature == b"\0" + b"\xff" * 10 + b"\0":
-                    raise RuntimeError("Retail disc content/signature in player: " + str(file))
-        for name, source in (("GodotSharp.dll", ".dependencies/godot-api/api/Release/GodotSharp.dll"),
-                             ("WolEngine.dll", "managed/Release/WolEngine.dll")):
-            expected = hashlib.sha256((self.sdk / source).read_bytes()).hexdigest()
-            libraries = list(output.rglob(name))
-            if not libraries or any(hashlib.sha256(p.read_bytes()).hexdigest() != expected for p in libraries):
-                raise RuntimeError("The player did not retain the pinned Release library: " + name)
+                contents[file.relative_to(output).as_posix()] = file.read_bytes()
+        members = dict(contents)
+        if self.args.target == "android-arm64":
+            # A phone's player is one package. The game's own files are the assets it carries;
+            # the rest of the package belongs to the platform.
+            with zipfile.ZipFile(output / self.executable) as packed:
+                members = {name: packed.read(name) for name in packed.namelist() if not name.endswith("/")}
+            contents = {name: data for name, data in members.items() if name.startswith("assets/")}
+        elif self.args.target == "ios-arm64" and self.args.project_only:
+            # The unsigned export is the Xcode project itself. Its frameworks hold the engine's
+            # library, and the player's own files are the package the project carries.
+            contents = {name: data for name, data in members.items()
+                        if name.endswith(".pck") or ".framework/" in name}
+        elif self.args.target == "ios-arm64":
+            # The iOS package carries the application itself. Its frameworks are the platform's
+            # own code, and the player's own files are the package the application holds.
+            with zipfile.ZipFile(output / self.executable) as packed:
+                members = {name: packed.read(name) for name in packed.namelist() if not name.endswith("/")}
+            contents = {name: data for name, data in members.items()
+                        if name.startswith("Payload/") and ".framework/" not in name}
+        for name, data in contents.items():
+            # Godot's UID index is generated metadata, not an installed disc file.
+            if name.endswith(".godot/uid_cache.bin"):
+                continue
+            suffix = Path(name).suffix.lower()
+            if suffix == ".cs":
+                # A script travels as an empty identity; the code itself is in the assembly.
+                if data.strip():
+                    raise RuntimeError("C# source in player: " + name)
+                continue
+            if suffix in forbidden:
+                raise RuntimeError("Source, symbols or disc image in player: " + name)
+            if suffix in retail_formats:
+                raise RuntimeError("Retail disc file format in player: " + name)
+            if any(p in ("disc", "cache", "captures", "screenshots", "test-results", ".git", ".dependencies") for p in Path(name).parts):
+                raise RuntimeError("Private/development data in player: " + name)
+        for name, data in members.items():
+            signature = data[:12]
+            digest = hashlib.sha256(data).hexdigest()
+            if (len(data) >= 32 and digest in retail_hashes) or signature.startswith(b"PS-X EXE") or signature == b"\0" + b"\xff" * 10 + b"\0":
+                raise RuntimeError("Retail disc content/signature in player: " + name)
+        if self.args.target == "ios-arm64":
+            # The iOS player carries no managed assembly: its code is compiled ahead of time into
+            # the application's own framework. The package must hold the game's own data and the
+            # engine's own library.
+            if not any(member.endswith(".pck") for member in members):
+                raise RuntimeError("The iOS player did not carry the game's package.")
+            native = "libspatial.ios.template_release.arm64.framework"
+            if self.args.project_only:
+                # The unsigned export keeps the framework beside the project that links it.
+                if not any(native + "/" in member for member in members):
+                    raise RuntimeError("The export did not carry the engine's native library: " + native)
+            elif not any("Frameworks/" + native + "/" in member for member in members):
+                raise RuntimeError("The player did not carry the engine's native library: " + native)
+        else:
+            for name, source in (("GodotSharp.dll", ".dependencies/godot-api/api/Release/GodotSharp.dll"),
+                                 ("WolEngine.dll", "managed/Release/WolEngine.dll")):
+                expected = hashlib.sha256((self.sdk / source).read_bytes()).hexdigest()
+                libraries = [data for member, data in contents.items() if member.endswith("/" + name) or member == name]
+                if not libraries or any(hashlib.sha256(data).hexdigest() != expected for data in libraries):
+                    raise RuntimeError("The player did not retain the pinned Release library: " + name)
 
-        expected_core = hashlib.sha256((self.sdk / "portable/Release/WolEngine.Core.dll").read_bytes()).hexdigest()
-        libraries = list(output.rglob("WolEngine.Core.dll"))
-        if not libraries or any(hashlib.sha256(p.read_bytes()).hexdigest() != expected_core for p in libraries):
-            raise RuntimeError("The player did not retain the pinned portable core library")
+            expected_core = hashlib.sha256((self.sdk / "portable/Release/WolEngine.Core.dll").read_bytes()).hexdigest()
+            libraries = [data for member, data in contents.items() if member.endswith("/WolEngine.Core.dll") or member == "WolEngine.Core.dll"]
+            if not libraries or any(hashlib.sha256(data).hexdigest() != expected_core for data in libraries):
+                raise RuntimeError("The player did not retain the pinned portable core library")
+            if self.args.target == "android-arm64":
+                # The engine's native library travels as a native object of the application, not as a resource.
+                native = f"libspatial.{self.native_platform}.template_release.{self.arch}.{self.NATIVE_SUFFIX[self.native_platform]}"
+                if not any(member.endswith("/" + native) for member in members):
+                    raise RuntimeError("The player did not carry the engine's native library: " + native)
 
     def build(self):
         output = Path(self.args.output or self.root / "dist" / self.args.target).resolve()
@@ -298,12 +392,18 @@ class DesktopRelease:
         # A whitelist prevents local discs, caches, test assets and unrelated engine content entering the exporter.
         with tempfile.TemporaryDirectory(prefix="vagrant-export-", dir=self.cache) as temp:
             stage = Path(temp)
-            for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg", "runtime", "gameplay", "scenes"):
+            for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg", "runtime", "gameplay", "scenes", "editor"):
                 source = self.root / name
                 if source.is_dir():
                     shutil.copytree(source, stage / name, ignore=shutil.ignore_patterns("bin", "obj"))
                 else:
                     shutil.copy2(source, stage / name)
+            # The staged project builds against the target's platform, not the host's.
+            props = stage / "Directory.Build.props"
+            props.write_text(props.read_text().replace(
+                "<Project>",
+                "<Project>\n  <PropertyGroup>\n    <WolEngineTarget>" + self.args.target + "</WolEngineTarget>\n  </PropertyGroup>",
+                1))
             addon = stage / "addons/wol_engine"
             shutil.copytree(self.engine / "runtime", addon / "runtime")
             sdk = addon / "platforms" / self.args.target
@@ -314,9 +414,14 @@ class DesktopRelease:
             shutil.copytree(self.sdk / "portable", sdk / "portable")
             (addon / "native/bin").mkdir(parents=True)
             shutil.copy2(self.engine / "native/spatial.gdextension", addon / "native/spatial.gdextension")
-            suffix = {"linux": "so", "windows": "dll", "macos": "dylib"}[self.native_platform]
+            suffix = self.NATIVE_SUFFIX[self.native_platform]
             binary = self.engine / f"native/bin/libspatial.{self.native_platform}.template_release.{self.arch}.{suffix}"
             shutil.copy2(binary, addon / "native/bin" / binary.name)
+            # The editor loads the engine's own library while it exports, so the host's library
+            # stands beside the target's. The exporter leaves the host's library out of the package.
+            host_platform, host_arch, host_suffix = self.HOST_NATIVE[platform.system()]
+            host_binary = self.engine / f"native/bin/libspatial.{host_platform}.template_release.{host_arch}.{host_suffix}"
+            shutil.copy2(host_binary, addon / "native/bin" / host_binary.name)
             for configuration in ("Debug", "Release"):
                 destination = sdk / ".dependencies/godot-api/api" / configuration
                 destination.mkdir(parents=True)
@@ -330,12 +435,61 @@ class DesktopRelease:
             if numeric and all(c in "0123456789." for c in numeric):
                 text = text.replace('application/short_version="0.1.0"', f'application/short_version="{numeric}"')
                 text = text.replace('application/version="0.1.0"', f'application/version="{numeric}"')
+            if self.args.target == "android-arm64":
+                # The signing key stays outside the checkout; the staged preset carries it.
+                text = text.replace('keystore/release=""', f'keystore/release="{self.args.keystore}"')
+                text = text.replace('keystore/release_user=""', f'keystore/release_user="{self.args.keystore_user}"')
+                text = text.replace('keystore/release_password=""', f'keystore/release_password="{self.args.keystore_password}"')
+            if self.args.target == "ios-arm64":
+                # The Apple team and its signing identity stay outside the checkout; the staged
+                # preset carries them.
+                if self.args.project_only:
+                    # Without an Apple identity the export stops at the Xcode project, which
+                    # still builds the player's code and carries the engine's library.
+                    text = text.replace('application/export_project_only=false', 'application/export_project_only=true')
+                    text = text.replace('application/code_sign_identity_debug="Apple Development"',
+                                        'application/code_sign_identity_debug="-"')
+                    text = text.replace('application/code_sign_identity_release="Apple Distribution"',
+                                        'application/code_sign_identity_release="-"')
+                    if not self.args.team_id:
+                        text = text.replace('application/app_store_team_id=""', 'application/app_store_team_id="UNSIGNED"')
+                else:
+                    text = text.replace('application/app_store_team_id=""', f'application/app_store_team_id="{self.args.team_id}"')
+                    text = text.replace('application/code_sign_identity_release="Apple Distribution"',
+                                        f'application/code_sign_identity_release="{self.args.signing_identity}"')
             preset.write_text(text)
             # The editor loads Debug autoloads during import; the player is published as ExportRelease.
             self.run("dotnet", "build", stage / "Vagrant.csproj", "-c", "Debug", "--nologo")
             self.run("dotnet", "build", stage / "Vagrant.csproj", "-c", "ExportRelease", "--nologo")
             self.run(editor, "--headless", "--editor", "--import", "--path", stage, "--quit")
-            self.run(editor, "--headless", "--path", stage, "--export-release", self.preset, output / self.executable)
+            command = [editor, "--headless", "--path", stage, "--export-release", self.preset, output / self.executable]
+            if self.args.target == "android-arm64":
+                # A Gradle build works in the project's own Android source template, which the
+                # editor installs beside the export it belongs to.
+                command.append("--install-android-build-template")
+            self.run(*command)
+            if self.args.target == "ios-arm64":
+                # The ahead-of-time compiler's own packages are the runtime the application carries.
+                assets = stage / "obj/project.assets.json"
+                self.aot_packages = json.loads(assets.read_text()).get("libraries", {}) if assets.is_file() else {}
+                # The exporter builds the application with Xcode and leaves its project, its
+                # resources and the archive it made beside the package. Only the package is the
+                # release.
+                if not self.args.project_only:
+                    stem = Path(self.executable).stem
+                    leftovers = list(output.glob("*.xcodeproj")) + list(output.glob("*.xcarchive"))
+                    leftovers += [output / stem] + list(output.glob("*.pck"))
+                    for leftover in leftovers:
+                        if leftover.is_dir():
+                            shutil.rmtree(leftover)
+                        elif leftover.is_file():
+                            leftover.unlink()
+                    package = output / self.executable
+                    if not package.is_file():
+                        packages = list(output.glob("*.ipa"))
+                        if len(packages) != 1:
+                            raise RuntimeError("The iOS export did not produce an application package.")
+                        packages[0].rename(package)
         if self.native_platform == "macos":
             self.run("codesign", "--force", "--deep", "--sign", "-", "--preserve-metadata=entitlements", output / self.executable)
             self.run("codesign", "--verify", "--deep", "--strict", output / self.executable)
@@ -351,21 +505,45 @@ class DesktopRelease:
         # The self-contained .NET runtime is distributed under its own MIT/third-party notices.
         nuget = Path(os.environ.get("NUGET_PACKAGES", Path.home() / ".nuget/packages"))
         runtime_notices = 0
-        for deps in output.rglob("Vagrant.deps.json"):
-            for dependency in json.loads(deps.read_text()).get("libraries", {}):
+        dependencies = {deps.name: deps.read_text() for deps in output.rglob("Vagrant.deps.json")}
+        if self.args.target == "android-arm64":
+            # A phone's player carries its dependencies inside its own package.
+            with zipfile.ZipFile(output / self.executable) as packed:
+                for name in packed.namelist():
+                    if name.endswith("Vagrant.deps.json"):
+                        dependencies[name.rsplit("/", 1)[-1]] = packed.read(name).decode("utf-8")
+        packages = set()
+        for text in dependencies.values():
+            for dependency in json.loads(text).get("libraries", {}):
                 name, _, number = dependency.partition("/")
-                if "Microsoft.NETCore.App.Runtime." not in name:
+                if "Microsoft.NETCore.App.Runtime." in name:
+                    packages.add((name.removeprefix("runtimepack.").lower(), number))
+        if self.args.target == "ios-arm64":
+            # The iOS player carries no managed assembly: its code is compiled ahead of time, and
+            # the compiler that built it is the runtime the application carries.
+            for library, entry in self.aot_packages.items():
+                name, _, number = library.partition("/")
+                if entry.get("type") == "package" and ("ILCompiler" in name or "NETCore.App.Runtime" in name):
+                    packages.add((name.lower(), number))
+        for name, number in sorted(packages):
+            package = nuget / name / number
+            carried = 0
+            for filename in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"):
+                source = package / filename
+                if not source.is_file():
                     continue
-                package = nuget / name.removeprefix("runtimepack.").lower() / number
-                for filename in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"):
-                    source = package / filename
-                    if not source.is_file():
-                        raise RuntimeError("Missing .NET runtime notice: " + str(source))
-                    shutil.copy2(source, notices / f"DOTNET-{name}-{filename}")
-                    runtime_notices += 1
+                shutil.copy2(source, notices / f"DOTNET-{name}-{filename}")
+                runtime_notices += 1
+                carried += 1
+            if not carried:
+                raise RuntimeError("Missing .NET runtime notice: " + str(package))
         if runtime_notices == 0:
             raise RuntimeError("The self-contained .NET runtime/notices could not be identified.")
         native = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in output.rglob("*spatial*") if p.is_file()}
+        if self.args.target in ("android-arm64", "ios-arm64"):
+            with zipfile.ZipFile(output / self.executable) as packed:
+                native = {name.rsplit("/", 1)[-1]: hashlib.sha256(packed.read(name)).hexdigest()
+                          for name in packed.namelist() if "spatial" in name}
         manifest = {
             "version": version, "target": self.args.target,
             **identity,
@@ -376,8 +554,7 @@ class DesktopRelease:
             "disc_content_included": False, "engine_source_included": False,
         }
         (output / "BUILD.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        host = {"Linux": "linux-x64", "Windows": "windows-x64", "Darwin": "macos-universal"}[platform.system()]
-        if host == self.args.target:
+        if self.args.target in self.RUNNABLE and self.HOSTS[self.args.target] == {platform.system()}:
             executable = output / self.executable
             if platform.system() == "Darwin":
                 with (executable / "Contents/Info.plist").open("rb") as info:
@@ -401,10 +578,17 @@ if __name__ == "__main__":
     parser.add_argument("target", choices=DesktopRelease.TARGETS, nargs="?")
     parser.add_argument("--version", default="development")
     parser.add_argument("--output")
-    parser.add_argument("--vendor-runtime", nargs=3, metavar="SDK_ZIP", help="Vendor three upstream release SDKs; this maintainer operation is never run by CI")
+    parser.add_argument("--vendor-runtime", nargs="+", metavar="SDK_ZIP", help="Vendor the upstream release SDKs; this maintainer operation is never run by CI")
     parser.add_argument("--verify-projection", action="store_true", help="Run synthetic attached-rig projection checks without game data")
     parser.add_argument("--prepare", action="store_true", help="Prepare the public editor/templates against vendored API binaries for development")
     parser.add_argument("--audit", type=Path, help="Audit an existing player directory without building")
+    parser.add_argument("--keystore", help="Android signing key, kept outside the checkout")
+    parser.add_argument("--keystore-user", help="Android signing key's alias")
+    parser.add_argument("--keystore-password", help="Android signing key's password")
+    parser.add_argument("--team-id", help="Apple team that owns the iOS application")
+    parser.add_argument("--signing-identity", help="Apple signing identity for the iOS application")
+    parser.add_argument("--project-only", action="store_true",
+                        help="Export the iOS Xcode project without signing it, for a build check without an Apple identity")
     args = parser.parse_args()
     release = DesktopRelease(args)
     try:

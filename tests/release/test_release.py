@@ -115,7 +115,7 @@ class ReleasePreflightTests(unittest.TestCase):
         # Git does not preserve the old, now-empty installation directory.
         for name in ('project.godot', 'Vagrant.csproj', 'Vagrant.sln', 'Directory.Build.props', 'export_presets.cfg'):
             (self.root / name).write_text('deliberate project fixture')
-        for name in ('runtime', 'gameplay/installation', 'scenes', 'tests'):
+        for name in ('runtime', 'gameplay/installation', 'scenes', 'tests', 'editor'):
             (self.root / name).mkdir(parents=True)
         catalog = self.root / 'gameplay/installation/retail_digests.json'
         catalog.write_text('{"synthetic": "catalog fixture"}')
@@ -129,6 +129,11 @@ class ReleasePreflightTests(unittest.TestCase):
             (self.release.sdk / name).write_text('<Project/>')
         (self.release.engine / 'native/spatial.gdextension').write_text('deliberate extension fixture')
         (self.release.engine / 'native/bin/libspatial.windows.template_release.x86_64.dll').write_bytes(b'deliberate native fixture')
+        # The editor loads the host's own library while it exports, so the stage carries it too.
+        host_native = {'Linux': 'libspatial.linux.template_release.x86_64.so',
+                       'Windows': 'libspatial.windows.template_release.x86_64.dll',
+                       'Darwin': 'libspatial.macos.template_release.universal.dylib'}[release_module.platform.system()]
+        (self.release.engine / 'native/bin' / host_native).write_bytes(b'deliberate native fixture')
         api = self.root / 'api'
         for configuration in ('Debug', 'Release'):
             folder = api / 'api' / configuration
@@ -215,6 +220,116 @@ class VendorPlatformCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'implementation source'):
             self.release.vendor()
         self.assertFalse(self.release.engine.exists())
+
+
+class MobileReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / 'global.json').write_text(json.dumps({'sdk': {'version': '10.0.403', 'rollForward': 'latestPatch'}}))
+        (self.root / 'gameplay/installation').mkdir(parents=True)
+        (self.root / 'gameplay/installation/retail_digests.json').write_text(json.dumps({'synthetic': 'catalog fixture'}))
+        self.release = release_module.DesktopRelease.__new__(release_module.DesktopRelease)
+        self.release.root = self.root
+        self.release.cache = self.root / 'cache'
+        self.release.args = SimpleNamespace(target='ios-arm64', version='development', output=str(self.root / 'player'),
+                                            team_id=None, signing_identity=None, keystore=None,
+                                            keystore_user=None, keystore_password=None, project_only=False)
+        (self.release.preset, self.release.native_platform, self.release.arch,
+         self.release.executable) = release_module.DesktopRelease.TARGETS['ios-arm64']
+
+    def package(self, members):
+        output = self.root / 'player'
+        output.mkdir(exist_ok=True)
+        with zipfile.ZipFile(output / 'Project Vagrant.ipa', 'w') as packed:
+            for name, data in members.items():
+                packed.writestr(name, data)
+        return output
+
+    def test_ios_preflight_names_xcode_the_workload_the_team_and_the_identity(self):
+        def which(name):
+            return None if name == 'xcodebuild' else '/tools/' + name
+
+        def run(command, **kwargs):
+            if command[1:2] == ['workload']:
+                return subprocess.CompletedProcess(command, 0, 'android\n', '')
+            return subprocess.CompletedProcess(command, 0, '10.0.403\n', '')
+
+        with patch.object(release_module.platform, 'system', return_value='Darwin'), \
+             patch.object(release_module.shutil, 'which', side_effect=which), \
+             patch.object(release_module.subprocess, 'run', side_effect=run):
+            with self.assertRaises(RuntimeError) as failure:
+                self.release.preflight(managed=True)
+        message = str(failure.exception)
+        for expected in ('xcodebuild', 'dotnet workload install ios', '--team-id', '--signing-identity'):
+            self.assertIn(expected, message)
+
+    def test_ios_project_only_needs_no_apple_identity(self):
+        def which(name):
+            return None if name == 'xcodebuild' else '/tools/' + name
+
+        def run(command, **kwargs):
+            if command[1:2] == ['workload']:
+                return subprocess.CompletedProcess(command, 0, 'android\n', '')
+            return subprocess.CompletedProcess(command, 0, '10.0.403\n', '')
+
+        self.release.args.project_only = True
+        with patch.object(release_module.platform, 'system', return_value='Darwin'), \
+             patch.object(release_module.shutil, 'which', side_effect=which), \
+             patch.object(release_module.subprocess, 'run', side_effect=run):
+            with self.assertRaises(RuntimeError) as failure:
+                self.release.preflight(managed=True)
+        message = str(failure.exception)
+        self.assertIn('xcodebuild', message)
+        self.assertNotIn('--team-id', message)
+        self.assertNotIn('--signing-identity', message)
+
+    def test_ios_package_must_carry_the_game_data_and_the_engine_library(self):
+        output = self.package({
+            'Payload/Project Vagrant.app/Project Vagrant.pck': b'deliberate package fixture',
+            'Payload/Project Vagrant.app/Frameworks/libspatial.ios.template_release.arm64.framework/'
+            'libspatial.ios.template_release.arm64': b'deliberate native fixture',
+        })
+        self.release.audit(output)
+        with self.assertRaisesRegex(RuntimeError, "the game's package"):
+            self.release.audit(self.package({
+                'Payload/Project Vagrant.app/Frameworks/libspatial.ios.template_release.arm64.framework/'
+                'libspatial.ios.template_release.arm64': b'deliberate native fixture',
+            }))
+        with self.assertRaisesRegex(RuntimeError, 'native library'):
+            self.release.audit(self.package({
+                'Payload/Project Vagrant.app/Project Vagrant.pck': b'deliberate package fixture',
+            }))
+
+    def test_ios_package_must_carry_no_retail_content(self):
+        disc = b'PS-X EXE' + b'\0' * 16
+        output = self.package({
+            'Payload/Project Vagrant.app/Project Vagrant.pck': b'deliberate package fixture',
+            'Payload/Project Vagrant.app/Frameworks/libspatial.ios.template_release.arm64.framework/'
+            'libspatial.ios.template_release.arm64': b'deliberate native fixture',
+            'Payload/Project Vagrant.app/disc.bin': disc,
+        })
+        with self.assertRaisesRegex(RuntimeError, 'Retail disc content'):
+            self.release.audit(output)
+
+
+    def test_ios_project_must_carry_the_game_data_and_the_engine_library(self):
+        self.release.args.project_only = True
+        output = self.root / 'player'
+        (output / 'Project Vagrant/dylibs/addons/wol_engine/native/bin').mkdir(parents=True)
+        (output / 'Project Vagrant.pck').write_bytes(b'deliberate package fixture')
+        (output / 'Project Vagrant/dylibs/addons/wol_engine/native/bin/'
+                  'libspatial.ios.template_release.arm64.framework').mkdir()
+        (output / 'Project Vagrant/dylibs/addons/wol_engine/native/bin/'
+                  'libspatial.ios.template_release.arm64.framework/'
+                  'libspatial.ios.template_release.arm64').write_bytes(b'deliberate native fixture')
+        self.release.audit(output)
+        (output / 'Project Vagrant/dylibs/addons/wol_engine/native/bin/'
+                 'libspatial.ios.template_release.arm64.framework/'
+                 'libspatial.ios.template_release.arm64').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'native library'):
+            self.release.audit(output)
 
 
 if __name__ == '__main__':

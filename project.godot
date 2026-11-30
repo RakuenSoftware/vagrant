@@ -29,6 +29,7 @@ InputBindings="*res://addons/wol_engine/runtime/controls/InputBindings.cs"
 AudioSettings="*res://runtime/AudioSettings.cs"
 CharacterQuality="*res://runtime/CharacterQuality.cs"
 FieldLighting="*res://runtime/FieldLighting.cs"
+TouchPad="*res://runtime/TouchPad.cs"
 
 [display]
 
@@ -41,6 +42,10 @@ window/dpi/allow_hidpi=true
 [dotnet]
 
 project/assembly_name="Vagrant"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://editor/MobileNative/plugin.cfg")
 
 [input]
 
