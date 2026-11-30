@@ -184,15 +184,13 @@ All remaining actor lifecycle, room, tile, palette, weather, sky, effect and
 field rule commands bind to typed `FieldCommand` records at load time;
 `FieldView` no longer parses `JsonElement` or `GDictionary` event arguments.
 
-The matching wol-engine source revision is
-`a4e8d40395801993c0036dcef95101cc9f412aa9` on `refactor/portable-flow-runtime`.
-Use a locally built SDK from that revision for development. The default build
-and preview CI use the checked-in SDK, which predates the portable flow and
-field command contracts.
-
-The current vendored SDK contains `IAssetBackend`, `RiggedModel`, `GodotAssetBackend`
-and `RiggedModel3D` on all three desktop targets. `addons/wol_engine/VENDOR.json` records the qualified upstream release
-and archive checksums; ordinary builds use these binaries directly.
+The vendored wol-engine SDK matches `3ae30abd5a5be4ed11299419d007728c08effbfa`
+(`runtime-3ae30abd5a5be4ed11299419d007728c08effbfa`), which includes the
+portable flow runtime, field/camera/screen/dialogue/audio/imaging contracts,
+`IAssetBackend`, `RiggedModel`, `GodotAssetBackend`, and `RiggedModel3D` on all
+three desktop targets. `addons/wol_engine/VENDOR.json` records the qualified
+upstream release and archive checksums; ordinary builds and preview CI use these
+binaries directly.
 
 For future contract changes, qualify and publish the engine change, then vendor
 its three desktop SDKs with the existing release tool before merging/releasing
