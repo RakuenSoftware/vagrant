@@ -3,6 +3,13 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Battle;
+using Wol.Games.Vagrant.Field;
+using Wol.Games.Vagrant.Installation;
+using Wol.Games.Vagrant.Runtime;
+using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
+
+using Phase = Wol.Games.Vagrant.Battle.BattlePhase;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -20,166 +27,103 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// </list>
 /// RISK rises by the blade's cost with each attack and falls over time, faster with the weapon sheathed; hit and
 /// magic points come back at the same pace.
-/// Hostile characters with their weapons drawn close on Ashley once she is within 1536 units, wait, then attack
-/// through the same sphere and rules after 31 frames. The retail AI routine is hand-written assembly that was not
-/// read, so their pacing is an inference.
+/// Hostile characters with their weapons drawn fight by BATTLE.PRG's enemy AI (FieldEnemies.cs): they perceive,
+/// plan, take turns to telegraph and act, and move as it has them.
 /// </summary>
-public sealed class FieldBattle
+public sealed partial class FieldBattle : IBattleHost
 {
     /// <summary>Animations by slot: draw, sheathe, attacks low, level and high, flinch front/back, Ashley's flinches, death.</summary>
     public const int Draw = 9, Sheathe = 10, AttackLow = 72, Attack = 73, AttackHigh = 74, FlinchFront = 64, FlinchBack = 66, AshleyFlinchFront = 68, AshleyFlinchBack = 69, Death = 70;
     /// <summary>
     /// Status effects by effect id: lowering strength, intelligence and agility (1 to 3), slowing (5), raising them
     /// (6 to 8), quickening (10), silence (11), regeneration (13), paralysis (15), poison (16), numbness (17) and curse
-    /// (18). Statuses last 15 seconds, slowing and quickening 20; regeneration, poison and curse last until cured.
+    /// (18). Each sets a status bit (<see cref="StatusBit"/>), which lasts by its group's timer (<see cref="Combatant.SetStatus"/>).
     /// </summary>
-    public const int Degenerate = 1, Psychodrain = 2, Leadbones = 3, Slow = 5, Herakles = 6, Enlighten = 7, Invigorate = 8,
-        Quicken = 10, Silence = 11, Regen = 13, Paralysis = 15, Poison = 16, Numbness = 17, Curse = 18;
+    public const int Degenerate = BattleStatus.Degenerate, Psychodrain = BattleStatus.Psychodrain, Leadbones = BattleStatus.Leadbones,
+        Slow = BattleStatus.Slow, Herakles = BattleStatus.Herakles, Enlighten = BattleStatus.Enlighten, Invigorate = BattleStatus.Invigorate,
+        Quicken = BattleStatus.Quicken, Silence = BattleStatus.Silence, Regen = BattleStatus.Regen, Paralysis = BattleStatus.Paralysis,
+        Poison = BattleStatus.Poison, Numbness = BattleStatus.Numbness, Curse = BattleStatus.Curse;
 
-    /// <summary>How long a status lasts, in 30 Hz frames, or -1 until cured.</summary>
-    public static int Duration(int status) => status switch
+    /// <summary>Builds a portable <see cref="BattleGear"/> backed by a Godot inventory dictionary record.</summary>
+    public static BattleGear GearFrom(GDictionary record)
     {
-        Slow or Quicken => 20 * 30, Regen or Poison or Curse => -1, _ => 15 * 30,
-    };
-
-    /// <summary>Names for the limbs of a character built like Ashley.</summary>
-    public const float DetectRange = 1536;
-    /// <summary>Frames an enemy waits between attacks, and how long its sphere is open before it strikes.</summary>
-    public const int EnemyPause = 60, EnemyWindUp = 31;
-
-    /// <summary>Equipment as battle reads it: strength and agility, DP, and type, class and affinity values.</summary>
-    public sealed class Gear
-    {
-        public int Id, Strength, Intelligence, Agility, Dp, MaxDp, Pp, MaxPp;
-        public int[] Types = new int[4], Classes = new int[8], Affinities = new int[8];
-        /// <summary>The inventory record it was read from, which wear and PP are written back to.</summary>
-        public GDictionary? Record;
-        /// <summary>The special effects of the gems set in it (a gem record's byte 4).</summary>
-        public readonly HashSet<int> Effects = new();
-
-        public bool Has(int effect) => Effects.Contains(effect);
-
-        /// <summary>Wears it down by <paramref name="amount"/> DP, to no less than none.</summary>
-        public void Wear(int amount)
+        int[] Ints(string key, int count) { var a = record.GetValueOrDefault(key, new Godot.Collections.Array()).AsGodotArray(); var v = new int[count]; for (int i = 0; i < count && i < a.Count; i++) v[i] = a[i].AsInt32(); return v; }
+        return new BattleGear
         {
-            if (MaxDp <= 0 || amount <= 0) return;
-            Dp = Math.Max(0, Dp - amount);
-            if (Record != null) Record["dp"] = Dp;
-        }
-
-        /// <summary>Adds <paramref name="amount"/> PP, to no more than its most.</summary>
-        public void Gain(int amount)
-        {
-            if (MaxPp <= 0 || amount <= 0) return;
-            Pp = Math.Min(MaxPp, Pp + amount);
-            if (Record != null) Record["pp"] = Pp;
-        }
-
-        public static Gear From(GDictionary record)
-        {
-            int[] Ints(string key, int count) { var a = record.GetValueOrDefault(key, new Godot.Collections.Array()).AsGodotArray(); var v = new int[count]; for (int i = 0; i < count && i < a.Count; i++) v[i] = a[i].AsInt32(); return v; }
-            return new Gear
+            Id = record.GetValueOrDefault("id", 0).AsInt32(),
+            Strength = record.GetValueOrDefault("strength", 0).AsInt32(),
+            Intelligence = record.GetValueOrDefault("intelligence", 0).AsInt32(),
+            Agility = record.GetValueOrDefault("agility", 0).AsInt32(),
+            Dp = record.GetValueOrDefault("dp", 0).AsInt32(),
+            MaxDp = record.GetValueOrDefault("max_dp", 0).AsInt32(),
+            Pp = record.GetValueOrDefault("pp", 0).AsInt32(),
+            MaxPp = record.GetValueOrDefault("max_pp", 0).AsInt32(),
+            Types = Ints("types", 4),
+            Classes = Ints("classes", 8),
+            Affinities = Ints("affinities", 8),
+            OnDpChanged = dp => record["dp"] = dp,
+            OnPpChanged = pp => record["pp"] = pp,
+            ReadBaseValue = (affinity, index) =>
             {
-                Id = record.GetValueOrDefault("id", 0).AsInt32(), Strength = record.GetValueOrDefault("strength", 0).AsInt32(), Intelligence = record.GetValueOrDefault("intelligence", 0).AsInt32(), Agility = record.GetValueOrDefault("agility", 0).AsInt32(),
-                Dp = record.GetValueOrDefault("dp", 0).AsInt32(), MaxDp = record.GetValueOrDefault("max_dp", 0).AsInt32(),
-                Pp = record.GetValueOrDefault("pp", 0).AsInt32(), MaxPp = record.GetValueOrDefault("max_pp", 0).AsInt32(),
-                Record = record,
-                Types = Ints("types", 4), Classes = Ints("classes", 8), Affinities = Ints("affinities", 8),
-            };
+                var own = record.GetValueOrDefault(affinity ? "affinities" : "classes", new Godot.Collections.Array()).AsGodotArray();
+                return index < own.Count ? own[index].AsInt32() : null;
+            },
+            WriteBaseValue = (affinity, index, value) =>
+            {
+                var own = record.GetValueOrDefault(affinity ? "affinities" : "classes", new Godot.Collections.Array()).AsGodotArray();
+                if (index < own.Count) own[index] = value;
+            },
+        };
+    }
+
+    public sealed partial class Combatant : BattleFighter
+    {
+        public EventActor Actor = null!;
+        /// <summary>Whether Ashley can take it as a target: a living, present enemy that is not vanished (a hopper mid-hop).</summary>
+        public bool Targetable => Hostile && !Dead && Hp > 0 && !Suspended && Actor.Visible;
+
+        /// <summary>
+        /// Takes its attack sphere from its weapon's range record (x, y, z and angle): each radius the range and its
+        /// reach, 32 units a point (BATTLE.PRG 0x8006b3c0), and the angle's pitch.
+        /// </summary>
+        public void Reaching(Godot.Collections.Array range)
+        {
+            SetWeaponRange(
+                range.Count > 0 ? range[0].AsInt32() : 0,
+                range.Count > 1 ? range[1].AsInt32() : 0,
+                range.Count > 2 ? range[2].AsInt32() : 0,
+                range.Count > 3 ? range[3].AsInt32() : 0);
+            Range = new Vector3(AttackRange.X, AttackRange.Y, AttackRange.Z);
         }
 
-        /// <summary>Worn-down DP as a percentage of the most.</summary>
-        public int Worn => MaxDp > 0 ? (MaxDp - Dp) * 100 / MaxDp : 0;
-    }
-
-    /// <summary>A limb: its hit points, agility bonus, type and affinity defences, armour, damage split and bone.</summary>
-    public sealed class Limb
-    {
-        public int Hp, MaxHp, Agility, Bone = -1;
-
-        /// <summary>The model part the limb is (its first bone's body part: 1 HEAD, 2 R.ARM, 3 L.ARM, 4 LEGS, 6 BODY...), or 0 when the rig does not say.</summary>
-        public int Part;
-        public int[] Types = new int[4], Affinities = new int[8], Split = new int[6];
-        public Gear Armour = new();
-    }
-
-    public sealed class Combatant
-    {
-        /// <summary>The limb a spell or blow on the whole character lands on: its record's (byte 0x32), else its first.</summary>
-        public int DefaultLimb = -1;
-        public int Struck => DefaultLimb >= 0 && DefaultLimb < Limbs.Count && Limbs[DefaultLimb].MaxHp > 0 ? DefaultLimb : Limbs.FindIndex(l => l.MaxHp > 0);
-
-        public EventActor Actor = null!;
-        public string Name = "";
-        public int Category, Hp, MaxHp, Mp, MaxMp, Strength, Intelligence, Agility, WeaponStrength, WeaponAgility, Class, Risk, DamageType = 1, Cost;
-        public Gear Blade = new(), Shield = new(), Accessory = new();
-        public readonly List<Limb> Limbs = new();
-        /// <summary>The actions its limbs list (0 is none), from which an enemy picks its moves.</summary>
-        public readonly List<int> Actions = new();
         /// <summary>
-        /// How far it sees (sight ranges by bits 18 to 20 of its record's AI word: 384, 512, 768, 896, 1024, 1536,
-        /// 1792 or 8192 units, at most 1536), within what cone (bits 16 and 17: 360, 190, 85 or 40 degrees), and its
-        /// pause between moves (the middle value of its timing preset, bits 4 to 6). Once it has seen Ashley it keeps
-        /// after her.
+        /// How an enemy moves on foot: the one movement Ashley's is (BATTLE.PRG 0x800a5280), at its record's speeds, its
+        /// rises above a step walls and its drops fallen; null for Ashley, whom the player moves.
         /// </summary>
-        public float Sight = DetectRange, Cone = 360;
-        public int Pause = EnemyPause;
-        public bool Engaged;
-
-        /// <summary>Statuses by effect id, with the frames each has left (-1 lasts until cured).</summary>
-        public readonly Dictionary<int, int> Statuses = new();
-
-        public bool Has(int status) => Statuses.ContainsKey(status);
-
-        /// <summary>A stat with its statuses: a tenth less for a lowering one (or curse), a tenth more for a raising one.</summary>
-        public int Scaled(int value, int lower, int raise) =>
-            value * (100 - (Has(lower) ? 10 : 0) - (Has(Curse) ? 10 : 0) + (Has(raise) ? 10 : 0)) / 100;
-
-        public int EffectiveStrength => Scaled(Strength, Degenerate, Herakles);
-        public int EffectiveIntelligence => Scaled(Intelligence, Psychodrain, Enlighten);
-        public int EffectiveAgility => Scaled(Agility, Leadbones, Invigorate);
+        public FieldPlayer? Mover;
         public Vector3 Range;
-        public int Reach;
-        public bool Hostile, Marked, Drawn, Dead;
         /// <summary>What it may drop when felled (its record's drop table) and its room record's three items.</summary>
         public GDictionary? Drops;
         public Godot.Collections.Array? DropItems;
-        /// <summary>The enemy's countdown to its next move.</summary>
-        public int Timer;
-        /// <summary>
-        /// The frames since it set out to act (0 while it is not): its balloon's dots grow over the first 24, the jagged
-        /// balloon holds to 120, and then it acts (BATTLE.PRG 0x800DBFE4).
-        /// </summary>
-        public int Telegraph;
-        /// <summary>Frames of the jagged balloon after it has acted, and of the rest before it may set out again.</summary>
-        public int Alert, Rest;
-        /// <summary>Which side of its head its balloon stands (0 right, 1 left), turned as it crosses Ashley.</summary>
-        public int BalloonSide;
-        /// <summary>The enemy's route to Ashley, and frames until it looks for a new one.</summary>
-        public List<Vector3> Route = new();
-        public int RouteAge;
-        public string Set = "base";
-        /// <summary>The animation set it fights by while its weapon is drawn.</summary>
-        public string BattleSet = "battle";
+        /// <summary>How it moves (BATTLE.PRG 0x800e6828, by its movement profiles' flags): walking, hopping or flying.</summary>
+        public Gait Gait;
+        public Vector3 HopTo;
         /// <summary>The weapon model in the character's hand, shown while it is drawn.</summary>
         public Node3D? Weapon;
-        /// <summary>Its own weapon model's asset, which an event's weapon model (5c) may stand in for until restored.</summary>
-        public string OwnWeapon = "";
         /// <summary>The shield model on its arm, shown with the weapon.</summary>
         public Node3D? ShieldModel;
-        /// <summary>Taken out of the battle while an event runs (55).</summary>
-        public bool Suspended;
     }
 
-    private enum Phase { Free, Drawing, Sheathing, Sphere, Striking, WindUp, Dying, Over, Casting }
-
+    private readonly BattleSession _session = new();
     private readonly FieldView _view;
     private readonly RandomNumberGenerator _random = new();
+    private readonly BattleResolver _resolver;
+    private readonly BattlePlanner _planner;
     public readonly Dictionary<string, Combatant> Combatants = new();
     public Combatant? Ashley { get; private set; }
-    public bool Drawn { get; private set; }
-    private Phase _phase = Phase.Free;
-    private int _frames;
+    public bool Drawn { get => _session.Drawn; private set => _session.Drawn = value; }
+    private Phase _phase { get => _session.Phase; set => _session.Phase = value; }
+    private int _frames { get => _session.Frames; set => _session.Frames = value; }
     private readonly List<(Combatant Who, List<int> Parts)> _targets = new();
     private int _target, _part;
     private Combatant? _attacker, _victim;
@@ -187,6 +131,9 @@ public sealed class FieldBattle
     /// <summary>The 30 Hz frame count, for RISK and recovery.</summary>
     private long _tick;
     private bool _struck;
+
+    /// <summary>The blow under way, resolved as it started, which lands at its hit.</summary>
+    private BattleResolution? _blow;
     private int _landAt;
     private FieldPlayer? _player;
     private Func<string, bool> _pressed = _ => false;
@@ -202,14 +149,16 @@ public sealed class FieldBattle
     /// <summary>An enemy Ashley fells, with the action that felled it (1 an attack, a chain ability's id, 184 and on an art).</summary>
     public event Action<Combatant, int>? Felled;
     /// <summary>Whether Ashley has fallen.</summary>
-    public bool GameOver => _phase == Phase.Over;
+    public bool GameOver => _session.GameOver;
     /// <summary>Whether time is stopped for the attack sphere.</summary>
-    public bool Paused => _phase is Phase.Sphere;
+    public bool Paused => _session.Paused;
+    /// <summary>The character or object currently selected in the attack or spell sphere.</summary>
+    public Combatant? SphereTarget => Paused && _target < _targets.Count ? _targets[_target].Who : null;
     /// <summary>Whether an action holds Ashley in place, or she is still reeling from a hit.</summary>
-    public bool Busy => _phase != Phase.Free || _stagger > 0;
+    public bool Busy => _session.Busy;
     /// <summary>Raised as Ashley's strike ends, when a reclaim due may open.</summary>
     public event Action? AshleyActed;
-    private int _stagger;
+    private int _stagger { get => _session.Stagger; set => _session.Stagger = value; }
 
     private BattleHud? _hud;
     /// <summary>The HUD (HP, MP, RISK, the figure and the puzzle timer), once built.</summary>
@@ -222,10 +171,12 @@ public sealed class FieldBattle
         _status.Visible = shown;
     }
     /// <summary>The abilities Ashley has set to Circle, Triangle and Square: chains when she attacks, defenses when struck.</summary>
-    public readonly int[] ChainSlots = new int[3], DefenseSlots = new int[3];
+    /// <summary>The abilities on Circle, Triangle and Square (0 none): the field's own arrays, shared, so a choice made in the menu outlives the room.</summary>
+    public int[] ChainSlots { get; private set; } = new int[3];
+    public int[] DefenseSlots { get; private set; } = new int[3];
     private static readonly string[] SlotButtons = { "ps_circle", "ps_triangle", "ps_square" };
-    /// <summary>Frames left to chain onto, or defend against, the hit that just landed; the hit's damage; the chain so far.</summary>
-    private int _lastDamage, _chain;
+    /// <summary>The chain so far.</summary>
+    private int _chain;
     // The strike's timing (BATTLE.PRG 0x80078AB4): whether a press was graded yet, and the last button that linked.
     private bool _attempted;
     /// <summary>The last press's grade (0 too fast to 4 too slow; -1 none yet) and how many were graded, for the checks.</summary>
@@ -233,23 +184,35 @@ public sealed class FieldBattle
     public int Grades { get; private set; }
     /// <summary>While Ashley's strike plays, its frames from the hit (negative before it); null otherwise.</summary>
     public int? AshleyStrikeFrame => _phase == Phase.Striking && _attacker == Ashley && _attacker != null ? _landAt - _frames : null;
+    /// <summary>While a blow lands on Ashley, its frames from the hit; null once a defense was attempted.</summary>
+    public int? AshleyDefenseFrame => _phase == Phase.Striking && _victim == Ashley && _victim != null && !_attempted ? _landAt - _frames : null;
     private int _lastButton = -1;
     private Combatant? _lastStruck;
 
     public FieldBattle(FieldView view, Node hud)
     {
         _view = view;
+        _resolver = new BattleResolver(view.Content.Field, n => n <= 0 ? 0 : _random.RandiRange(0, n - 1))
+        {
+            OnLineOfFire = LineOfFire,
+            OnKillCounted = () => _view.CountKill(),
+            OnSetFlag = flag => _view.Flags[flag] = 1,
+            OnGearNotice = (owner, piece) => owner is Combatant c ? Told(c, piece) : null,
+        };
+        _planner = new BattlePlanner(view.Content.Field, _random.Randi);
         // The retail HUD, drawn from the installed HUD page; without it, a line of text.
         if (view.Content.Has("hud"))
             try
             {
                 _hud = new BattleHud { Name = "BattleHud" };
                 var hudData = view.Content.Data("hud");
-                _hud.Configure(view.Content.Texture("hud_digits"), view.Content.Texture("hud_labels"),
-                    hudData.ContainsKey("battle_mode") ? view.Content.Texture("hud_battle_mode") : null,
-                    hudData.ContainsKey("emotes") ? view.Content.Texture("hud_emotes") : null,
-                    hudData.GetValueOrDefault("font", default).AsGodotDictionary(), view.Content.Texture("hud_page_976"));
-                if (hudData.ContainsKey("chain_cue")) _hud.ChainCue = view.Content.Texture("hud_chain_cue");
+                _hud.Configure(view.Content.ScreenTexture("hud_digits", true), view.Content.ScreenTexture("hud_labels", true),
+                    hudData.ContainsKey("battle_mode") ? view.Content.ScreenTexture("hud_battle_mode") : null,
+                    hudData.ContainsKey("emotes") ? view.Content.ScreenTexture("hud_emotes") : null,
+                    view.Content.HudLettering, view.Content.ScreenTexture("hud_page_976", true));
+                if (hudData.ContainsKey("chain_cue")) _hud.ChainCue = view.Content.ScreenTexture("hud_chain_cue");
+                if (view.Content.Has("hud_cursor")) _hud.StatusPage = view.Content.ScreenTexture("hud_cursor", true);
+                _hud.NoticePage = view.Content.ScreenTexture("hud_page_848", true);
                 hud.AddChild(_hud);
             }
             catch (System.IO.IOException) { _hud = null; }
@@ -259,13 +222,15 @@ public sealed class FieldBattle
         _status.AddThemeConstantOverride("outline_size", 4);
         hud.AddChild(_status);
         if (_hud != null) _status.Position = new Vector2(16, 150);
+        // The enemies' map of the room is made as the room loads (BATTLE.PRG 0x80089888 calls 0x800e6f9c).
+        Survey();
     }
 
     /// <summary>
     /// Takes a character into battle with its record's statistics: its weapon, shield and accessory, and its limbs,
     /// each aimed at through the rig bone in <paramref name="limbBones"/>.
     /// </summary>
-    public Combatant Enlist(EventActor actor, GDictionary stats, bool hostile, bool marked, bool drawn, Godot.Collections.Array? limbBones = null, Godot.Collections.Array? limbParts = null)
+    public Combatant Enlist(EventActor actor, GDictionary stats, bool hostile, bool marked, bool drawn, Godot.Collections.Array? limbBones = null, Godot.Collections.Array? limbParts = null, int stance = 2)
     {
         var weapon = stats["weapon"].AsGodotDictionary();
         var range = weapon["range"].AsGodotArray();
@@ -276,46 +241,86 @@ public sealed class FieldBattle
             Strength = stats["strength"].AsInt32(), Intelligence = stats.GetValueOrDefault("intelligence", 0).AsInt32(), Agility = stats["agility"].AsInt32(), Class = stats.GetValueOrDefault("class", 0).AsInt32(),
             WeaponStrength = weapon["strength"].AsInt32(), WeaponAgility = weapon["agility"].AsInt32(),
             DamageType = Math.Clamp(weapon.GetValueOrDefault("damage_type", 1).AsInt32(), 1, 3), Cost = weapon.GetValueOrDefault("cost", 0).AsInt32(),
-            Blade = Gear.From(weapon), Shield = Gear.From(stats.GetValueOrDefault("shield", new GDictionary()).AsGodotDictionary()),
-            Accessory = Gear.From(stats.GetValueOrDefault("accessory", new GDictionary()).AsGodotDictionary()),
-            Range = new Vector3(range[0].AsInt32() + reach, range[1].AsInt32() + reach, range[2].AsInt32() + reach) * 32, Reach = reach,
-            Hostile = hostile, Marked = marked, Drawn = drawn, Timer = EnemyPause,
+            CostKind = weapon.GetValueOrDefault("cost_kind", 0).AsInt32(),
+            Blade = GearFrom(weapon), Shield = GearFrom(stats.GetValueOrDefault("shield", new GDictionary()).AsGodotDictionary()),
+            Accessory = GearFrom(stats.GetValueOrDefault("accessory", new GDictionary()).AsGodotDictionary()),
+            Reach = reach,
+            Hostile = hostile, Marked = marked, Drawn = drawn,
             Category = weapon.GetValueOrDefault("category", 0).AsInt32(),
             DefaultLimb = stats.GetValueOrDefault("default_limb", -1).AsInt32(),
         };
+        if (actor.Id != "slot:0")
+        {
+            // Its movement profiles' flags set how it moves (0x800e6828): 0x30 flies, 0x08 hops, else it walks (0x42) at
+            // the first walking profile's speed (0x800def8c), or stands when none walks; a flyer or hopper by the speed
+            // of the profile with its flag (a hop reaching 128 units a point of it, 0x800e638c).
+            var profiles = new List<(int Flags, int Speed)>();
+            foreach (var profile in stats.GetValueOrDefault("moves", new Godot.Collections.Array()).AsGodotArray())
+                profiles.Add((profile.AsGodotArray()[0].AsInt32(), profile.AsGodotArray()[1].AsInt32() * 9 / 10));
+            int flags = 0;
+            foreach (var (f, _) in profiles) flags |= f;
+            combatant.Gait = (flags & 0x30) != 0 ? Gait.Fly : (flags & 0x08) != 0 ? Gait.Hop : Gait.Walk;
+            // A walker closing in runs whenever a profile lets it (flags 0x84; the approach, 0x800e24ec, asks to run past
+            // 10 units, 0x800e4fb0), else walks (0x42), at that profile's speed.
+            foreach (int mask in combatant.Gait switch { Gait.Fly => new[] { 0x30 }, Gait.Hop => new[] { 0x08 }, _ => new[] { 0x84, 0x42 } })
+            {
+                foreach (var (f, speed) in profiles) if ((f & mask) != 0) { combatant.Speed = combatant.Gait == Gait.Hop ? speed * 128 : speed; combatant.Runs = mask == 0x84; break; }
+                if (combatant.Speed > 0) break;
+            }
+            combatant.Mover = new FieldPlayer(actor, _view.FloorAt, _view.Stairs) { Crowded = Crowded, Climbs = false, Animates = false, Turns = false, WalkSpeed = combatant.Gait == Gait.Walk ? combatant.Speed : 0 };
+            if (_view.FloorAt(actor.Position) is { } under) combatant.Altitude = under - actor.Position.Y;
+        }
+        combatant.Centre = _view.Content.Character(actor.Character).GetValueOrDefault("centre", -200).AsInt32() * Installation.CharacterConversion.ModelScale;
+        // Its girth and height from its model (actor +0x63c and +0x63e), which size it in a line of fire.
+        combatant.Girth = _view.Content.Character(actor.Character).GetValueOrDefault("girth", 63).AsInt32();
+        combatant.Height = _view.Content.Character(actor.Character).GetValueOrDefault("height", 128).AsInt32();
+        combatant.CollisionRadius = _view.Content.Character(actor.Character)["collision_radius"].AsInt32();
+        combatant.CollisionHeight = _view.Content.Character(actor.Character)["collision_height"].AsInt32();
+        combatant.Reaching(range);
         // Ashley fights by the set for her weapon's category; others by their one battle set.
         if (actor.Id == "slot:0" && actor.HasClip($"bt{combatant.Category:X}_1")) combatant.BattleSet = $"bt{combatant.Category:X}";
         combatant.Set = drawn ? combatant.BattleSet : "base";
+        // Its immunities, and with them (a negative word) immunity to magic as status bit 31 (BATTLE.PRG 0x80076cec).
+        combatant.Immunity = (uint)stats.GetValueOrDefault("immunity", 0L).AsInt64();
+        if ((combatant.Immunity & 0x80000000) != 0) combatant.Status = 0x80000000;
         long ai = stats.GetValueOrDefault("ai", 0L).AsInt64();
-        if (ai != 0)
-        {
-            combatant.Sight = Math.Min(DetectRange, new[] { 384f, 512, 768, 896, 1024, 1536, 1792, 8192 }[(ai >> 18) & 7]);
-            combatant.Cone = new[] { 360f, 190, 85, 40 }[(ai >> 16) & 3];
-            combatant.Pause = new[] { 5400, 30, 60, 15, 300, 60, 60, 60 }[(ai >> 4) & 7];
-            combatant.Pause = Math.Clamp(combatant.Pause, 15, 300);
-            combatant.Timer = combatant.Pause;
-        }
+        combatant.LastResorts = stats.GetValueOrDefault("last_resorts", false).AsBool();
+        combatant.WeighsLightly = stats.GetValueOrDefault("weighs_lightly", false).AsBool();
+        combatant.RecoveryBonus = stats.GetValueOrDefault("recovery", 0).AsInt32();
+        if (stats.GetValueOrDefault("slowing_limbs", new Godot.Collections.Array()).AsGodotArray() is { Count: 2 } slowing)
+            combatant.SlowingLimbs = (slowing[0].AsInt32(), slowing[1].AsInt32());
+        combatant.Routes = (ai & 1 << 14) != 0;
         var limbs = stats.GetValueOrDefault("limbs", new Godot.Collections.Array()).AsGodotArray();
         for (int i = 0; i < limbs.Count; i++)
         {
             var record = limbs[i].AsGodotDictionary();
             int hp = record["hp"].AsInt32();
             if (hp == 0) continue;
-            var limb = new Limb
+            var limb = new BattleLimb
             {
-                Hp = hp, MaxHp = hp, Agility = record["agility"].AsInt32(), Armour = Gear.From(record["armour"].AsGodotDictionary()),
+                Hp = hp, MaxHp = hp, Agility = record["agility"].AsInt32(), Armour = GearFrom(record["armour"].AsGodotDictionary()),
+                ChainEvasion = record.GetValueOrDefault("chain_evasion", 0).AsInt32(),
                 Bone = limbBones != null && i < limbBones.Count ? limbBones[i].AsInt32() : -1,
                 Part = limbParts != null && i < limbParts.Count ? limbParts[i].AsInt32() : 0,
             };
             for (int k = 0; k < 4; k++) limb.Types[k] = record["types"].AsGodotArray()[k].AsInt32();
             for (int k = 0; k < 8; k++) limb.Affinities[k] = record["affinities"].AsGodotArray()[k].AsInt32();
             for (int k = 0; k < 6; k++) limb.Split[k] = record["split"].AsGodotArray()[k].AsInt32();
-            while (combatant.Limbs.Count < i) combatant.Limbs.Add(new Limb());
+            while (combatant.Limbs.Count < i) combatant.Limbs.Add(new BattleLimb());
             combatant.Limbs.Add(limb);
-            foreach (var action in record["actions"].AsGodotArray()) if (action.AsInt32() != 0) combatant.Actions.Add(action.AsInt32());
+            for (int k = 0; k < 4; k++) limb.Actions[k] = record["actions"].AsGodotArray()[k].AsInt32();
         }
+        // Its side (0x80076d50): Ashley 1, the second actor 2, else by its room record's stance byte (+0x23), which the
+        // room's setup turns into flags (0x80089444: 0 and 3 to 6, 1 to 0, 2 to 1) and those into a side (flags & 3: 0
+        // 2, 1 4, else 8).
+        combatant.Side = actor.Id == "slot:0" ? 1 : actor.Id == "slot:1" ? 2 : stance switch { 1 => 2, 2 => 4, _ => 8 };
+        // Its actor index is its slot (the room's setup or the event names it; retail allots no other).
+        combatant.Index = actor.Id.StartsWith("slot:", StringComparison.Ordinal) && int.TryParse(actor.Id[5..], out int slot) && slot is >= 0 and < 16 ? slot : 16;
         Combatants[actor.Id] = combatant;
         if (actor.Id == "slot:0") Ashley = combatant;
+        // Only Ashley and the sides of 4 have an AI record (0x800e6178 makes one where the side has 1 or 4); drawing or
+        // sheathing a weapon later moves a character between 4 and 8 but makes or frees none.
+        if (combatant.Side is 1 or 4) Awaken(combatant, (uint)ai, stats);
         return combatant;
     }
 
@@ -332,6 +337,8 @@ public sealed class FieldBattle
         c.Set = drawn ? c.BattleSet : "base";
         if (c == Ashley) Drawn = drawn;
         else if (!c.Dead) c.Hostile = drawn;
+        // One on side 4 or 8 goes to 4 drawn and 8 sheathed (0x8007c124).
+        if (c != Ashley && c.Side is 4 or 8) c.Side = drawn ? 4 : 8;
     }
 
     /// <summary>
@@ -346,18 +353,20 @@ public sealed class FieldBattle
         c.Category = Int(blade, "category");
         c.WeaponStrength = Int(blade, "strength") + Int(grip, "strength");
         c.WeaponAgility = Int(blade, "agility") + Int(grip, "agility");
+        int intelligence = Int(blade, "intelligence") + Int(grip, "intelligence");
         c.DamageType = Math.Clamp(Int(blade, "damage_type"), 1, 3);
         c.Cost = Int(blade, "cost");
-        var range = blade.GetValueOrDefault("range", new Godot.Collections.Array { 3, 2, 3 }).AsGodotArray();
-        c.Range = new Vector3(range[0].AsInt32() + c.Reach, range[1].AsInt32() + c.Reach, range[2].AsInt32() + c.Reach) * 32;
-        var gear = Gear.From(blade);
-        gear.Types = Gear.From(grip).Types;
+        c.CostKind = Int(blade, "cost_kind");
+        c.Reaching(blade.GetValueOrDefault("range", new Godot.Collections.Array { 3, 2, 3 }).AsGodotArray());
+        var gear = GearFrom(blade);
+        gear.Types = GearFrom(grip).Types;
         gear.Strength = c.WeaponStrength;
         gear.Agility = c.WeaponAgility;
+        gear.Intelligence = intelligence;
         foreach (var value in gems ?? new Godot.Collections.Array())
         {
             var record = value.AsGodotDictionary();
-            var gem = Gear.From(record);
+            var gem = GearFrom(record);
             for (int i = 0; i < 8; i++) { gear.Classes[i] += gem.Classes[i]; gear.Affinities[i] += gem.Affinities[i]; }
             if (record.GetValueOrDefault("special", 0).AsInt32() is > 0 and var special) gear.Effects.Add(special);
         }
@@ -369,14 +378,14 @@ public sealed class FieldBattle
     /// <summary>Puts a piece of armour on a limb, or an accessory on (limb -1).</summary>
     public static void EquipArmour(Combatant c, int limb, GDictionary record)
     {
-        var gear = Gear.From(record);
+        var gear = GearFrom(record);
         if (limb == -3)
         {
             // A shield's gems add their class and affinity values and their special effects, as a weapon's do.
             foreach (var value in record.GetValueOrDefault("gems", new Godot.Collections.Array()).AsGodotArray())
             {
                 var gemRecord = value.AsGodotDictionary();
-                var gem = Gear.From(gemRecord);
+                var gem = GearFrom(gemRecord);
                 for (int i = 0; i < 8; i++) { gear.Classes[i] += gem.Classes[i]; gear.Affinities[i] += gem.Affinities[i]; }
                 if (gemRecord.GetValueOrDefault("special", 0).AsInt32() is > 0 and var special) gear.Effects.Add(special);
             }
@@ -387,15 +396,18 @@ public sealed class FieldBattle
         if (limb < c.Limbs.Count) c.Limbs[limb].Armour = gear;
     }
 
+    /// <summary>Whether Unseal breaks a seal (BATTLE.PRG 0x8007f434).</summary>
+    public bool Unseals(Combatant caster) => _resolver.Unseals(caster);
+
     /// <summary>Hit points as a percentage of the most, as the retail condition reads them; 0 for anyone not in battle.</summary>
     public int HitPointPercent(string id) =>
         Combatants.TryGetValue(id, out var c) && c.MaxHp > 0 ? (int)Math.Ceiling(c.Hp * 100.0 / c.MaxHp) : 0;
 
-    /// <summary>The living hostile characters.</summary>
+    /// <summary>Bodies on hostile side 4, as retail 0x8007CF80 counts them; zero HP awaits the death tick.</summary>
     public int HostileCount()
     {
         int count = 0;
-        foreach (var c in Combatants.Values) if (c.Hostile && !c.Dead && !c.Suspended) count++;
+        foreach (var c in Combatants.Values) if (c.Side == 4) count++;
         return count;
     }
 
@@ -407,85 +419,91 @@ public sealed class FieldBattle
     public void Step(FieldPlayer player, Func<string, bool> pressed)
     {
         _pressed = pressed;
-        if (Ashley == null) return;
         _player = player;
-        StepNumbers();
-        if (_stagger > 0) _stagger--;
-        if (_phase != Phase.Sphere) Recover();
-        switch (_phase)
-        {
-            case Phase.Free:
-                if (_emptySphere > 0 && --_emptySphere == 0) ShowRange(false);
-                if (Ashley.Has(Paralysis)) break;
-                if (_pressed("ps_circle"))
-                {
-                    if (!Drawn) Begin(Phase.Drawing, player, Draw);
-                    else OpenSphere(player);
-                }
-                else if (Drawn && _pressed("ps_cross")) Begin(Phase.Sheathing, player, Sheathe);
-                break;
-            case Phase.Drawing: case Phase.Sheathing:
-                if (--_frames > 0 && Ashley.Actor.Waiting != 0) break;
-                Drawn = _phase == Phase.Drawing;
-                Ashley.Drawn = Drawn;
-                Ashley.Set = Drawn ? Ashley.BattleSet : "base";
-                player.Set = Ashley.Set;
-                _phase = Phase.Free;
-                break;
-            case Phase.Sphere:
-                StepSphere(player);
-                PulseHighlight();
-                break;
-            case Phase.Striking: case Phase.WindUp:
-                StepStrike();
-                break;
-            case Phase.Dying:
-                if (--_frames <= 0) _phase = Phase.Over;
-                break;
-            case Phase.Casting:
-                StepCast();
-                break;
-        }
-        if (_phase is Phase.Free or Phase.Drawing or Phase.Sheathing) { StepEnemies(); StepEnemyCast(); }
-        // The balloons are put away while the sphere is open (BATTLE.PRG 0x8009627C draws none while its flag is set).
-        StepRange();
-        if (_phase != Phase.Sphere) StepBalloons();
-        else _hud?.Balloons(new(), _ => null);
-        ShowWeapons();
-        ShowStatus();
-        StepActing();
+        _session.Step(pressed, this);
     }
+
+    BattleFighter? IBattleHost.Ashley => Ashley;
+    bool IBattleHost.AshleyAnimWaiting => Ashley?.Actor.Waiting != 0;
+    bool IBattleHost.EnemyCastOrReleaseActive => _enemyCast != null || _enemyRelease != null;
+    int IBattleHost.TargetableHostileCount
+    {
+        get
+        {
+            int hostile = 0;
+            foreach (var c in Combatants.Values) if (c != Ashley && c.Targetable) hostile++;
+            return hostile;
+        }
+    }
+    void IBattleHost.StepNumbers() => StepNumbers();
+    void IBattleHost.StepClocks(bool openingSphere) => Clocks(openingSphere);
+    void IBattleHost.ShowRange(bool shown) => ShowRange(shown);
+    void IBattleHost.BeginDrawOrSheathe(BattlePhase phase) => Begin(phase, _player!, phase == BattlePhase.Drawing ? Draw : Sheathe);
+    void IBattleHost.OpenSphere() => OpenSphere(_player!);
+    void IBattleHost.SetAshleyAnimationSet(string set) { if (_player != null) _player.Set = set; }
+    void IBattleHost.StepSphere() => StepSphere(_player!);
+    void IBattleHost.PulseHighlight() => PulseHighlight();
+    void IBattleHost.StepStrike() => StepStrike();
+    void IBattleHost.StepCast() => StepCast();
+    void IBattleHost.EmbodyEnemies() { foreach (var c in Fighters()) if (c != Ashley && c.Mind != null && !c.Dead) Embody(c); }
+    void IBattleHost.OnActionEnded() { _view.FrameStep = 2; Ended(); }
+    void IBattleHost.Replan() => Replan(null);
+    void IBattleHost.StepBalloons(bool sphereOpen) { if (!sphereOpen) StepBalloons(); else _hud?.Balloons(new(), _ => null); }
+    void IBattleHost.StepEnemiesAndCast() { StepEnemies(); StepEnemyCast(); }
+    void IBattleHost.StepEnemyRelease() => StepEnemyRelease();
+    void IBattleHost.StepRange() => StepRange();
+    void IBattleHost.ShowWeapons() => ShowWeapons();
+    void IBattleHost.ShowStatus() => ShowStatus();
+    void IBattleHost.StepActing() => StepActing();
 
     /// <summary>A sheathed weapon (and shield) is not drawn; Ashley's shows from partway into her draw until partway into her sheathe.</summary>
     public void ShowWeapons()
     {
         foreach (var c in Combatants.Values)
         {
-            // In a scene another fighter's weapon and shield show only once its script shows them (23's weapon byte:
-            // the Dullahan's summoning sets 5, MAP011's Zombie Fighter rises empty-handed); in play its drawn state does.
-            bool shown = c.Actor.WeaponOut ?? (c == Ashley ? _phase switch { Phase.Drawing => _frames < 40, Phase.Sheathing => _frames > 35, _ => Drawn } : c.Drawn && _view.Controlled);
+            bool shown = c.Actor.WeaponOut ?? (c == Ashley ? _session.AshleyWeaponVisible : c.Drawn && _view.Controlled);
             if (c.Weapon != null) c.Weapon.Visible = shown;
             if (c.ShieldModel != null) c.ShieldModel.Visible = shown;
         }
     }
 
+    /// <summary>An event removes or replaces a body: release its battle references before its nodes are freed.</summary>
+    public void RemoveActor(string id)
+    {
+        if (!Combatants.Remove(id, out var removed)) return;
+        ReleaseToken(removed);
+        _walking.Remove(removed);
+        removed.Plans.Clear();
+        foreach (var other in Combatants.Values) other.Plans.RemoveAll(plan => plan.Target == removed);
+        _targets.RemoveAll(target => target.Who == removed);
+        _target = Math.Clamp(_target, 0, Math.Max(0, _targets.Count - 1));
+        removed.Weapon = removed.ShieldModel = null;
+        if (_enemyCast is { } cast && (cast.Caster == removed || cast.Target == removed))
+        {
+            _enemyCast = null;
+            if (_enemyChant != null && GodotObject.IsInstanceValid(_enemyChant)) _enemyChant.Mode = 0;
+            _enemyChant = null;
+        }
+        if (_enemyRelease is { } release && release.Caster == removed) { _enemyRelease = null; _enemyEffect = null; }
+        if (Ashley == removed) Ashley = null;
+    }
+
     private readonly HashSet<Combatant> _walking = new();
 
-    /// <summary>How near two fighters' centres may come: their bodies' radii (FieldPlayer.Radius) together, about.</summary>
-    private const float Spacing = 96;
+    /// <summary>Native body boxes must already overlap and the proposed move must bring their centres closer (BATTLE.PRG 0x800a8fd4).</summary>
+    public bool Crowded(IFieldActorBody mover, System.Numerics.Vector3 next) => Crowded((EventActor)mover, new Vector3(next.X, next.Y, next.Z));
 
-    /// <summary>Whether moving an actor to a position would bring it within <see cref="Spacing"/> of a living fighter it is not already closer to.</summary>
     public bool Crowded(EventActor mover, Vector3 next)
     {
+        if (!Combatants.TryGetValue(mover.Id, out var moving) || moving.PassingThrough) return false;
+        var others = new List<(BattleFighter, int, System.Numerics.Vector3, bool)>(Combatants.Count);
         foreach (var other in Combatants.Values)
-        {
-            if (other.Actor == mover || other.Dead || !other.Actor.Visible) continue;
-            var at = other.Actor.Position;
-            float after = new Vector2(next.X - at.X, next.Z - at.Z).Length(), before = new Vector2(mover.Position.X - at.X, mover.Position.Z - at.Z).Length();
-            if (after < Spacing && after < before) return true;
-        }
-        return false;
+            others.Add((other, other.Index, ToNumerics(other.Actor.Position), other.Actor.Visible));
+        return BattleFighter.IsCrowded(moving, mover == Ashley?.Actor, _view.Carrying, ToNumerics(mover.Position), ToNumerics(next), others);
     }
+
+    private static System.Numerics.Vector3 ToNumerics(Vector3 v) => new(v.X, v.Y, v.Z);
+    private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
 
     /// <summary>
     /// Plays a battle animation by number from the fighter's set (its battle set while its weapon is drawn), or from
@@ -506,92 +524,161 @@ public sealed class FieldBattle
         Ashley!.Actor.Animate($"{Ashley.BattleSet}_{animation}", 5);
     }
 
-    /// <summary>Whether <paramref name="target"/> is inside <paramref name="attacker"/>'s attack sphere.</summary>
-    /// <summary>Whether a point is inside the attacker's sphere as it is drawn: about its body, 90 up from its feet.</summary>
+    /// <summary>
+    /// Whether a point is inside the attacker's attack sphere (BATTLE.PRG 0x800c1034, the one the sphere draws, 0x800c05ec):
+    /// the ellipsoid of its range about its middle (its model's centre height above its feet, 0x800a190c), turned to its
+    /// facing and pitched by its weapon's range angle (the range record's fourth byte less its low three, in 16ths of a
+    /// 4096th of a turn).
+    /// </summary>
     private static bool Reaches(Combatant attacker, Vector3 point)
     {
-        var offset = point - (attacker.Actor.Position + new Vector3(0, -90, 0));
+        var offset = point - Middle(attacker);
         float angle = attacker.Actor.Facing * Mathf.Tau / 4096f;
-        var local = new Basis(Vector3.Up, -angle) * offset;
+        var local = new Basis(Vector3.Right, attacker.Tilt * 16 * Mathf.Tau / 4096f) * (new Basis(Vector3.Up, -angle) * offset);
         var r = attacker.Range;
         return local.X * local.X / (r.X * r.X) + local.Y * local.Y / (r.Y * r.Y) + local.Z * local.Z / (r.Z * r.Z) < 1;
     }
 
-    private static bool InSphere(Combatant attacker, Combatant target)
+    /// <summary>Whether the attacker's sphere reaches any of the target's limbs (0x80071d54), or its middle when it has none.</summary>
+    internal static bool InSphere(Combatant attacker, Combatant target)
     {
-        // The sphere is centred on the attacker's body and reaches the target's.
-        var offset = target.Actor.Position - attacker.Actor.Position;
-        float angle = attacker.Actor.Facing * Mathf.Tau / 4096f;
-        var local = new Basis(Vector3.Up, -angle) * offset;
-        var r = attacker.Range;
-        return local.X * local.X / (r.X * r.X) + local.Y * local.Y / (r.Y * r.Y) + local.Z * local.Z / (r.Z * r.Z) < 1;
-    }
-
-    /// <summary>A fighter's agility with what it wears: accessory, every limb's armour, and its weapon and shield while drawn.</summary>
-    private static int Agility(Combatant c)
-    {
-        int agility = c.EffectiveAgility + c.Accessory.Agility;
-        foreach (var limb in c.Limbs) agility += limb.Armour.Agility;
-        if (c.Drawn) agility += c.WeaponAgility + c.Shield.Agility;
-        return agility;
-    }
-
-    /// <summary>
-    /// The chance to hit a limb: the attacker's agility less the target's (with the limb's agility bonus), each
-    /// scaled by what RISK leaves of it, plus 100, from 0 to 100; <paramref name="vary"/> adds the roll's 5 either way.
-    /// </summary>
-    public int HitChance(Combatant attacker, Combatant target, int limb, bool vary = false)
-    {
-        int attack = Agility(attacker) * (100 - attacker.Risk) / 100;
-        int bonus = limb >= 0 && limb < target.Limbs.Count ? target.Limbs[limb].Agility : 0;
-        int defence = (Agility(target) + bonus) * (100 - target.Risk) / 100;
-        int chance = attack - defence + 100 + (vary ? _random.RandiRange(-5, 5) : 0);
-        // A drawn weapon's gem of effect 1 adds 20 to the chance; a drawn shield's of effect 5 takes 20 off.
-        if (attacker.Drawn && attacker.Blade.Has(1)) chance += 20;
-        if (target.Drawn && target.Shield.Has(5)) chance -= 20;
-        // Ashley's crippled left arm doubles an enemy's chance to hit her.
-        if (target == Ashley && Crippled(target, 1)) chance *= 2;
-        return Math.Clamp(chance, 0, 100);
-    }
-
-    /// <summary>
-    /// Damage to a limb by the retail formula. The weapon's damage type and its strongest affinity set what it
-    /// tests; with it drawn, its damage term is the grip's value for that type, its affinity and its class value
-    /// against the target, less its wear, a quarter of which, plus 100, scales the attacker's strength (with its
-    /// weapon and accessory). The defence is the target's strength above 20 scaled by the limb's type and affinity
-    /// defences, plus the limb armour's strength scaled by its class, type and affinity defences (less a quarter of
-    /// its wear), and the shield's likewise while drawn, all divided by 100 plus half the target's RISK. The damage is
-    /// the difference, never below 0, plus 1 to 5; it doubles on a critical, a RISK/10 + 10 percent chance.
-    /// </summary>
-    /// <param name="type">A damage type to use instead of the weapon's (a monster's special attack names its own).</param>
-    /// <param name="affinity">Likewise an affinity (0 to 7) instead of the weapon's strongest.</param>
-    public int Damage(Combatant attacker, Combatant target, int limb, int type = 0, int affinity = -1)
-    {
-        if (type == 0) type = attacker.Drawn ? attacker.DamageType : 1;
-        if (affinity < 0)
+        bool limbs = false;
+        for (int limb = 0; limb < target.Limbs.Count; limb++)
         {
-            affinity = 0;
-            for (int i = 1; i < 8; i++) if (attacker.Blade.Affinities[i] > attacker.Blade.Affinities[affinity]) affinity = i;
+            if (target.Limbs[limb].MaxHp <= 0) continue;
+            limbs = true;
+            if (Reaches(attacker, Aim(target, limb))) return true;
         }
-        int strength = attacker.EffectiveStrength + attacker.Accessory.Strength + (attacker.Drawn ? attacker.WeaponStrength : 0);
-        int term = attacker.Accessory.Types[type] + attacker.Accessory.Affinities[affinity] + attacker.Accessory.Classes[target.Class & 7];
-        if (attacker.Drawn) term += attacker.Blade.Types[type] + attacker.Blade.Affinities[affinity] + attacker.Blade.Classes[target.Class & 7] - attacker.Blade.Worn;
-        int attack = strength * (term / 4 + 100) / 100;
-        var struck = limb >= 0 && limb < target.Limbs.Count ? target.Limbs[limb] : new Limb();
-        int limbFactor = 100 + struck.Types[type] + struck.Affinities[affinity] + target.Accessory.Types[type] + target.Accessory.Affinities[affinity];
-        var armour = struck.Armour;
-        int armourFactor = 100 + armour.Classes[attacker.Class & 7] + armour.Types[type] + armour.Affinities[affinity] - armour.Worn / 4;
-        var shield = target.Shield;
-        int shieldFactor = target.Drawn && shield.Id != 0 ? 100 + shield.Classes[attacker.Class & 7] + shield.Types[type] + shield.Affinities[affinity] - shield.Worn / 4 : 0;
-        int defence = ((target.EffectiveStrength + target.Accessory.Strength - 20) * limbFactor + shield.Strength * shieldFactor + armour.Strength * armourFactor) / (target.Risk / 2 + 100);
-        // A weapon gem of effect 3 adds 5 percent to the difference; a shield gem of effect 7 takes 5 off.
-        int scale = 100 + (attacker.Blade.Has(3) ? 5 : 0) - (target.Shield.Has(7) ? 5 : 0);
-        int damage = Math.Max(0, attack - defence) * scale / 100 + 1 + _random.RandiRange(0, 4);
-        if (_random.RandiRange(0, 99) < attacker.Risk / 10 + 10) damage *= 2;
-        // Ashley's crippled right arm halves the damage she does.
-        if (attacker == Ashley && Crippled(attacker, 0)) damage /= 2;
-        return damage;
+        return !limbs && Reaches(attacker, Aim(target, -1));
     }
+
+    /// <summary>Resolves an action through <see cref="BattleResolver"/>.</summary>
+    public BattleResolution Resolve(int action, Combatant? caster, List<(Combatant Who, int Limb)> targets, bool live)
+    {
+        var list = new List<(BattleFighter Who, int Limb)>(targets.Count);
+        foreach (var (who, limb) in targets) list.Add((who, limb));
+        return _resolver.Resolve(action, caster, Ashley, list, live);
+    }
+
+    /// <summary>Pays an action's cost (BATTLE.PRG 0x8008574c).</summary>
+    public bool Pay(ActionRecord record, Combatant c, bool apply) => _resolver.Pay(record, c, apply);
+
+    /// <summary>
+    /// What tells of a change to one of Ashley's pieces (BATTLE.PRG 0x80096768, only for her own gear): a notice in the
+    /// lower-left corner (<see cref="BattleHud.AddNotice"/>).
+    /// </summary>
+    private Action<int, bool>? Told(Combatant owner, int piece)
+    {
+        if (owner != Ashley || _hud == null || (_view.Options & (piece == 240 ? 0x40u : 0x80u)) == 0) return null;
+        int sprite = piece switch { 240 => 0, 241 => 1, 1 => 4, 4 => 6, 6 => 5, 2 or 3 or 5 => piece, _ => piece };
+        return (index, raised) =>
+        {
+            var (pu, pv, pw, ph) = _view.Content.Field.NoticeSprite(false, sprite);
+            var (vu, vv, vw, vh) = _view.Content.Field.NoticeSprite(true, index);
+            var (r, g, b) = _view.Content.Field.NoticeColour(raised);
+            _hud.AddNotice(new Rect2(pu, pv, pw, ph), new Rect2(vu, vv, vw, vh), raised, new Color(r / 128f, g / 128f, b / 128f));
+        };
+    }
+
+    /// <summary>
+    /// Applies an entry to its fighter (BATTLE.PRG 0x800875c8), as the action's effect reaches it: nothing comes of it
+    /// ("Miss"); hit points (with each limb's share; armour wears with damage), magic points, RISK, the stats for good
+    /// (cap 999), the most hit and magic points, the weapon's DP and PP, the shield's and struck armour's DP, the
+    /// shield's PP; then the statuses it clears, then those it sets. Death waits for the next status tick
+    /// (<see cref="Recover"/>). <paramref name="action"/> is Ashley's action that may fell it (-1 none).
+    /// </summary>
+    private void Apply(BattleOutcome t, int action = -1, bool flinch = true, bool front = true)
+    {
+        var c = (Combatant)t.Who;
+        if (t.Void) return;
+        var rules = _view.Content.Field;
+        // A crate a spell or a turned missile reaches breaks when it takes its hit point (0x80074a20).
+        if (c.Cube)
+        {
+            if (t.HpMode is 1 or 3) { c.Hp = 0; _view.BreakCrate(c.Actor.Id); }
+            return;
+        }
+        if (t.Kind == 4) { if (!c.Cube) Number(c, "Miss"); return; }
+        switch (t.HpMode)
+        {
+            case 2:
+                if (!c.Cube) Number(c, "+" + Math.Min(t.Hp, c.MaxHp - c.Hp));
+                c.Hp = Math.Min(c.MaxHp, c.Hp + t.Hp);
+                for (int i = 0; i < 6 && i < c.Limbs.Count; i++) c.Limbs[i].Hp = Math.Clamp(c.Limbs[i].Hp + t.LimbHp[i], 0, c.Limbs[i].MaxHp);
+                break;
+            case 1 or 3:
+                for (int i = 0; i < 6 && i < c.Limbs.Count; i++)
+                {
+                    c.Limbs[i].Hp = Math.Max(0, c.Limbs[i].Hp - t.LimbHp[i]);
+                    c.Limbs[i].Armour.Wear(t.LimbWear[i]);
+                }
+                if (c.Hp > 0 && c.Hp <= t.Hp) c.FelledBy = action;
+                Strike(c, t.Hp, flinch, front);
+                break;
+        }
+        switch (t.MpMode)
+        {
+            case 2: c.Mp = Math.Min(c.MaxMp, c.Mp + t.Mp); break;
+            case 1: c.Mp = Math.Max(0, c.Mp - t.Mp); break;
+        }
+        if (t.RiskMode == 2) c.Risk = Math.Max(0, c.Risk - t.Risk);
+        foreach (var (stat, amount, mode) in new[] { (0, t.Strength, t.StrengthMode), (1, t.Intelligence, t.IntelligenceMode), (2, t.Agility, t.AgilityMode), (3, t.MaxHp, t.MaxHpMode), (4, t.MaxMp, t.MaxMpMode) })
+        {
+            if (mode == 0 || stat >= 3 && mode != 2) continue;
+            int by = mode == 2 ? amount : -amount;
+            if (c == Ashley) { _view.Grow(stat, by, fill: false); continue; }
+            switch (stat)
+            {
+                case 0: c.Strength = Math.Clamp(c.Strength + by, 0, 999); break;
+                case 1: c.Intelligence = Math.Clamp(c.Intelligence + by, 0, 999); break;
+                case 2: c.Agility = Math.Clamp(c.Agility + by, 0, 999); break;
+                case 3: c.MaxHp = Math.Min(999, c.MaxHp + by); break;
+                default: c.MaxMp = Math.Min(999, c.MaxMp + by); break;
+            }
+        }
+        if (t.BladeDpMode == 2) c.Blade.Mend(t.BladeDp);
+        if (t.BladePpMode == 2) c.Blade.Gain(t.BladePp);
+        else if (t.BladePpMode == 1) c.Blade.Lose(t.BladePp);
+        if (t.WearMode == 1)
+        {
+            c.Shield.Wear(t.Wear);
+            if (t.Limb >= 0 && t.Limb < c.Limbs.Count) c.Limbs[t.Limb].Armour.Wear(t.Wear);
+        }
+        if (t.ShieldPpMode == 1) c.Shield.Lose(t.ShieldPp);
+        for (int bit = 0; bit < 32; bit++) if ((t.Clear >> bit & 1) != 0) c.ClearStatus(bit, rules);
+        for (int bit = 0; bit < 32; bit++) if ((t.Set >> bit & 1) != 0) c.SetStatus(bit, rules);
+    }
+
+    /// <summary>A fighter's middle, its model's centre height above its feet (BATTLE.PRG 0x800a190c), where its shapes are centred.</summary>
+    private static Vector3 Middle(Combatant c) => c.Actor.Position + new Vector3(0, c.Centre, 0);
+
+    private List<(Combatant Who, int Limb)> Scan(ActionRecord record, Combatant caster, BattleShape shape) =>
+        BattleTargeting.Scan(caster, shape, _view.Content.Field.TargetKind(record.TargetKind), Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)));
+
+    private List<(Combatant Who, int Limb)> Area(ActionRecord record, Combatant caster, Combatant target, int limb, List<(Combatant Who, int Limb)> candidates) =>
+        BattleTargeting.Area(record, caster, target, limb, candidates, _view.Content.Field.TargetKind(record.TargetKind), Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)), (c, p) => c.Actor.FacingToward(ToGodot(p)));
+
+    private static bool Takes(Combatant c, int sides) => BattleTargeting.Takes(c, sides, c.Actor.Visible);
+
+    private List<(Combatant Who, int Limb)> Targets(ActionRecord record, Combatant caster, Combatant target, int limb) =>
+        BattleTargeting.Targets(record, caster, target, limb, caster.Actor.Facing, _view.Content.Field.TargetKind(record.TargetKind), Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)), (c, p) => c.Actor.FacingToward(ToGodot(p)));
+
+    private List<(Combatant Who, int Limb)> Reckoned(ActionRecord record, Combatant caster, Combatant target, int limb) =>
+        BattleTargeting.Reckoned(record, caster, target, limb, c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)), (c, p) => c.Actor.FacingToward(ToGodot(p)));
+
+    private void LineOfFire(BattleResolution r, BattleOutcome entry) =>
+        BattleTargeting.LineOfFire(r, entry, Combatants.Values,
+            c => c.Actor.Visible, c => ToNumerics(c.Actor.Position), c => ToNumerics(Middle(c)), (c, l) => ToNumerics(Aim(c, l)),
+            System.Linq.Enumerable.Select(_view.Crates, crate => (crate.Id, crate.X, crate.Z, crate.Bottom)),
+            id => Crate(id),
+            System.Linq.Enumerable.Select(_view.PlatformPoints(), ToNumerics),
+            p => _view.FloorAt(ToGodot(p)));
+
+    private List<(Combatant Who, int Limb)> Request(ActionRecord record, Combatant target, int limb) =>
+        BattleTargeting.Request(target, limb, _view.Content.Field.TargetKind(record.TargetKind).Limbs);
 
     /// <summary>
     /// The battle abilities' timing (BATTLE.PRG 0x80078AB4), in 60 Hz ticks about the moment the hit lands: a button set
@@ -605,11 +692,15 @@ public sealed class FieldBattle
     private bool StepAbilities()
     {
         if (_attacker == null || _victim == null || Ashley == null) return false;
-        bool chain = _attacker == Ashley && !_victim.Dead && _victim.Hp > 0 && Array.Exists(ChainSlots, slot => slot != 0);
+        // A chain answers a hit: a blow resolved as a miss, onto a crate or into the floor has nothing to link to, so
+        // no "!" shows and no press is graded. The blow is resolved as it starts, so this is known before it lands.
+        bool hits = _struck ? _resolver.Landed : _blow is { Targets.Count: > 0 } blow && blow.Targets[0] is { Void: false, Kind: not 4, Who.Cube: false };
+        bool chain = _attacker == Ashley && hits && !_victim.Dead && _victim.Hp > 0 && Array.Exists(ChainSlots, slot => slot != 0);
         bool defense = _victim == Ashley && Array.Exists(DefenseSlots, slot => slot != 0);
         if (!chain && !defense) return false;
-        int margin = Math.Max(2, 10 - _chain / 3), ticks = (_landAt - _frames) * 2;
-        if (ticks == -2) _hud?.Cue(Ashley.Actor.Position + new Vector3(0, -210, 0), margin, Project);
+        int ticks = (_landAt - _frames) * 2;
+        var (margin, grade) = BattleResolver.GradeAbilityTiming(ticks, _chain);
+        if (ticks == -2) _hud?.Cue(Ashley.Actor.Position - new Vector3(0, Crown(Ashley), 0), margin, Project);
         if (!_attempted)
         {
             var slots = chain ? ChainSlots : DefenseSlots;
@@ -617,13 +708,12 @@ public sealed class FieldBattle
             {
                 if (slots[i] == 0 || !_pressed(SlotButtons[i])) continue;
                 _attempted = true;
-                int grade = ticks <= -margin ? 0 : ticks <= 0 ? 1 : ticks <= margin ? 2 : ticks <= margin * 2 ? 3 : 4;
                 LastGrade = grade;
                 Grades++;
                 _hud?.Timing(grade, _random.RandiRange(0, 7));
                 if (grade != 2 || i == _lastButton) break;
                 _lastButton = i;
-                Apply(slots[i], chain);
+                UseAbility(slots[i], chain);
                 _view.CountAbilityPoint(chain);
                 if (!chain) break;
                 _chain++;
@@ -640,80 +730,47 @@ public sealed class FieldBattle
     }
 
     /// <summary>
-    /// An ability's effects from its installed record. Chains: damage (58) as a share of the last hit (reckoning 4,
-    /// a tenth per factor), of the hit points Ashley has lost (5), or the last hit itself; healing (62) and magic
-    /// (63) as a share of the last hit. Defenses: reflecting part of the hit back (58 with reckoning 10), turning
-    /// part away (42, impact guard: half), or drawing it in (41, absorb: a fifth healed). Statuses are not kept yet.
+    /// A chain or defense ability, resolved and applied at once (BATTLE.PRG 0x8006fd24 resolves a link live, <see
+    /// cref="Resolve"/>): Ashley is its user, and its target the enemy struck for a chain, or the attacker for a
+    /// defense; it costs its RISK (and more from the tenth link). Its amounts answer the hit just dealt or taken
+    /// (<see cref="Amount"/>): the timing runs on blows only, so no hit taken is a spell.
     /// </summary>
-    private void Apply(int id, bool chain)
+    private void UseAbility(int id, bool chain)
     {
         if (Ashley == null || _lastStruck == null) return;
         var ability = _view.Content.Data("abilities").GetValueOrDefault(id.ToString(), new GDictionary()).AsGodotDictionary();
         if (ability.Count == 0) return;
-        Ashley.Risk = Math.Min(100, Ashley.Risk + ability["cost"].AsInt32());
+        var other = chain ? _lastStruck : _attacker;
+        if (other == null) return;
         // Its flash: a resident small effect, on the one struck for a chain, on Ashley for a defense.
         int visual = ability.GetValueOrDefault("visual", 0).AsInt32();
         if (visual > 0) _view.PlayResident(visual, chain ? Ashley.Actor : _lastStruck.Actor, chain ? _lastStruck.Actor : Ashley.Actor);
-        foreach (var value in ability["effects"].AsGodotArray())
+        // A chain link counts a link and an action, a defense an action (0x8006fe38, 0x8006ff28), before it is resolved.
+        if (chain)
         {
-            var effect = value.AsGodotDictionary();
-            int kind = effect["effect"].AsInt32(), reckoning = effect["reckoning"].AsInt32(), factor = effect["factor"].AsInt32();
-            if (chain)
-            {
-                var target = _lastStruck;
-                switch (kind)
-                {
-                    case 58:
-                    {
-                        int damage = reckoning switch { 4 => _lastDamage * factor / 10, 5 => (Ashley.MaxHp - Ashley.Hp) * Math.Max(1, factor) / 10, _ => _lastDamage } + _chain;
-                        target.Hp = Math.Max(0, target.Hp - damage);
-                        Number(target, damage.ToString());
-                        _lastDamage = damage;
-                        if (target.Hp == 0 && !target.Dead) { target.Dead = true; Play(target, Death, 4, once: true); Felled?.Invoke(target, id); Defeated?.Invoke(target); }
-                        break;
-                    }
-                    case 62:
-                    {
-                        int heal = Math.Min(Ashley.MaxHp - Ashley.Hp, _lastDamage * Math.Max(1, factor) / 10 + _chain);
-                        Ashley.Hp += heal;
-                        Number(Ashley, "+" + heal);
-                        break;
-                    }
-                    case 63:
-                        Ashley.Mp = Math.Min(Ashley.MaxMp, Ashley.Mp + _lastDamage * Math.Max(1, factor) / 10 + _chain);
-                        break;
-                }
-            }
-            else
-            {
-                switch (kind)
-                {
-                    case 58 when reckoning == 10:
-                        if (_attacker is { } source) { int back = _lastDamage * factor / 10; source.Hp = Math.Max(0, source.Hp - back); Number(source, back.ToString()); }
-                        break;
-                    case 42:
-                    {
-                        int eased = _lastDamage * factor / 10;
-                        Ashley.Hp = Math.Min(Ashley.MaxHp, Ashley.Hp + eased);
-                        Number(Ashley, "Guard");
-                        break;
-                    }
-                    case 41:
-                        Ashley.Hp = Math.Min(Ashley.MaxHp, Ashley.Hp + _lastDamage * factor / 10);
-                        break;
-                }
-            }
+            _resolver.Links++;
+            // BATTLE.PRG 0x8006fe98 keeps the largest link count in the saved score.
+            _view.MaxChain = Math.Max(_view.MaxChain, _resolver.Links);
+        }
+        _resolver.Exchanges++;
+        var result = Resolve(id, Ashley, new List<(Combatant, int)> { (other, chain ? _victimLimb : other.Struck) }, live: true);
+        if (result.Self != null) Apply(result.Self);
+        foreach (var target in result.Targets)
+        {
+            // A chain's damage is the hit the next link answers.
+            if (chain && target.HpMode is 1 or 3 && target.Hp > 0) _resolver.LastDamage = target.Hp;
+            if (target.Kind != 4) Apply(target, chain ? id : -1, flinch: false);
         }
     }
 
     /// <summary>
-    /// A Break Art (the menu's Break Arts): it needs the weapon drawn and more hit points than its cost, which it
-    /// takes. It strikes the nearest enemy in Ashley's sphere: the wind-up is battle animation 91 (or 93), the release
-    /// the art's own set for the target's height, and the hit is her attack's damage scaled by the art's factor.
+    /// A Break Art (the menu's Break Arts): it needs the weapon drawn and more hit points than its cost. It strikes the
+    /// nearest enemy in Ashley's sphere, resolved (and its hit points paid) as it starts: the wind-up is battle
+    /// animation 91 (or 93), the release the art's own set for the target's height, and its blow lands at its effect's.
     /// </summary>
     public string Art(int id, FieldPlayer player)
     {
-        if (Ashley == null || _phase != Phase.Free) return "Not now.";
+        if (Ashley == null || _phase != Phase.Free || EnemyActing) return "Not now.";
         if (!Drawn) return "Draw your weapon first.";
         var art = _view.Content.Data("spells")["actions"].AsGodotDictionary().GetValueOrDefault(id.ToString(), new GDictionary()).AsGodotDictionary();
         if (art.Count == 0) return "That art is not known here.";
@@ -722,15 +779,18 @@ public sealed class FieldBattle
         (Combatant Who, int Limb)? aim = null;
         foreach (var c in Combatants.Values)
         {
-            if (!c.Hostile || c.Dead || c.Suspended || !InSphere(Ashley, c)) continue;
+            if (!Takes(c, _view.Content.Field.TargetKind(_view.Content.Field.Action(id).TargetKind).Sides) || !InSphere(Ashley, c)) continue;
             if (aim == null || (c.Actor.Position - Ashley.Actor.Position).Length() < (aim.Value.Who.Actor.Position - Ashley.Actor.Position).Length())
                 aim = (c, c.Limbs.FindIndex(limb => limb.MaxHp > 0));
         }
         if (aim is not { } target) return _view.RetailMessage(0);
-        Ashley.Hp -= cost;
+        _resolver.Links = 0;
+        _resolver.Exchanges = 1;
+        _resolution = Resolve(id, Ashley, Request(_view.Content.Field.Action(id), target.Who, target.Limb), live: true);
         player.Halt();
         _spell = art;
         _spellTarget = target.Who;
+        _acted = new Acted(Ashley, id, target.Who);
         _victimLimb = target.Limb;
         _artNumber = (id - 184) % 4;
         _released = false;
@@ -750,6 +810,8 @@ public sealed class FieldBattle
 
     private GDictionary? _spell;
     private Combatant? _spellTarget;
+    // What Ashley's spell, art or item under way was resolved to as it started.
+    private BattleResolution? _resolution;
     // The spell under way, by action (0 for none or an art).
     private int _spellAction;
     private bool _released;
@@ -764,45 +826,49 @@ public sealed class FieldBattle
     /// </summary>
     public string Cast(int id, FieldPlayer player, Action? confirmed = null)
     {
-        if (Ashley == null || _phase != Phase.Free) return "Not now.";
+        if (Ashley == null || _phase != Phase.Free || EnemyActing) return "Not now.";
         var spell = _view.Content.Data("spells")["actions"].AsGodotDictionary().GetValueOrDefault(id.ToString(), new GDictionary()).AsGodotDictionary();
         if (spell.Count == 0) return "That spell is not known here.";
         int cost = spell["cost"].AsInt32();
         if (Ashley.Mp < cost) return "Not enough MP.";
         if (Ashley.Has(Silence)) return "Ashley is silenced.";
         if (Ashley.Has(Paralysis)) return "Ashley is paralysed.";
-        bool heals = false;
-        foreach (var effect in spell["effects"].AsGodotArray()) heals |= effect.AsGodotDictionary()["effect"].AsInt32() == 62;
-        // The sphere opens on what it can take: Ashley for one that heals, else the enemies within its range, nearest
-        // first; nothing is spent until a target is chosen.
-        var candidates = new List<Combatant>();
-        if (heals) candidates.Add(Ashley);
-        else
+        // The sphere opens on what its range takes (BATTLE.PRG 0x80071f68): every fighter (or limb) inside its shape,
+        // turned with Ashley about her middle, in actor order, Ashley herself only for a kind that may be used on its
+        // user; nothing is spent until a target is chosen.
+        var record = _view.Content.Field.Action(id);
+        var found = Scan(record, Ashley, BattleShape.Of(record.Range[0] == 255 ? Ashley.WeaponRange : record.Range, Ashley.Actor.Facing, ToNumerics(Middle(Ashley))));
+        if (found.Count == 0) return _view.RetailMessage(0);
+        var candidates = new List<(Combatant Who, List<int> Parts)>();
+        foreach (var (who, limb) in found)
         {
-            var range = spell["range"].AsGodotArray();
-            float reach = Math.Max(range[0].AsInt32(), range[2].AsInt32()) * 32f;
-            foreach (var c in Combatants.Values)
-                if (c.Hostile && !c.Dead && !c.Suspended && (c.Actor.Position - Ashley.Actor.Position).Length() <= reach) candidates.Add(c);
-            if (candidates.Count == 0) return _view.RetailMessage(0);
-            candidates.Sort((a, b) => (a.Actor.Position - Ashley.Actor.Position).Length().CompareTo((b.Actor.Position - Ashley.Actor.Position).Length()));
+            int at = candidates.FindIndex(c => c.Who == who);
+            if (at < 0) candidates.Add((who, new List<int> { limb }));
+            else candidates[at].Parts.Add(limb);
         }
         player.Halt();
-        if (!AimAt(candidates, spell, target => { confirmed?.Invoke(); BeginCast(id, spell, target, player); })) return "Not now.";
+        if (!AimAt(candidates, spell, (target, limb) => { confirmed?.Invoke(); BeginCast(id, spell, target, limb, found, player); }, spellAction: id)) return "Not now.";
         return "";
     }
 
-    /// <summary>A spell's cast once its target is chosen: its MP, the wind-up and its name announced.</summary>
-    private void BeginCast(int id, GDictionary spell, Combatant target, FieldPlayer player)
+    /// <summary>
+    /// A spell's cast once its target is chosen: it is resolved on all its area takes (<see cref="Area"/>), and its MP
+    /// paid, at once (BATTLE.PRG 0x80070f28), then the wind-up plays and its name is announced.
+    /// </summary>
+    private void BeginCast(int id, GDictionary spell, Combatant target, int limb, List<(Combatant Who, int Limb)> found, FieldPlayer player)
     {
         if (Ashley == null) return;
-        int cost = spell["cost"].AsInt32();
-        if (Ashley.Mp < cost) return;
-        Ashley.Mp -= cost;
+        var record = _view.Content.Field.Action(id);
+        if (!Pay(record, Ashley, apply: false)) return;
+        _resolver.Links = 0;
+        _resolver.Exchanges = 1;
+        _resolution = Resolve(id, Ashley, Area(record, Ashley, target, limb, found), live: true);
         _view.Acted(id);
         player.Halt();
         _spell = spell;
         _spellAction = id;
         _spellTarget = target;
+        _acted = new Acted(Ashley, id, target);
         _released = false;
         if (target != Ashley) Ashley.Actor.Facing = Ashley.Actor.FacingToward(target!.Actor.Position);
         _phase = Phase.Casting;
@@ -853,7 +919,8 @@ public sealed class FieldBattle
         var from = actor.Actor.Position + new Vector3(0, -GameplayCamera.LookHeight, 0);
         var to = target.Actor.Position + new Vector3(0, -GameplayCamera.LookHeight, 0);
         if (view == 1 && (to - from).Length() >= 0x1C1) view = 0;
-        _view.Gameplay.Act((from + to) / 2, view);
+        var mid = (from + to) / 2;
+        _view.Gameplay.Act(new System.Numerics.Vector3(mid.X, mid.Y, mid.Z), view);
         _onSettled = start;
         _frames = 1;
     }
@@ -891,6 +958,15 @@ public sealed class FieldBattle
             start();
             return;
         }
+        bool playing = _castEffect != null && GodotObject.IsInstanceValid(_castEffect) && !_castEffect.Finished;
+        // What the spell or art does lands at its effect's hit, even while her motion still runs.
+        if (_landing && Lands(_castEffect))
+        {
+            _landing = false;
+            if (_resolution != null) Release(_resolution);
+            _resolution = null;
+            if (Ashley!.Dead) return;
+        }
         if (--_frames > 0) return;
         if (!_released)
         {
@@ -900,36 +976,29 @@ public sealed class FieldBattle
                 var offset = Aim(_spellTarget!, _victimLimb) - (Ashley!.Actor.Position + new Vector3(0, -150, 0));
                 float pitch = Mathf.Atan2(-offset.Y, new Vector2(offset.X, offset.Z).Length()) * 4096 / Mathf.Tau;
                 Ashley.Actor.Animate($"art{Ashley.Category:X}{_artNumber}_{(pitch < -228 ? 0 : pitch >= 172 ? 2 : 1)}", 4, once: true);
-                _frames = Math.Max(10, (int)Math.Ceiling((Ashley.Actor.Player?.CurrentAnimationLength ?? 0.5) * 30));
-                StrikeArt(_spell!, _spellTarget!);
-                return;
             }
-            EndChant();
-            if (_itemApply is { } apply)
+            else
             {
-                // The item takes effect as its casting ends: its effect plays (and puts the HUD away).
-                _itemApply = null;
-                apply();
-                _frames = 1;
-                return;
+                EndChant();
+                if (_itemApply is { } apply)
+                {
+                    // The item takes effect as its casting ends: its effect plays (and puts the HUD away).
+                    _itemApply = null;
+                    apply();
+                    _frames = 1;
+                    return;
+                }
+                if (Play(Ashley!, 88, 4) == null) Play(Ashley!, 89, 4);
             }
-            if (Play(Ashley!, 88, 4) == null) Play(Ashley!, 89, 4);
             _frames = Math.Max(10, (int)Math.Ceiling((Ashley!.Actor.Player?.CurrentAnimationLength ?? 0.5) * 30));
-            // The spell's effect plays from her release; what it does lands once it has run (footage: Heal's 59 shows
-            // as the camera comes back).
+            // The spell's or art's effect plays from her release or swing.
             _castEffect = _view.PlayEffect(_spell!.GetValueOrDefault("visual", 0).AsInt32(), Ashley!.Actor, _spellTarget!.Actor);
             _landing = true;
             return;
         }
-        // A spell's action lasts until its effect has run (footage: Heal's burst ends and the HUD is back before
-        // "Mastered" shows).
-        if (_artNumber < 0 && _castEffect != null && GodotObject.IsInstanceValid(_castEffect) && !_castEffect.Finished) return;
-        if (_landing)
-        {
-            _landing = false;
-            Release(Ashley!, _spell!, _spellTarget!, play: false);
-            if (Ashley!.Dead) return;
-        }
+        // The action lasts until its effect has run and its blow has landed (footage: Heal's burst ends and the HUD is
+        // back before "Mastered" shows).
+        if (playing || _landing) return;
         // A spell's first cast to the end masters it (BATTLE.PRG 0x8007B63C): retail says so as the action ends.
         if (_artNumber < 0 && _spellAction > 0 && _view.Mastered.Add(_spellAction)) _view.Announce(30, _spell!["name"].AsString());
         _artNumber = -1;
@@ -938,302 +1007,208 @@ public sealed class FieldBattle
         _phase = Phase.Free;
     }
 
-    /// <summary>An art's hit: it rolls to hit as an attack does, and deals the attack's damage scaled by its factor (a tenth each, over 100).</summary>
-    private void StrikeArt(GDictionary art, Combatant target)
-    {
-        int factor = art["effects"].AsGodotArray()[0].AsGodotDictionary()["factor"].AsInt32();
-        int limb = _victimLimb;
-        _view.PlayEffect(art.GetValueOrDefault("visual", 0).AsInt32(), Ashley!.Actor, target.Actor);
-        if (_random.RandiRange(0, 99) >= Math.Min(100, HitChance(Ashley!, target, limb, vary: true) + 10)) { Number(target, "Miss"); return; }
-        int damage = Damage(Ashley!, target, limb) * (factor * 10 + 100) / 100;
-        target.Hp = Math.Max(0, target.Hp - damage);
-        Number(target, damage.ToString());
-        if (target.Hp == 0 && !target.Dead)
-        {
-            target.Dead = true;
-            Play(target, Death, 4, once: true);
-            Felled?.Invoke(target, 184);
-            Defeated?.Invoke(target);
-        }
-        else if (Play(target, FlinchFront, 2) is { } set) target.Actor.Queue($"{set}_1", 6);
-    }
-
     /// <summary>
-    /// A spell's effects on its target. To hit (hit function 5): agility, each scaled by RISK, less the target's,
-    /// plus 130 less the spell's cost, give or take 5; healing and help (2) always land. Damage (effect 58): the
-    /// caster's intelligence (with weapon and accessory), scaled by a quarter of the weapon's affinity term plus 100
-    /// and by the factor, less the target's intelligence above 20 scaled by its limb's type and affinity defences and
-    /// its armour's, over 100 plus half its RISK; plus 1 to 5. Healing (62): the same shape on Ashley's own
-    /// intelligence. Statuses are not kept yet.
+    /// What an action resolved at its launch does, applied as its effect reaches its targets (BATTLE.PRG 0x8006cb04 and
+    /// 0x8006ca20): its user's entry when anything falls on it, then each target's. A kill by Ashley's attack, chain
+    /// ability or art (costs of RISK, hit points or the weapon's) counts for her weapon (0x8008554c).
     /// </summary>
-    private void Release(Combatant caster, GDictionary spell, Combatant target, bool play = true)
+    private void Release(BattleResolution r)
     {
-        if (play) _castEffect = _view.PlayEffect(spell.GetValueOrDefault("visual", 0).AsInt32(), caster.Actor, target.Actor);
-        foreach (var value in spell["effects"].AsGodotArray())
+        int action = r.Caster == Ashley && r.Record.CostKind is 2 or 3 or 6 ? r.Record.Id : -1;
+        if (r.Self is { Nothing: false } self) Apply(self, action);
+        foreach (var target in r.Targets)
         {
-            var effect = value.AsGodotDictionary();
-            int kind = effect["effect"].AsInt32(), factor = effect["factor"].AsInt32(), hit = effect["hit"].AsInt32();
-            int type = Math.Clamp(effect["type"].AsInt32(), 1, 3), affinity = Math.Max(0, effect["affinity"].AsInt32() - 1);
-            if (kind == 62)
-            {
-                // Healing is reckoned on the one healed, give or take 5 (0x800829B8).
-                int heal = Math.Min(target.MaxHp - target.Hp, Math.Max(0, SpellDamage(caster, effect, target, target.Struck) + _random.RandiRange(-5, 5)));
-                target.Hp += heal;
-                Number(target, "+" + heal);
-                continue;
-            }
-            if (kind is >= 1 and <= 26 && kind != 4 && kind != 9 && kind != 14)
-            {
-                // A status spell lands by its hit roll (help always does) and sets its status; a physical one (hit
-                // function 3, a monster's special attack) by the attack's chance.
-                // A drawn shield's gem that guards against the status takes 20 off its chance, which the always-landing
-                // help spells otherwise have whole.
-                int guard = Guarded(target, kind) ? 20 : 0;
-                if (hit == 3 && _random.RandiRange(0, 99) >= HitChance(caster, target, -1, vary: true) - guard) continue;
-                if (hit == 5 && _random.RandiRange(0, 99) >= Math.Clamp(Agility(caster) - Agility(target) + 130 - spell["cost"].AsInt32(), 0, 100) - guard) { Number(target, "Miss"); continue; }
-                if (hit != 3 && hit != 5 && _random.RandiRange(0, 99) >= 100 - guard) { Number(target, "Miss"); continue; }
-                target.Statuses[kind] = Duration(kind);
-                Number(target, spell["name"].AsString());
-                continue;
-            }
-            if (kind != 58 || target == caster) continue;
-            // A spell on the whole target lands on its record's limb (the request's limb, 0x8007138C).
-            int limb = target.Struck;
-            if (hit == 3 && effect["reckoning"].AsInt32() == 2)
-            {
-                // A physical action (a monster's special attack): the attack's chance and damage by its own type and
-                // affinity, scaled by its factor as a spell is.
-                if (_random.RandiRange(0, 99) >= HitChance(caster, target, limb, vary: true)) { Number(target, "Miss"); continue; }
-                int dealt = Damage(caster, target, limb, type, affinity) * (factor * 10 + 100) / 100;
-                Strike(target, dealt);
-                if (target.Dead && target == Ashley) return;
-                continue;
-            }
-            if (hit == 5)
-            {
-                int chance = Math.Clamp(Agility(caster) * (100 - caster.Risk) / 100 - Agility(target) * (100 - target.Risk) / 100 + 130 - spell["cost"].AsInt32() + _random.RandiRange(-5, 5), 0, 100);
-                if (_random.RandiRange(0, 99) >= Math.Min(100, chance + (caster == Ashley ? 10 : 0))) { Number(target, "Miss"); continue; }
-            }
-            Strike(target, SpellDamage(caster, effect, target, limb) + 1 + _random.RandiRange(0, 4));
-            if (target.Dead && target == Ashley) return;
+            Apply(target, action);
+            if (Ashley is { Dead: true }) return;
         }
     }
 
     /// <summary>
-    /// A spell effect's strength from its caster (BATTLE.PRG's magic damage and healing calculators, 0x800819FC and
-    /// 0x800829B8): intelligence with the accessory's (and the weapon's while drawn), scaled by a quarter of a term
-    /// plus 100 (the weapon's affinity less the percent of its DP worn away plus its percent of PP, while drawn, and
-    /// the accessory's type and affinity), and by the effect's factor.
+    /// What the sphere's readout gives as a spell's "HP" (its preview, <see cref="Resolve"/> unvaried): the hit points
+    /// it would restore or take (footage: Heal on Ashley at 116 of 250 reads "HP 59", and she is at 175 after it), else
+    /// the target's own; and its chance.
     /// </summary>
-    private static int SpellAttack(Combatant caster, GDictionary effect)
+    /// <remarks>Retail's readouts (0x800707e4, 0x80071e18, 0x80071ed8, 0x800722d4, 0x8007239c) all preview through
+    /// 0x8008631c, unvaried: no 1 to 5.</remarks>
+    private (int Points, int Chance) SpellReadout(int action, Combatant target, int limb)
     {
-        int type = Math.Clamp(effect["type"].AsInt32(), 0, 3), affinity = Math.Max(0, effect["affinity"].AsInt32() - 1);
-        int intelligence = caster.EffectiveIntelligence + caster.Accessory.Intelligence + (caster.Drawn ? caster.Blade.Intelligence : 0);
-        var blade = caster.Blade;
-        int term = caster.Drawn ? (affinity != 0 ? blade.Affinities[affinity] : 0) - blade.Worn + (blade.MaxPp != 0 ? blade.Pp * 100 / blade.MaxPp : 0) : 0;
-        term += (type != 0 ? caster.Accessory.Types[type] : 0) + caster.Accessory.Affinities[affinity];
-        return intelligence * (term / 4 + 100) / 100 * (effect["factor"].AsInt32() * 10 + 100) / 100;
+        var record = _view.Content.Field.Action(action);
+        var preview = Resolve(action, Ashley, Request(record, target, limb), live: false).Targets[0];
+        int points = preview.HpMode is 1 or 2 or 3 ? preview.Hp : target.Hp;
+        return (points, preview.Chance);
     }
 
     /// <summary>
-    /// A damage or healing spell's amount before its variation: <see cref="SpellAttack"/> less the target's defence,
-    /// its intelligence (with its accessory's) above 20 scaled by the limb's type and affinity defences and its
-    /// accessory's, plus its armour's intelligence scaled by the armour's (less a quarter of the percent worn away) and,
-    /// while its weapon is drawn, its shield's (plus a quarter of its percent of PP), all over 100 plus half its RISK;
-    /// a type 0 effect meets no type defence. Healing is reckoned the same way on the one healed, so Ashley's own
-    /// intelligence and armour take from her Heal (footage: 59 at 116 of 250).
+    /// A trap's blow on Ashley as the test reads it: its reckoning (<see cref="BattleResolver.Trapped"/>) at the room's trap level for
+    /// one of her limbs.
     /// </summary>
-    private static int SpellDamage(Combatant caster, GDictionary effect, Combatant target, int limb)
+    public int TrapDamage(Combatant target, ActionEffect effect, int level, int limb, bool vary)
     {
-        int type = Math.Clamp(effect["type"].AsInt32(), 0, 3), affinity = Math.Max(0, effect["affinity"].AsInt32() - 1);
-        var struck = limb >= 0 ? target.Limbs[limb] : new Limb();
-        int Factor(Gear gear) => (type != 0 ? gear.Types[type] : 0) + (affinity != 0 ? gear.Affinities[affinity] : 0);
-        int stat = 100 + (type != 0 ? struck.Types[type] : 0) + (affinity != 0 ? struck.Affinities[affinity] : 0) + (type != 0 ? target.Accessory.Types[type] : 0) + target.Accessory.Affinities[affinity];
-        int armour = 100 + Factor(struck.Armour) - struck.Armour.Worn / 4;
-        int defence = (target.EffectiveIntelligence + target.Accessory.Intelligence - 20) * stat + struck.Armour.Intelligence * armour;
-        if (target.Drawn)
-        {
-            var shield = target.Shield;
-            defence += shield.Intelligence * (100 + Factor(shield) - shield.Worn / 4 + (shield.MaxPp != 0 ? shield.Pp * 100 / shield.MaxPp / 4 : 0));
-        }
-        defence /= target.Risk / 2 + 100;
-        // Effect 4 in the weapon and 8 in the shield do for spells what 3 and 7 do for blows.
-        int scale = 100 + (caster.Blade.Has(4) ? 5 : 0) - (target.Shield.Has(8) ? 5 : 0);
-        return Math.Max(0, (SpellAttack(caster, effect) - defence) * scale / 100);
+        _resolver.TrapLevel = level;
+        return _resolver.Trapped(effect, target, limb, vary, cap: true);
     }
 
     /// <summary>
-    /// What the sphere's readout gives as a spell's "HP": the hit points it would restore or take before its
-    /// variation (footage: Heal on Ashley at 116 of 250 reads "HP 59", and she is at 175 after it), else the target's own.
+    /// A trap's action on Ashley (a room trap of type n is action n + 6, <see cref="Installation.InventoryConversion.TrapActions"/>),
+    /// resolved with no user at the room's trap level and applied at once, on her own limb (her data's +0x36, as
+    /// BATTLE.PRG 0x80073d30 requests it): damage (<see cref="BattleResolver.Trapped"/>), a heal panel's healing (the same less its defence, with
+    /// no cap) and its RISK cut, a status, or a cure.
     /// </summary>
-    private int SpellPoints(GDictionary spell, Combatant target)
-    {
-        foreach (var value in spell["effects"].AsGodotArray())
-        {
-            var effect = value.AsGodotDictionary();
-            switch (effect["effect"].AsInt32())
-            {
-                case 62: return SpellDamage(Ashley!, effect, target, target.Struck);
-                case 58 when target != Ashley: return SpellDamage(Ashley!, effect, target, target.Struck) + 1;
-            }
-        }
-        return target.Hp;
-    }
-
-    /// <summary>
-    /// A damage trap's blow (BATTLE.PRG's trap-panel reckoning): a tenth of the most hit points times the effect's
-    /// factor, plus ten for each trap level and ten more, less a defence: (strength with the accessory's, less 20)
-    /// times the limb's factor (100, or 100 plus the limb's defence against the damage type, plus its defence against
-    /// the affinity and the accessory's), plus the limb's armour strength times its factor (likewise from the armour,
-    /// less a quarter of the percent of its DP worn away), plus the shield's while the weapon is drawn (likewise, and
-    /// plus a quarter of its PP percent), all over 100 plus half the RISK. With <paramref name="vary"/> it moves by
-    /// up to 5 either way. It never fells: at most the hit points less one.
-    /// </summary>
-    public int TrapDamage(Combatant target, GDictionary effect, int level, int limb, bool vary)
-    {
-        int value = target.MaxHp / 10 * effect["factor"].AsInt32() + (level + 1) * 10;
-        int type = Math.Clamp(effect["type"].AsInt32(), 0, 3), affinity = effect["affinity"].AsInt32() - 1;
-        var part = limb >= 0 && limb < target.Limbs.Count ? target.Limbs[limb] : null;
-        var armour = part?.Armour ?? new Gear();
-        int statFactor = 100, armourFactor = 100, shieldFactor = 100, shieldStat = 0;
-        if (type != 0)
-        {
-            statFactor = (part?.Types[type] ?? 0) + 100;
-            armourFactor = armour.Types[type] + 100;
-        }
-        if (affinity is > 0 and < 8)
-        {
-            statFactor += part?.Affinities[affinity] ?? 0;
-            armourFactor += armour.Affinities[affinity];
-        }
-        if (armour.MaxDp != 0) armourFactor -= (armour.MaxDp - armour.Dp) * 100 / armour.MaxDp >> 2;
-        if (target.Drawn)
-        {
-            var shield = target.Shield;
-            shieldStat = shield.Strength;
-            if (type != 0) shieldFactor += shield.Types[type];
-            if (affinity is > 0 and < 8) shieldFactor += shield.Affinities[affinity];
-            if (shield.MaxDp != 0) shieldFactor -= (shield.MaxDp - shield.Dp) * 100 / shield.MaxDp >> 2;
-            if (shield.MaxPp != 0) shieldFactor += shield.Pp * 100 / shield.MaxPp >> 2;
-        }
-        statFactor += target.Accessory.Types[type] + (affinity is >= 0 and < 8 ? target.Accessory.Affinities[affinity] : 0);
-        int defence = ((target.EffectiveStrength + target.Accessory.Strength - 20) * statFactor + shieldStat * shieldFactor + armour.Strength * armourFactor) / (target.Risk / 2 + 100);
-        int damage = Math.Max(0, value - defence);
-        if (vary) damage = Math.Max(0, damage + _random.RandiRange(-5, 5));
-        return Math.Min(damage, Math.Max(0, target.Hp - 1));
-    }
-
-    /// <summary>
-    /// A trap's action on Ashley (<see cref="Installation.InventoryConversion.TrapActions"/>), at the room's trap
-    /// level. Its damage is <see cref="TrapDamage"/>'s, on one of her limbs at random (how retail picks the limb was not
-    /// read); a heal panel heals the same value before defence: a tenth of her most hit points times the effect's
-    /// factor, plus ten for each level and ten more. A status trap sets its status (15 paralysis, 16 poison, 18 curse); the cure panel (32, 29) clears them
-    /// and numbness.
-    /// </summary>
-    public void Trap(GDictionary action, int level)
+    public void Trap(int action, int visual, int level)
     {
         if (Ashley is not { } ashley || ashley.Dead) return;
-        _view.PlayEffect(action.GetValueOrDefault("visual", 0).AsInt32(), ashley.Actor, ashley.Actor);
-        foreach (var value in action["effects"].AsGodotArray())
-        {
-            var effect = value.AsGodotDictionary();
-            int kind = effect["effect"].AsInt32();
-            int strength = ashley.MaxHp / 10 * effect["factor"].AsInt32() + (level + 1) * 10;
-            switch (kind)
-            {
-                case 58:
-                {
-                    var limbs = new List<int>();
-                    for (int l = 0; l < ashley.Limbs.Count; l++) if (ashley.Limbs[l].MaxHp > 0) limbs.Add(l);
-                    int limb = limbs.Count > 0 ? limbs[_random.RandiRange(0, limbs.Count - 1)] : -1;
-                    Strike(ashley, TrapDamage(ashley, effect, level, limb, true));
-                    break;
-                }
-                case 62:
-                {
-                    int heal = Math.Min(ashley.MaxHp - ashley.Hp, strength);
-                    ashley.Hp += heal;
-                    Number(ashley, "+" + heal);
-                    break;
-                }
-                case Paralysis or Poison or Curse:
-                    ashley.Statuses[kind] = Duration(kind);
-                    break;
-                case 32 or 29:
-                    foreach (int status in new[] { Paralysis, Poison, Numbness, Curse }) ashley.Statuses.Remove(status);
-                    break;
-            }
-        }
+        _view.PlayEffect(visual, ashley.Actor, ashley.Actor);
+        _resolver.TrapLevel = level;
+        Release(Resolve(action, null, new List<(Combatant, int)> { (ashley, ashley.Struck) }, live: true));
         ShowStatus();
     }
 
     /// <summary>
-    /// Whether the target's drawn shield holds a gem that guards against a status (BATTLE.PRG's defence gem bonus): 11
-    /// Degenerate, 12 Psychodrain, 13 Leadbones, 14 Slow, 16 Silence, 18 Paralysis, 19 Poison and 21 Numbness.
+    /// An item used on Ashley (actions 224 on; MAINMENU.PRG maps each consumable to one), resolved live with her as
+    /// user and target and applied at once. Returns her entry.
     /// </summary>
-    private static bool Guarded(Combatant target, int status) => target.Drawn && status switch
+    public BattleOutcome? UseAction(int action)
     {
-        Degenerate => target.Shield.Has(11), Psychodrain => target.Shield.Has(12), Leadbones => target.Shield.Has(13), Slow => target.Shield.Has(14),
-        Silence => target.Shield.Has(16), Paralysis => target.Shield.Has(18), Poison => target.Shield.Has(19), Numbness => target.Shield.Has(21),
-        _ => false,
-    };
-
-    /// <summary>
-    /// A blow's wear (BATTLE.PRG 0x800802c4 and 0x800803a4): the attacker's weapon and, while drawn, the target's
-    /// shield lose the damage in DP, and each gains a tenth of it in PP, five percent more for a weapon with a gem of
-    /// effect 9 and five percent less for a shield with one.
-    /// </summary>
-    private static void Wear(Combatant attacker, Combatant target, int damage)
-    {
-        attacker.Blade.Wear(damage);
-        attacker.Blade.Gain(damage / 10 * (attacker.Blade.Has(9) ? 105 : 100) / 100);
-        if (!target.Drawn) return;
-        target.Shield.Wear(damage);
-        target.Shield.Gain(damage / 10 * (target.Shield.Has(9) ? 95 : 100) / 100);
+        if (Ashley is not { } ashley) return null;
+        var result = Resolve(action, ashley, new List<(Combatant, int)> { (ashley, ashley.Struck) }, live: true);
+        Release(result);
+        ShowStatus();
+        return result.Targets[0];
     }
 
-    /// <summary>A spell's or action's damage: off the hit points, then death (70) at none, or a flinch.</summary>
-    public void Strike(Combatant target, int damage)
+    /// <summary>
+    /// Damage off the hit points, its number shown (to at most 999; none for a crate, 0x80087578), then a flinch from the
+    /// front or back unless <paramref name="flinch"/> is false or none are left. A fighter left at none dies at the next
+    /// status tick (<see cref="Recover"/>). Returns whether it has none left.
+    /// </summary>
+    public bool Strike(Combatant target, int damage, bool flinch = true, bool front = true)
     {
         target.Hp = Math.Max(0, target.Hp - damage);
-        Number(target, damage.ToString());
-        if (target.Hp == 0 && !target.Dead)
-        {
-            target.Dead = true;
-            Play(target, Death, 4, once: true);
-            if (target == Ashley) { _phase = Phase.Dying; _frames = 90; return; }
-            Defeated?.Invoke(target);
-        }
-        else if (Play(target, target == Ashley ? AshleyFlinchFront : FlinchFront, 2) is { } set) target.Actor.Queue($"{set}_1", 6);
+        if (!target.Cube) Number(target, Math.Min(999, damage).ToString());
+        if (target.Dead || target.Hp == 0) return true;
+        int flinched = target == Ashley ? (front ? AshleyFlinchFront : AshleyFlinchBack) : front ? FlinchFront : FlinchBack;
+        if (flinch && Play(target, flinched, 2) is { } set) target.Actor.Queue($"{set}_1", 6);
+        return false;
     }
 
     /// <summary>
-    /// An enemy's move: one of the actions its limbs list, at random. A spell (54 to 140) or special attack (141 to
-    /// 183, such as breaths and tail attacks) it has the magic for is cast at Ashley: the wind-up and release, then
-    /// its effects by the same rules as hers. Anything else is an attack.
+    /// A fighter at no hit points dies (BATTLE.PRG 0x800792e4, at the status tick): its death (70); Ashley's ends the
+    /// battle; an enemy's counts as felled by Ashley's action, if one did it.
     /// </summary>
-    private bool EnemySpell(Combatant enemy)
+    private void Die(Combatant c)
     {
-        if (enemy.Actions.Count == 0) return false;
-        int action = enemy.Actions[_random.RandiRange(0, enemy.Actions.Count - 1)];
-        if (action is < 54 or > 183 || action <= 140 && enemy.Has(Silence)) return false;
+        c.Dead = true;
+        c.Side |= 0x8000;
+        Play(c, Death, 4, once: true);
+        if (c == Ashley) { _phase = Phase.Dying; _frames = 90; return; }
+        if (c.FelledBy >= 0) Felled?.Invoke(c, c.FelledBy);
+        Defeated?.Invoke(c);
+    }
+
+    /// <summary>The status bit an effect id sets, or -1.</summary>
+    public static int StatusBit(int effect) => BattleStatus.Bit(effect);
+
+    /// <summary>Whether something was under way last frame, and how many were hostile: a change has the fight planned anew.</summary>
+    private bool _wasActing { get => _session.WasActing; set => _session.WasActing = value; }
+    private int _hostileCount { get => _session.HostileCount; set => _session.HostileCount = value; }
+
+    /// <summary>How the AI currently regards another fighter: 1 neither, 2 ally, 3 foe; 0 without a relation.</summary>
+    public static int Relation(Combatant from, Combatant to) => BattlePlanner.Relation(from, to);
+
+    /// <summary>The fighters the planner reckons with (BATTLE.PRG's actor list, 0x800f1928): Ashley and every living fighter but the crates.</summary>
+    private List<Combatant> Fighters(bool includeHidden = false)
+    {
+        var fighters = new List<Combatant>();
+        if (Ashley != null && !Ashley.Dead) fighters.Add(Ashley);
+        foreach (var c in Combatants.Values) if (c != Ashley && !c.Dead && !c.Cube && (includeHidden || c.Actor.Visible || c.HopState != 0 && (c.Actor.Flags & 1) != 0)) fighters.Add(c);
+        return fighters;
+    }
+
+    private bool Usable(Combatant enemy, int slot, int action) => _planner.Usable(enemy, slot, action);
+
+    private static bool Harms(ActionRecord record, int action, Combatant target, bool help) =>
+        BattlePlanner.Harms(record, action, target, help);
+
+    private List<(BattleFighter Who, int Limb)> GatherPlanTargets(ActionRecord record, BattleFighter enemy, BattleFighter target, int limb)
+    {
+        var list = BattlePlanner.Targeting(record).Kind == 3
+            ? Reckoned(record, (Combatant)enemy, (Combatant)target, limb)
+            : Request(record, (Combatant)target, limb);
+        return list.ConvertAll(item => ((BattleFighter)item.Who, item.Limb));
+    }
+
+    private BattleResolution ResolvePlanPreview(int action, BattleFighter caster, List<(BattleFighter Who, int Limb)> targets) =>
+        Resolve(action, (Combatant)caster, targets.ConvertAll(item => ((Combatant)item.Who, item.Limb)), live: false);
+
+    private void PlanMoves(Combatant enemy, List<Combatant> fighters)
+    {
+        _planner.PlanMoves(enemy, fighters, Ashley, GatherPlanTargets, ResolvePlanPreview, f => Choose((Combatant)f));
+        Planned(enemy);
+    }
+
+    private bool Recheck(Combatant enemy) =>
+        _planner.Recheck(enemy, Fighters(), Ashley, f => Choose((Combatant)f));
+
+    /// <summary>
+    /// Plans the fight anew (BATTLE.PRG 0x800dec88, after any move ends and as fighters join or leave): the clock goes
+    /// back to 0; every enemy lets go of its chase and back-off latches and its pause, and the one that made
+    /// <paramref name="acted"/> its 90 frames after a release, and builds its fallback move (<see cref="BuildFallback"/>,
+    /// 0x800dd604); each heeds the action (<see cref="React"/>); and each
+    /// hostile enemy plans its moves (<see cref="PlanMoves"/>), taking a state for its first (<see cref="Choose"/>), or
+    /// state 7 with none, its converted mark shown again.
+    /// </summary>
+    private void Replan(Acted? acted)
+    {
+        _planner.PlanClock = 0;
+        foreach (var c in Fighters())
+        {
+            if (c.Mind is not { } mind || c == Ashley) continue;
+            mind.FaceLatch = false;
+            mind.Pause = 0;
+            if (acted?.Caster == c) mind.AfterRelease = 0;
+            BuildFallback(c);
+        }
+        React(acted);
+        var fighters = Fighters();
+        foreach (var enemy in fighters)
+        {
+            if (enemy == Ashley || !enemy.Hostile || enemy.Hp == 0 || enemy.Mind == null) continue;
+            PlanMoves(enemy, fighters);
+            if (enemy.Plans.Count == 0) enemy.Mind.State = 7;
+            else Choose(enemy);
+            if (enemy.Mind.Converted) Show(enemy, 0x80);
+        }
+        _planner.PlanClock = 0;
+    }
+
+    /// <summary>
+    /// An enemy's planned move, when it is a spell (54 to 140) or special attack (141 to 183, such as breaths and tail
+    /// attacks), resolved and paid for as it set out (<paramref name="result"/>): the wind-up and release on its target,
+    /// and what it was resolved to lands at the effect's hit. Anything else is an attack.
+    /// </summary>
+    private bool EnemySpell(Combatant enemy, int action, Combatant target, BattleResolution result)
+    {
+        if (action is < 54 or > 183) return false;
         var spell = _view.Content.Data("spells")["actions"].AsGodotDictionary().GetValueOrDefault(action.ToString(), new GDictionary()).AsGodotDictionary();
-        if (spell.Count == 0 || enemy.Mp < spell["cost"].AsInt32()) return false;
-        enemy.Mp -= spell["cost"].AsInt32();
-        enemy.Actor.Facing = enemy.Actor.FacingToward(Ashley!.Actor.Position);
+        if (spell.Count == 0) return false;
+        enemy.Actor.Facing = enemy.Actor.FacingToward(target.Actor.Position);
         if (Play(enemy, 85, 6) == null) Play(enemy, 87, 6);
         // Its casting lasts as Ashley's does, while its name shows, sparkling in mode 2 for a spell and 3 for a
         // special attack (footage: the Dullahan's Drain Heart).
-        _enemyCast = (enemy, spell, FieldView.AnnounceFrames + 9);
+        _enemyCast = (enemy, spell, target, result, FieldView.AnnounceFrames + 9);
         _enemyChant = _view.PlayResident(56, enemy.Actor, enemy.Actor, mode: action <= 140 ? 2 : 3);
-        bool heals = false;
-        foreach (var effect in spell["effects"].AsGodotArray()) heals |= effect.AsGodotDictionary()["effect"].AsInt32() == 62;
-        HoldCamera(enemy, heals || Ashley == null ? enemy : Ashley, spell, null);
+        HoldCamera(enemy, target, spell, null);
         _view.Announce(action <= 140 ? 23 : 24, spell["name"].AsString());
         return true;
     }
 
-    private (Combatant Caster, GDictionary Spell, int Frames)? _enemyCast;
+    private (Combatant Caster, GDictionary Spell, Combatant Target, BattleResolution Result, int Frames)? _enemyCast;
+
+    /// <summary>
+    /// Whether an enemy's spell or special attack is under way: the battle makes one action at a time, so Ashley's
+    /// spells and arts wait for it (an enemy's waits on hers, <see cref="Gate"/>).
+    /// </summary>
+    public bool EnemyActing => _enemyCast != null || _enemyRelease != null;
     private FieldEffect? _enemyChant;
 
     /// <summary>The visual effect of the spell last released, which the HUD stays put away for.</summary>
@@ -1266,33 +1241,59 @@ public sealed class FieldBattle
         _enemyCast = null;
         if (_enemyChant != null && GodotObject.IsInstanceValid(_enemyChant)) _enemyChant.Mode = 0;
         _enemyChant = null;
-        if (cast.Caster.Dead || Ashley == null || Ashley.Dead) return;
+        if (cast.Caster.Dead || cast.Target.Dead || Ashley == null || Ashley.Dead) return;
         if (Play(cast.Caster, 88, 4) == null) Play(cast.Caster, 89, 4);
         cast.Caster.Actor.Queue($"{cast.Caster.Set}_1", 6);
-        bool heals = false;
-        foreach (var effect in cast.Spell["effects"].AsGodotArray()) heals |= effect.AsGodotDictionary()["effect"].AsInt32() == 62;
-        Release(cast.Caster, cast.Spell, heals ? cast.Caster : Ashley);
-        cast.Caster.Timer = EnemyPause;
+        // Its effect plays now; what it does lands at the effect's hit, or once the effect has run.
+        var target = cast.Target;
+        _castEffect = _enemyEffect = _view.PlayEffect(cast.Spell.GetValueOrDefault("visual", 0).AsInt32(), cast.Caster.Actor, target.Actor);
+        _enemyRelease = (cast.Caster, cast.Result);
     }
 
-    /// <summary>Sets the learned abilities to the buttons: chains (actions below 40) and defenses each fill Circle, Triangle, Square in order learned.</summary>
-    public void Assign(IEnumerable<int> learned)
+    private FieldEffect? _enemyEffect;
+    private (Combatant Caster, BattleResolution Result)? _enemyRelease;
+
+    /// <summary>
+    /// Whether what a spell or art does lands now: at its effect's hit (its timeline's action 0 or 1), or with no hit
+    /// once the effect has run, or at once with none (footage: Heal's 59 shows as the camera comes back).
+    /// </summary>
+    private static bool Lands(FieldEffect? effect) => effect == null || !GodotObject.IsInstanceValid(effect) || effect.Finished || effect.Struck;
+
+    /// <summary>An enemy's spell lands as <see cref="Lands"/> has it.</summary>
+    private void StepEnemyRelease()
     {
-        Array.Clear(ChainSlots);
-        Array.Clear(DefenseSlots);
-        int chains = 0, defenses = 0;
-        foreach (int id in learned)
+        if (_enemyRelease is not { } release) return;
+        if (!Lands(_enemyEffect)) return;
+        _enemyRelease = null;
+        _enemyEffect = null;
+        if (release.Caster.Dead) return;
+        Release(release.Result);
+    }
+
+    /// <summary>
+    /// Sets the learned abilities to the buttons. With <paramref name="chain"/> and <paramref name="defense"/> the field's
+    /// own arrays are taken and kept. A button keeps the ability it has while Ashley knows it; an empty one takes the
+    /// next learned ability of its kind not on a button, chains (actions 22 to 39) and defenses (40 to 53) each filling
+    /// Circle, Triangle and Square in turn.
+    /// </summary>
+    public void Assign(IEnumerable<int> learned, int[]? chain = null, int[]? defense = null)
+    {
+        if (chain != null) ChainSlots = chain;
+        if (defense != null) DefenseSlots = defense;
+        var known = new List<int>(learned);
+        foreach (var (slots, low, high) in new[] { (ChainSlots, 22, 39), (DefenseSlots, 40, 53) })
         {
-            if (id is >= 22 and < 40 && chains < 3) ChainSlots[chains++] = id;
-            else if (id is >= 40 and <= 53 && defenses < 3) DefenseSlots[defenses++] = id;
+            for (int i = 0; i < 3; i++) if (!known.Contains(slots[i])) slots[i] = 0;
+            foreach (int id in known)
+            {
+                if (id < low || id > high || Array.IndexOf(slots, id) >= 0) continue;
+                int empty = Array.IndexOf(slots, 0);
+                if (empty < 0) break;
+                slots[empty] = id;
+            }
         }
     }
 
-    /// <summary>Whether a limb is at death's door: 1 hit point or none, with any to lose.</summary>
-    private static bool Crippled(Combatant c, int limb) => limb < c.Limbs.Count && c.Limbs[limb].MaxHp > 0 && c.Limbs[limb].Hp <= 1;
-
-    /// <summary>Ashley's legs are crippled: she moves at half speed.</summary>
-    public bool Lame => Ashley != null && Crippled(Ashley, 4);
 
     /// <summary>A limb's aim point: its bone, or the body's middle without one.</summary>
     private static Vector3 Aim(Combatant c, int limb) =>
@@ -1311,7 +1312,8 @@ public sealed class FieldBattle
         _targets.Clear();
         foreach (var c in Combatants.Values)
         {
-            if (!c.Hostile || c.Dead || c.Suspended) continue;
+            // What the attack (target kind 14) takes: sides 1, 2, 4 and 0x10 (0x800E81D4), never Ashley herself.
+            if (c == Ashley || !Takes(c, _view.Content.Field.TargetKind(_view.Content.Field.Action(1).TargetKind).Sides)) continue;
             // Its parts are the limbs the sphere reaches, whether or not its body is in (retail footage: the Minotaur,
             // well within reach, offers HEAD and R.LEG, or L.ARM, BODY and L.LEG; a soldier at the edge only L.ARM). A
             // character without limbs is one target, reached by its body.
@@ -1321,6 +1323,16 @@ public sealed class FieldBattle
                 if (c.Limbs[limb].MaxHp > 0) { limbs = true; if (Reaches(Ashley!, Aim(c, limb))) parts.Add(limb); }
             if (!limbs && InSphere(Ashley!, c)) parts.Add(-1);
             if (parts.Count > 0) _targets.Add((c, parts));
+        }
+        // The crates the sphere reaches are targets too, each taken whole and named by its fighter record (Episode 4,
+        // 6:01: "Cube", the stack's bottom crate lit): the crates' actors (<see cref="PlaceObjects"/>), whose stand-in
+        // stands 150 under the crate's middle, where an actor without bones is aimed at and struck.
+        PlaceObjects();
+        foreach (var crate in _view.Crates)
+        {
+            var middle = new Vector3(crate.X * 128 + 64, crate.Bottom - 64, crate.Z * 128 + 64);
+            if (_objects.Find(o => o.Actor.Id == crate.Id) is not { } cube || !Reaches(Ashley!, middle)) continue;
+            _targets.Add((cube, new List<int> { -1 }));
         }
         // With nothing in range the sphere still shows, for as long as the message under CAUTION (retail footage).
         if (_targets.Count == 0) { _view.Message(_view.RetailMessage(0), header: 1, lines: 4); ShowRange(true); _emptySphere = 30; return; }
@@ -1336,8 +1348,9 @@ public sealed class FieldBattle
     }
 
     /// <summary>A spell or item waiting on the sphere for its target, and the spell (null for an item).</summary>
-    private Action<Combatant>? _aimed;
+    private Action<Combatant, int>? _aimed;
     private GDictionary? _aimSpell;
+    private int _aimAction;
 
     /// <summary>
     /// Opens the sphere on what a spell or an item can be used on, each taken whole ("TARGET" down the right, the
@@ -1347,13 +1360,14 @@ public sealed class FieldBattle
     /// (footage: Heal's "Ashley Riot HP 59/100%", "TARGET: Single LIT/Human"; an Elixir's "TARGET: Single"). False,
     /// and nothing opened, while another action is under way.
     /// </summary>
-    public bool AimAt(List<Combatant> candidates, GDictionary? spell, Action<Combatant> confirm, GDictionary? action = null)
+    public bool AimAt(List<(Combatant Who, List<int> Parts)> candidates, GDictionary? spell, Action<Combatant, int> confirm, GDictionary? action = null, int spellAction = 0)
     {
         if (candidates.Count == 0 || Ashley == null || _phase != Phase.Free) return false;
         _targets.Clear();
-        foreach (var c in candidates) _targets.Add((c, new List<int> { -1 }));
+        _targets.AddRange(candidates);
         _aimed = confirm;
         _aimSpell = spell;
+        _aimAction = spellAction;
         _target = 0;
         _part = 0;
         _phase = Phase.Sphere;
@@ -1368,26 +1382,22 @@ public sealed class FieldBattle
         return true;
     }
 
-    /// <summary>A spell's chance on its target as the sphere shows it: healing and help always land; others by agility, each scaled by RISK, less the target's, plus 130 less the cost.</summary>
-    private int SpellChance(GDictionary spell, Combatant target)
-    {
-        foreach (var effect in spell["effects"].AsGodotArray()) if (effect.AsGodotDictionary()["effect"].AsInt32() == 62) return 100;
-        return Math.Clamp(Agility(Ashley!) * (100 - Ashley!.Risk) / 100 - Agility(target) * (100 - target.Risk) / 100 + 130 - spell["cost"].AsInt32(), 0, 100);
-    }
-
     private void StepSphere(FieldPlayer player)
     {
         if (_pressed("ps_cross")) { _aimed = null; CloseSphere(); return; }
         if (_aimed != null)
         {
-            if (_targets.Count > 1 && _pressed("ps_right")) { _target = (_target + 1) % _targets.Count; ShowTarget(); }
-            if (_targets.Count > 1 && _pressed("ps_left")) { _target = (_target + _targets.Count - 1) % _targets.Count; ShowTarget(); }
+            if (_targets.Count > 1 && _pressed("ps_right")) { _target = (_target + 1) % _targets.Count; _part = 0; ShowTarget(); }
+            if (_targets.Count > 1 && _pressed("ps_left")) { _target = (_target + _targets.Count - 1) % _targets.Count; _part = 0; ShowTarget(); }
+            int count = _targets[_target].Parts.Count;
+            if (count > 1 && _pressed("ps_down")) { _part = (_part + 1) % count; ShowTarget(); }
+            if (count > 1 && _pressed("ps_up")) { _part = (_part + count - 1) % count; ShowTarget(); }
             if (!_pressed("ps_circle")) return;
             var act = _aimed;
-            var aimedAt = _targets[_target].Who;
+            var (aimedAt, aimedParts) = _targets[_target];
             _aimed = null;
             CloseSphere();
-            act(aimedAt);
+            act(aimedAt, aimedParts[Math.Min(_part, aimedParts.Count - 1)]);
             return;
         }
         int before = _target * 64 + _part;
@@ -1402,20 +1412,18 @@ public sealed class FieldBattle
             var (who, chosen) = _targets[_target];
             int limb = chosen[_part];
             CloseSphere();
+            _acted = new Acted(Ashley!, 1, who);
+            // The attack is resolved, and its RISK paid, as it starts (BATTLE.PRG 0x80070f28).
+            _resolver.Links = 0;
+            _resolver.Exchanges = 1;
+            _blow = Resolve(1, Ashley!, Request(_view.Content.Field.Action(1), who, limb), live: true);
             Strike(Ashley!, who, limb);
         }
     }
 
     // The parts' names in the text table (entries 1 to 15) for a humanoid's limbs in their record order: right arm,
     // left arm, head, body, legs.
-    private static readonly int[] PartNames = { 1, 2, 0, 5, 3, 5 };
-
-    /// <summary>
-    /// The text table's part (0-based, of entries 1 to 15) naming a fighter's limb: its model part less one, or, when
-    /// the rig does not say (an installation made before parts were kept), a humanoid's in record order; -1 for none.
-    /// </summary>
-    public static int PartNameIndex(Combatant who, int limb) =>
-        limb < 0 || limb >= who.Limbs.Count ? -1 : who.Limbs[limb].Part > 0 ? who.Limbs[limb].Part - 1 : limb < PartNames.Length ? PartNames[limb] : -1;
+    public static int PartNameIndex(Combatant who, int limb) => who.PartNameIndex(limb);
 
     private string PartName(Combatant who, int limb)
     {
@@ -1438,10 +1446,12 @@ public sealed class FieldBattle
         }
         if (_aimed != null)
         {
-            // A spell's or an item's target, whole: its name, then its hit points and the spell's chance or the item's
-            // chance alone; "Single", with a spell's affinity and the target's class.
+            // A spell's or an item's target, whole (or the limb chosen, for a spell that takes limbs): its name, then its
+            // hit points and the spell's chance or the item's chance alone; "Single", with a spell's affinity and the
+            // target's class.
+            bool byLimb = _aimAction != 0 && _view.Content.Field.TargetKind(_view.Content.Field.Action(_aimAction).TargetKind).Limbs;
             string chance = _aimSpell is { } spell
-                ? SystemBox.Fill(text["hit_points"].AsGodotDictionary(), numbers: new[] { SpellPoints(spell, who), SpellChance(spell, who) })
+                ? SystemBox.Fill(text["hit_points"].AsGodotDictionary(), numbers: SpellReadout(_aimAction, who, limb) is var (points, spellOdds) ? new[] { points, spellOdds } : null)
                 : SystemBox.Fill(text.GetValueOrDefault("item_chance", new GDictionary()).AsGodotDictionary(), numbers: new[] { 0, 100 });
             int affinity = 0;
             if (_aimSpell is { } cast) foreach (var effect in cast["effects"].AsGodotArray()) { affinity = Math.Max(0, effect.AsGodotDictionary()["affinity"].AsInt32() - 1); break; }
@@ -1452,38 +1462,77 @@ public sealed class FieldBattle
             }).Trim(' ');
             string whole = text.GetValueOrDefault("whole_target", "#TARGET").AsString().TrimStart('#');
             _hud?.Targets(new List<string> { whole }, 0);
-            _hud?.AimedAt(Aim(who, -1), Project);
+            _hud?.AimedAt(Aim(who, byLimb ? limb : -1), Project);
             // The whole target is lit (part -1 lights every vertex), cyan at once: an aimed target does not flash red
             // (footage: Ashley under the Elixir's sphere).
+            Highlight(who, byLimb ? limb : -2);
+            _flash = 0;
+            return;
+        }
+        if (who.Cube)
+        {
+            // A crate: its name alone, then the blow (footage: "Cube", "TARGET: Single EGD/LIT"); every crate in reach
+            // is a TARGET on its side of the screen, and the chosen one is lit at once, with no red flash.
+            _view.SystemBox.Open(4, 0);
+            _view.SystemBox.Text = SystemBox.Fill(text["target"].AsGodotDictionary(), new[]
+            {
+                who.Name, "", Entry("kinds", 1), Entry("damage", Ashley!.DamageType - 1), Entry("affinities", Ashley.Affinity), "",
+            }).Trim(' ');
+            string label = text.GetValueOrDefault("whole_target", "#TARGET").AsString().TrimStart('#');
+            bool chosenSide = LeftOf(who);
+            var same = new List<string>();
+            var others = new List<string>();
+            int index = 0;
+            foreach (var (c, _) in _targets)
+            {
+                if (!c.Cube) continue;
+                if (LeftOf(c) != chosenSide) { others.Add(label); continue; }
+                if (c == who) index = same.Count;
+                same.Add(label);
+            }
+            _hud?.Targets(chosenSide ? (others.Count > 0 ? others : null) : same, chosenSide ? -1 : index, chosenSide ? same : (others.Count > 0 ? others : null), chosenSide ? index : -1);
+            _hud?.AimedAt(Aim(who, -1), Project);
             Highlight(who, -2);
             _flash = 0;
             return;
         }
-        // The chosen part's own hit points, and the chance to hit it.
-        string hp = SystemBox.Fill(text["hit_points"].AsGodotDictionary(), numbers: new[] { limb >= 0 && limb < who.Limbs.Count ? who.Limbs[limb].Hp : who.Hp, HitChance(Ashley!, who, limb) });
-        // A single blow (kind 1), its blade's damage type (1 blunt, 2 edged, 3 piercing), physical, the target's class,
-        // in the information box.
+        // The estimated damage and chance to hit the chosen part (the manual's target readout).
+        // Its chance is the attack's preview (BATTLE.PRG 0x8008631c, unvaried; without Ashley's hidden 10).
+        var preview = Resolve(1, Ashley, Request(_view.Content.Field.Action(1), who, limb), live: false).Targets[0];
+        string hp = SystemBox.Fill(text["hit_points"].AsGodotDictionary(), numbers: new[] { preview.Hp, preview.Chance });
+        // A single blow (kind 1), its blade's damage type (1 blunt, 2 edged, 3 piercing), its affinity, the target's
+        // class, in the information box.
         _view.SystemBox.Open(4, 0);
         _view.SystemBox.Text = SystemBox.Fill(text["target"].AsGodotDictionary(), new[]
         {
-            PartName(who, limb), hp, Entry("kinds", 1), Entry("damage", Ashley!.DamageType - 1), Entry("affinities", 0), Entry("classes", who.Class & 7),
+            PartName(who, limb), hp, Entry("kinds", 1), Entry("damage", Ashley!.DamageType - 1), Entry("affinities", Ashley.Affinity), Entry("classes", who.Class & 7),
         }).Trim(' ');
         // Each side of the screen lists the parts of an enemy standing on that side of Ashley: the chosen one's, and on
         // the other side the first other enemy there (retail footage); the chosen list has its part lit.
-        bool Left(Combatant c)
-        {
-            var camera = _view.Field?.Camera;
-            if (camera == null || !camera.IsInsideTree()) return false;
-            return camera.UnprojectPosition(c.Actor.Node.GlobalPosition).X < camera.UnprojectPosition(Ashley!.Actor.Node.GlobalPosition).X;
-        }
-        bool chosenLeft = Left(who);
+        bool chosenLeft = LeftOf(who);
         List<string>? other = null;
         foreach (var (c, otherParts) in _targets)
-            if (c != who && Left(c) != chosenLeft) { other = otherParts.ConvertAll(part => PartName(c, part)); break; }
+            if (c != who && LeftOf(c) != chosenLeft) { other = otherParts.ConvertAll(part => PartName(c, part)); break; }
         var mine = parts.ConvertAll(part => PartName(who, part));
         _hud?.Targets(chosenLeft ? other : mine, chosenLeft ? -1 : _part, chosenLeft ? mine : other, chosenLeft ? _part : -1);
         _hud?.AimedAt(Aim(who, limb), Project);
         Highlight(who, limb);
+    }
+
+    /// <summary>A crate as the actor it is (<see cref="PlaceObjects"/>, BATTLE.PRG 0x800765b0), or null when it has none.</summary>
+    private Combatant? Crate(string id)
+    {
+        PlaceObjects();
+        return _objects.Find(o => o.Actor.Id == id);
+    }
+
+    /// <summary>Whether a target stands left of Ashley on the screen (the side its parts are listed on); a crate by its middle.</summary>
+    private bool LeftOf(Combatant c)
+    {
+        var camera = _view.Field?.Camera;
+        if (camera == null || !camera.IsInsideTree()) return false;
+        var at = c.Cube ? EventActor.RetailSpace * Aim(c, -1) : c.Actor.Node.GlobalPosition;
+        return camera.UnprojectPosition(at).X < camera.UnprojectPosition(Ashley!.Actor.Node.GlobalPosition).X;
     }
 
     // Target mode lights the chosen part: an added pass over the target's model, cyan where a vertex's bone belongs
@@ -1496,6 +1545,15 @@ public sealed class FieldBattle
     /// <summary>Lights <paramref name="limb"/> of <paramref name="who"/>'s model (none with a null target).</summary>
     private void Highlight(Combatant? who, int limb)
     {
+        // A crate is drawn in grey and teal rather than with the added pass (see FieldView.LightCrate).
+        if (who is { Cube: true })
+        {
+            if (_highlighted != null) SetHighlight(_highlighted, null);
+            _highlighted = null;
+            _view.LightCrate(who.Actor.Id, 1);
+            return;
+        }
+        _view.LightCrate(null, 0);
         if (_highlighted != null && _highlighted != who?.Actor) SetHighlight(_highlighted, null);
         if (who != null && _highlighted == null) _flash = 24;
         _highlighted = who?.Actor;
@@ -1544,8 +1602,9 @@ public sealed class FieldBattle
     /// <summary>The lit part pulses on the 30 Hz clock.</summary>
     private void PulseHighlight()
     {
-        if (_highlighted == null) return;
         float pulse = 0.6f + 0.4f * Mathf.Sin(_tick * Mathf.Tau / 16);
+        if (_phase == Phase.Sphere && _target < _targets.Count && _targets[_target].Who is { Cube: true } crate) _view.LightCrate(crate.Actor.Id, pulse);
+        if (_highlighted == null) return;
         if (_flash > 0) _flash--;
         float flash = _flash / 24f;
         // Ashley glows cyan with the target's red flash (retail footage).
@@ -1597,7 +1656,7 @@ public sealed class FieldBattle
     /// scene.
     /// </summary>
     /// <summary>Frames left of the sphere shown with nothing in range.</summary>
-    private int _emptySphere;
+    private int _emptySphere { get => _session.EmptySphere; set => _session.EmptySphere = value; }
 
     private void ShowRange(bool shown, Vector3? radii = null)
     {
@@ -1697,8 +1756,8 @@ public sealed class FieldBattle
         // The attack is counted on the 30 Hz event clock, a tick to a SEQ frame. Its script says in which frame the
         // blow lands (operation 2) and its sounds play (4 and 5; 88 is the weapon's swing); without one, the blow
         // lands halfway through.
-        const int Ticks = Installation.CharacterConversion.TicksPerFrame;
-        _frames = Math.Max(2, (int)Math.Ceiling((attacker.Actor.Player?.CurrentAnimationLength ?? 1) * Installation.CharacterConversion.FramesPerSecond * Ticks));
+        const int Ticks = Installation.EventConversion.TicksPerFrame;
+        _frames = Math.Max(2, (int)Math.Ceiling((attacker.Actor.Player?.CurrentAnimationLength ?? 1) * Installation.EventConversion.FramesPerSecond * Ticks));
         _landAt = _frames / 2;
         _cues.Clear();
         foreach (var value in Events(attacker, $"{set}_{animation}"))
@@ -1724,13 +1783,6 @@ public sealed class FieldBattle
     private void StepStrike()
     {
         if (_attacker == null || _victim == null) { _phase = Phase.Free; return; }
-        if (_phase == Phase.WindUp)
-        {
-            if (--_frames > 0) return;
-            if (_attacker.Dead || !InSphere(_attacker, _victim)) { _attacker.Timer = EnemyPause; _phase = Phase.Free; return; }
-            Strike(_attacker, _victim, _victimLimb);
-            return;
-        }
         _frames--;
         for (int i = _cues.Count - 1; i >= 0; i--)
             if (_frames <= _cues[i].At) { _view.PlayActorSound(_attacker.Actor, _cues[i].Sound); _cues.RemoveAt(i); }
@@ -1746,178 +1798,106 @@ public sealed class FieldBattle
         _lastButton = -1;
         if (_attacker == Ashley) AshleyActed?.Invoke();
         Play(_attacker, 1, 6);
-        _attacker.Timer = _attacker.Pause;
         _attacker = _victim = null;
         _phase = Phase.Free;
     }
 
     /// <summary>
-    /// Resolves a hit: the roll (the player has a hidden 10 more), damage, shared out over the limbs by the struck
-    /// limb's split, the flinch or death. The attack raises the attacker's RISK by its blade's cost.
+    /// A blow lands: what it was resolved to as it started (<see cref="_blow"/>) is applied to its target, with the
+    /// blow's flash at the struck limb, a miss shown, the flinch from the front or back; the hit dealt or taken is what
+    /// chain and defense abilities answer.
     /// </summary>
     private void Land(Combatant attacker, Combatant target)
     {
-        int limb = _victimLimb;
+        var blow = _blow;
+        _blow = null;
+        _resolver.Landed = false;
+        // The blow's entry; its line of fire may have turned it onto another fighter or a crate.
+        if (blow == null || blow.Targets.Count == 0) return;
+        var entry = blow.Targets[0];
+        target = (Combatant)entry.Who;
         target.Engaged = true;
-        attacker.Risk = Math.Min(100, attacker.Risk + attacker.Cost);
-        int chance = Math.Min(100, HitChance(attacker, target, limb, vary: true) + (attacker == Ashley ? 10 : 0));
+        if (entry.Void) { _view.PlayResident(0x27, attacker.Actor, target.Actor); return; }
+        // A crate takes no number (0x80087578) and does not move. One whose record has +0x954 bit 16 (every kind but 2
+        // and 4) has its blow's result cleared (0x80085f0c): the flash and nothing else (footage, 6:02). A kind 2 or 4
+        // crate is always hit for 999 (0x8007f28c, 0x800838ec) and breaks (0x80074a20).
+        if (target.Cube)
+        {
+            _view.PlayResident(1, attacker.Actor, target.Actor);
+            if (entry.Kind != 4) { target.Hp = 0; _view.BreakCrate(target.Actor.Id); }
+            return;
+        }
+        int limb = entry.Limb;
+        var first = blow.Record.Effects[0];
+        _resolver.BlowAction = blow.Record.Id;
+        _resolver.BlowAffinity = first.Affinity != 0 ? first.Affinity - 1 : attacker.Affinity;
         // The blow's flash, a resident small effect at the struck limb (BATTLE.PRG 0x8006c84c): 1 for a hit, 0x27 otherwise.
         int bone = limb >= 0 && limb < target.Limbs.Count ? target.Limbs[limb].Bone : -1;
-        if (_random.RandiRange(0, 99) >= chance) { Number(target, "Miss"); _view.PlayResident(0x27, attacker.Actor, target.Actor, bone); return; }
+        if (entry.Kind == 4) { Number(target, "Miss"); _view.PlayResident(0x27, attacker.Actor, target.Actor, bone); return; }
         _view.PlayResident(1, attacker.Actor, target.Actor, bone);
-        int damage = Damage(attacker, target, limb);
-        target.Hp = Math.Max(0, target.Hp - damage);
-        _lastDamage = damage;
+        _resolver.LastDamage = entry.HpMode is 1 or 3 ? entry.Hp : 0;
         _lastStruck = target;
-
-        if (limb >= 0 && limb < target.Limbs.Count)
-            for (int i = 0; i < target.Limbs.Count; i++)
-            {
-                int share = i < 6 ? target.Limbs[limb].Split[i] : 0;
-                target.Limbs[i].Hp = Math.Max(0, target.Limbs[i].Hp - damage * share / 100);
-                // Each limb's armour wears by its share of the damage.
-                target.Limbs[i].Armour.Wear(damage * share / 100);
-            }
-        Wear(attacker, target, damage);
-        Number(target, Math.Min(999, damage).ToString());
+        _resolver.Landed = true;
         var toward = (attacker.Actor.Position - target.Actor.Position) with { Y = 0 };
         float facing = target.Actor.Facing * Mathf.Tau / 4096f;
         bool front = new Vector3(-Mathf.Sin(facing), 0, -Mathf.Cos(facing)).Dot(toward) >= 0;
-        if (target.Hp == 0)
-        {
-            target.Dead = true;
-            Play(target, Death, 4, once: true);
-            if (target == Ashley) { _phase = Phase.Dying; _frames = 90; return; }
-            if (attacker == Ashley) Felled?.Invoke(target, 1);
-            Defeated?.Invoke(target);
-            return;
-        }
+        if (blow.Self is { Nothing: false } self) Apply(self);
+        Apply(entry, attacker == Ashley ? blow.Record.Id : -1, front: front);
+        if (target.Hp == 0) return;
         if (target == Ashley) { _player?.Halt(); _stagger = 15; }
-        int flinch = target == Ashley ? (front ? AshleyFlinchFront : AshleyFlinchBack) : front ? FlinchFront : FlinchBack;
-        if (Play(target, flinch, 2) is { } set) target.Actor.Queue($"{set}_1", 6);
         target.Timer = Math.Max(target.Timer, 30);
     }
 
 
-    /// <summary>
-    /// Hostile characters: within range of Ashley they turn to her and close in at walking pace until she is inside
-    /// their sphere, then wait their pause, telegraph the move with their balloon (120 frames) and attack after a
-    /// 31-frame wind-up.
-    /// </summary>
-    private void StepEnemies()
-    {
-        if (Ashley == null || Ashley.Dead) return;
-        foreach (var enemy in Combatants.Values)
-        {
-            if (!enemy.Hostile || enemy.Dead || enemy.Suspended || !enemy.Drawn || enemy.Has(Paralysis) || _phase != Phase.Free && _phase != Phase.Drawing && _phase != Phase.Sheathing) continue;
-            var actor = enemy.Actor;
-            var offset = Ashley.Actor.Position - actor.Position;
-            float distance = new Vector2(offset.X, offset.Z).Length();
-            if (!enemy.Engaged)
-            {
-                // It notices her within its sight and cone.
-                float facing = actor.Facing * Mathf.Tau / 4096f;
-                var ahead = new Vector2(-Mathf.Sin(facing), -Mathf.Cos(facing));
-                float angle = Mathf.RadToDeg(ahead.AngleTo(new Vector2(offset.X, offset.Z)));
-                if (distance > enemy.Sight || Math.Abs(angle) > enemy.Cone / 2) continue;
-                enemy.Engaged = true;
-            }
-            if (distance > Math.Max(DetectRange, enemy.Sight) * 1.5f) { enemy.Engaged = false; continue; }
-            if (!InSphere(enemy, Ashley))
-            {
-                // Walk Ashley's way along a route round what stands between them, found again every half second.
-                if (--enemy.RouteAge <= 0 || enemy.Route.Count == 0)
-                {
-                    enemy.Route = _view.Path(actor.Position, Ashley.Actor.Position);
-                    enemy.RouteAge = 15;
-                }
-                while (enemy.Route.Count > 1 && new Vector2(enemy.Route[0].X - actor.Position.X, enemy.Route[0].Z - actor.Position.Z).Length() < 16) enemy.Route.RemoveAt(0);
-                var waypoint = enemy.Route.Count > 0 ? enemy.Route[0] : Ashley.Actor.Position;
-                actor.Facing = actor.FacingToward(waypoint);
-                float angle = actor.Facing * Mathf.Tau / 4096f;
-                var step = new Vector3(-Mathf.Sin(angle), 0, -Mathf.Cos(angle)) * 9;
-                var next = actor.Position + step;
-                if (_view.FloorAt(next) is { } floor && Math.Abs(floor - actor.Position.Y) <= 96 && !Crowded(actor, next)) actor.Position = next with { Y = floor };
-                if (!_walking.Contains(enemy)) { Play(enemy, 13, 4); _walking.Add(enemy); }
-                continue;
-            }
-            actor.Facing = actor.FacingToward(Ashley.Actor.Position);
-            if (_walking.Remove(enemy)) Play(enemy, 1, 6);
-            if (--enemy.Timer > 0) continue;
-            // It sets out to act: its balloon telegraphs the move for 120 frames (BATTLE.PRG 0x800D836C). Only as many set
-            // out at once as the room allows (its "telegraphs"); one still alert from its last move skips the dots.
-            if (enemy.Telegraph == 0)
-            {
-                if (enemy.Rest > 0 || Telegraphing() >= _view.Document.GetValueOrDefault("telegraphs", 1).AsInt32()) continue;
-                enemy.Telegraph = enemy.Alert > 0 ? 32 : 1;
-                continue;
-            }
-            if (enemy.Telegraph <= TelegraphFrames || _phase != Phase.Free || _enemyCast != null) continue;
-            enemy.Telegraph = 0;
-            enemy.Alert = AlertFrames;
-            enemy.Rest = RestFrames;
-            if (EnemySpell(enemy)) return;
-            _attacker = enemy;
-            _victim = Ashley;
-            // It aims at one of her limbs.
-            var aims = new List<int>();
-            for (int i = 0; i < Ashley.Limbs.Count; i++) if (Ashley.Limbs[i].MaxHp > 0) aims.Add(i);
-            _victimLimb = aims.Count > 0 ? aims[_random.RandiRange(0, aims.Count - 1)] : -1;
-            _frames = EnemyWindUp;
-            _phase = Phase.WindUp;
-            return;
-        }
-    }
-
-    // BATTLE.PRG's timings: the telegraph's end, the jagged balloon after a move, the rest before the next.
-    private const int TelegraphFrames = 120, AlertFrames = 90, RestFrames = 48;
-
-    private int Telegraphing()
-    {
-        int n = 0;
-        foreach (var c in Combatants.Values) if (c.Telegraph > 0) n++;
-        return n;
-    }
+    /// <summary>How an enemy moves: walking (and running), hopping from tile to tile, or flying.</summary>
+    public enum Gait { Walk, Hop, Fly }
 
     /// <summary>
-    /// Every enemy's telegraph, alert and rest advance a frame, and its balloon is shown over its head: the rounded
-    /// balloon with one, two then three dots over the telegraph's first 24 frames (8 each), then the jagged balloon
-    /// with its mark to its end, and the jagged balloon again while it is alert after a move.
+    /// Each enemy's balloon over its head, by the icon its AI shows (BATTLE.PRG's byte at 0x800f2260, set by
+    /// <see cref="Show"/>, drawn by 0x80095c18): the rounded balloon with one, two then three dots (1 to 3) over a
+    /// token's first 24 frames, then the jagged balloon with its mark (4), which also stands while the 90 frames after a
+    /// release run; the alarm (6) and the searching mark (7). One won over (bit 7) shows its mark (5) unless a
+    /// telegraph's balloon stands. Any actor with an icon has its balloon (0x8009627c draws every one of 1 to 15), at its
+    /// head point (body +0x646 above its feet); they are drawn before the AI's tick, so each shows the last frame's icon.
     /// </summary>
     private void StepBalloons()
     {
         if (_hud == null) return;
         var shown = new List<(Vector3 Head, int Kind, int Side)>();
+        var camera = _view.Field?.Camera;
+        if (Ashley == null || camera == null || !camera.IsInsideTree()) { _hud.Balloons(shown, Project); return; }
         foreach (var enemy in Combatants.Values)
         {
-            if (enemy.Dead || !enemy.Hostile) { enemy.Telegraph = enemy.Alert = 0; continue; }
-            if (enemy.Telegraph > 0) enemy.Telegraph++;
-            if (enemy.Alert > 0) enemy.Alert--;
-            if (enemy.Rest > 0) enemy.Rest--;
-            int kind = enemy.Telegraph > 0 ? (enemy.Telegraph < 8 ? 1 : enemy.Telegraph < 16 ? 2 : enemy.Telegraph < 24 ? 3 : 4) : enemy.Alert > 0 ? 4 : 0;
-            if (kind == 0 || Ashley == null) continue;
-            // It turns to the other side of its head once it is 32 units past Ashley across the screen.
-            var camera = _view.Field?.Camera;
-            if (camera == null || !camera.IsInsideTree()) continue;
-            float mine = camera.UnprojectPosition(EventActor.RetailSpace * enemy.Actor.Position).X, hers = camera.UnprojectPosition(EventActor.RetailSpace * Ashley.Actor.Position).X;
+            if (enemy.Dead || enemy == Ashley || enemy.Mind == null || enemy.Index is < 1 or > 15) continue;
+            int icon = enemy.Mind.Shown, kind = (icon & 0x80) == 0 ? icon : (icon & 7) is >= 1 and <= 4 ? icon & 7 : 5;
+            if (kind is < 1 or > 7) continue;
+            // Its side turns once its head is 32 past Ashley's head across the screen (in the 320-wide screen's units).
+            var head = enemy.Actor.Position - new Vector3(0, Crown(enemy), 0);
+            float mine = camera.UnprojectPosition(EventActor.RetailSpace * head).X, hers = camera.UnprojectPosition(EventActor.RetailSpace * (Ashley.Actor.Position - new Vector3(0, Crown(Ashley), 0))).X;
             float apart = (mine - hers) / Math.Max(1, _view.GetViewport().GetVisibleRect().Size.Y / FieldView.VisibleLines);
             if (apart > 32) enemy.BalloonSide = 0;
             if (apart < -32) enemy.BalloonSide = 1;
-            shown.Add((enemy.Actor.Position + new Vector3(0, -210, 0), kind, enemy.BalloonSide));
+            shown.Add((head, kind, enemy.BalloonSide));
         }
         _hud.Balloons(shown, Project);
     }
 
+    /// <summary>A character's head point above its feet (body +0x646, its model header's u16 at 0x5e).</summary>
+    private int Crown(Combatant c) => _view.Content.Character(c.Actor.Character).GetValueOrDefault("crown", 0).AsInt32();
+
     /// <summary>A map point's place on the window, or null behind the camera.</summary>
     private Vector2? Project(Vector3 point) => _view.Field?.Camera is { } c && c.IsInsideTree() && !c.IsPositionBehind(EventActor.RetailSpace * point) ? c.UnprojectPosition(EventActor.RetailSpace * point) : null;
 
-    private void Number(Combatant target, string text)
+    public void Number(Combatant? target, string text, Vector3? position = null)
     {
         // A number of damage is the HUD's large digits over the target (footage: grey for both sides, each digit
         // dropping into place from the left, held until it goes after about 32 frames).
+        var parent = target?.Actor.Node.GetParent() ?? _view.Field?.Geometry;
+        if (parent == null) return;
+        var at = position ?? target!.Actor.Position + new Vector3(0, -150, 0);
         if (int.TryParse(text, out int value) && value >= 0)
         {
-            _popups.Add((target.Actor.Position + new Vector3(0, -150, 0), value, 0));
+            _popups.Add((at, value, 0));
             return;
         }
         var label = new Label3D
@@ -1925,8 +1905,8 @@ public sealed class FieldBattle
             Text = text, Billboard = BaseMaterial3D.BillboardModeEnum.Enabled, NoDepthTest = true, FontSize = 48, OutlineSize = 12,
             Modulate = target == Ashley ? new Color(1, 0.5f, 0.5f) : Colors.White,
         };
-        target.Actor.Node.GetParent().AddChild(label);
-        label.GlobalPosition = EventActor.RetailSpace * (target.Actor.Position + new Vector3(0, -150, 0));
+        parent.AddChild(label);
+        label.GlobalPosition = EventActor.RetailSpace * at;
         _numbers.Add((label, 40));
     }
 
@@ -1952,42 +1932,79 @@ public sealed class FieldBattle
     }
 
     /// <summary>
-    /// RISK falls and Ashley recovers over time: with her weapon drawn RISK drops 1 every 60 frames, MP rises 1 every
-    /// 90 and HP 1 every 120 (and a limb with it, in turn); sheathed, every 15, 30 and 60.
+    /// The vertical blanks gone since the battle's clocks last ran: they run once a retail frame, which takes
+    /// <see cref="FieldView.FrameStep"/> blanks ([0x8005E24C]) where a frame of the port takes 2.
     /// </summary>
-    private void Recover()
+    private int _blanks;
+    /// <summary>The frames the sphere has been up after the one it opened on (the act clock, set to 0 as the action is launched, first runs on the second, see <see cref="Clocks"/>).</summary>
+    private int _sphereUp;
+
+    /// <summary>
+    /// Runs the battle's clocks for this frame as BATTLE.PRG's main loop does (0x8007a408 to 0x8007a4a0), by the
+    /// battle's mode as the frame begins: not on the frame Ashley opens her sphere (the launch at 0x80079d88 sets the
+    /// loop's skip, sp+32); in play (mode 1, [0x800F196C]) the battle clock (<see cref="Recover"/>, via 0x80088b6c);
+    /// while an action is under way (mode 2, from the sphere's opening through the action's end, 0x80072ec4) the act
+    /// clock instead (0x80088b8c), which only counts while the sphere is up ([0x800F18F0] 1 to 3; the sphere's first
+    /// frame after its opening still has 0 there).
+    /// </summary>
+    private void Clocks(bool opening)
+    {
+        // An item's or a room spell's effect (Eureka, Fixate) is an action under way as well (<see cref="HideHudFor"/>).
+        bool acting = _phase is Phase.Striking or Phase.Casting || EnemyActing || _castEffect != null && GodotObject.IsInstanceValid(_castEffect) && !_castEffect.Finished;
+        if (_phase != Phase.Sphere) _tick++;
+        if (_phase == Phase.Sphere) { if (++_sphereUp == 1) _view.ActClock = 0; }
+        else _sphereUp = 0;
+        _blanks += 2;
+        int step = _view.FrameStep;
+        if (_blanks < step) return;
+        _blanks = 0;
+        if (opening) return;
+        if (_phase == Phase.Sphere) { if (_sphereUp >= 2) ActClock(step); return; }
+        if (!acting) Recover(step);
+    }
+
+    /// <summary>
+    /// The act clock (BATTLE.PRG 0x80088b8c, [0x800E8498], 0 to 29, set to 0 as an action is launched, 0x80088ca0):
+    /// while Ashley holds her sphere open with status bit 3 (her crippled body) and the action is hers, not a trap's
+    /// (state +0x4c 0), her RISK rises 1 (to 100) each time it is 0; then it runs on by the frame's step.
+    /// </summary>
+    private void ActClock(int step)
+    {
+        if (Ashley != null && (Ashley.Status & 8) != 0 && _view.ActClock == 0 && Ashley.Risk < 100) Ashley.Risk++;
+        _view.ActClock = (_view.ActClock + step) % 30;
+    }
+
+    /// <summary>
+    /// The battle clock's step for every fighter (BATTLE.PRG 0x80088554), read before it runs on by the frame's
+    /// <paramref name="step"/> ([0x800E8490], 0 to 719; every 240 the next limb's turn to mend comes, [0x800E8494]):
+    /// every 30, a fighter with hit points recovers: with its weapon drawn RISK falls 1 every 120, magic points rise 1
+    /// and its weapon and shield each lose a PP every 180, and hit points (and the limb whose turn it is) rise 1 every
+    /// 240; sheathed RISK falls 1 every 30 (every 120 with status bit 3, Ashley's crippled body), magic points rise every
+    /// 60 and hit points every 120. Every 60 the status tick runs (<see cref="Tick"/>), and one at no hit points dies
+    /// (0x800889d4). The clocks are BATTLE.PRG's own, 0 as it loads and never set again, so they run on from room to
+    /// room (<see cref="FieldView.BattleClock"/>).
+    /// </summary>
+    private void Recover(int step)
     {
         if (Ashley == null || Ashley.Dead) return;
-        _tick++;
-        // Statuses run down, and poison and regeneration act: poison takes a twentieth of the hit points left (and 0
-        // to 5 more) every 2 seconds, regeneration gives a twentieth of the most, less 2, every 5.
-        foreach (var c in Combatants.Values)
+        int clock = _view.BattleClock, mending = _view.Mending;
+        foreach (var c in new List<Combatant>(Combatants.Values))
         {
-            if (c.Dead) continue;
-            foreach (int status in new List<int>(c.Statuses.Keys))
-                if (c.Statuses[status] > 0 && --c.Statuses[status] == 0) c.Statuses.Remove(status);
-            if (c.Has(Poison) && _tick % 60 == 0) { int harm = Math.Max(1, c.Hp / 20 + _random.RandiRange(0, 5)); c.Hp = Math.Max(1, c.Hp - harm); Number(c, harm.ToString()); }
-            if (c.Has(Regen) && _tick % 150 == 0) c.Hp = Math.Min(c.MaxHp, c.Hp + Math.Max(1, c.MaxHp / 20 - 2 + _random.RandiRange(0, 4)));
+            if (clock % 30 != 0) break;
+            c.StepRecovery(clock, mending, c == Ashley ? Drawn : c.Drawn, c == Ashley, _view.Content.Field, _resolver.Random, _resolver.Bell, out int poisonHarm, out bool died);
+            if (poisonHarm > 0) Number(c, poisonHarm.ToString());
+            if (died) Die(c);
         }
-        // A crippled body slows RISK's fall with the weapon sheathed.
-        int risk = Drawn || Crippled(Ashley, 3) ? 60 : 15, magic = Drawn ? 90 : 30, health = Drawn ? 120 : 60;
-        if (_tick % risk == 0) Ashley.Risk = Math.Max(0, Ashley.Risk - 1);
-        if (_tick % magic == 0) Ashley.Mp = Math.Min(Ashley.MaxMp, Ashley.Mp + 1);
-        if (_tick % health == 0)
-        {
-            Ashley.Hp = Math.Min(Ashley.MaxHp, Ashley.Hp + 1);
-            if (Ashley.Limbs.Count > 0)
-            {
-                var limb = Ashley.Limbs[(int)(_tick / health % Ashley.Limbs.Count)];
-                limb.Hp = Math.Min(limb.MaxHp, limb.Hp + 1);
-            }
-        }
+        clock = (clock + step) % 720;
+        if (clock % 240 == 0) _view.Mending = (mending + 1) % 6;
+        _view.BattleClock = clock;
     }
 
     private void ShowStatus()
     {
         if (Ashley == null) return;
         _hud?.Set(Ashley.Hp, Ashley.MaxHp, Ashley.Mp, Ashley.MaxMp, Ashley.Risk, Drawn, Ashley.Limbs.ConvertAll(limb => (limb.Hp, limb.MaxHp)));
+        _hud?.ShowStatuses(Ashley.Status);
         _status.Text = _hud == null ? $"HP {Ashley.Hp}/{Ashley.MaxHp}   MP {Ashley.Mp}/{Ashley.MaxMp}   RISK {Ashley.Risk}" + (Drawn ? "   BATTLE" : "") : "";
         if (GameOver) _status.Text += "   GAME OVER";
     }

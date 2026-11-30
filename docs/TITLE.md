@@ -9,7 +9,14 @@ The shared engine's `PlayStationDisc` (wol-engine `runtime/install/PlayStationDi
 
 The engine verifies each file against the catalog before handing it over. Streamed files are hashed over raw sector bytes 16–2352, excluding the address header.
 
-`RetailInstallation` writes a complete `content/<generation>/` and only then atomically replaces `manifest.json`, so a rejected or failed install keeps the previous installation. `RetailContent` re-verifies every asset digest when it loads.
+`RetailInstallation` keeps one installation: every disc file byte for byte under `disc/` and the disc's sector record in `install.json`. A new install is verified and copied into `staging/` and replaces the old one only when complete, so a rejected disc keeps the previous installation. `FieldContent` re-verifies each disc file against the retail digest the first time a session reads it. The title's pictures, fonts and HUD are decoded from those files when first needed; the opening movie and the ending music play from their raw sectors as they are.
+
+The ending's XA music lies outside the ISO filesystem. The installer also preserves raw sectors 270000–303263
+as `disc/ENDING/ENDING.XA`, verified against the US SHA-256 over the same sector bytes as other streams. Four
+consecutive sectors carry each audio packet; the engine's `AudioStreamXA` plays one per group (interleave 4), as
+the drive's audio decoder does, giving stereo 37.8 kHz audio lasting 443.52 seconds. The game re-verifies the raw
+sectors before playing them; nothing is decoded ahead of time.
+Older file-only installations are asked to reinstall from the owned disc.
 
 `TitleConversion` reproduces the retail VRAM upload of the title overlay (`TITLE/TITLE.PRG`):
 
@@ -21,7 +28,7 @@ The engine verifies each file against the catalog before handing it over. Stream
   - the ten glow sprites, using glow CLUT row 394.
 - From the overlay data itself it exports the publisher and developer logos, the 180×24 copyright image and the four menu palettes (word dark, word lit, glow blue, glow gold).
 
-The opening movie (`MOV/TITLE.STR`, 320×224 MDEC at 15 fps, with XA audio) is split by FFmpeg into Theora video and Vorbis audio. Its picture lasts 39.5 s, but its audio runs 74.8 s and continues as the title music.
+The opening movie (`MOV/TITLE.STR`, 320×224 MDEC at 15 fps, with XA audio) plays through the engine's `VideoStreamSTR` from its raw sectors, picture and sound together. Its picture lasts 39.5 s, but its audio runs 74.8 s and continues as the title music: the title hides the player when the picture ends and keeps it playing.
 
 ## Flow and presentation
 
@@ -29,6 +36,7 @@ The opening movie (`MOV/TITLE.STR`, 320×224 MDEC at 15 fps, with XA audio) is s
 
 - `publisher` → `developer` → `intro` → `menu`;
 - from `menu`, the player's choice leads to `new_game` (then `field`), `continue` or `attract` (idle timeout); Continue and the attract mode return to `intro`;
+- after the ending, `clear_save` offers the existing card SAVE screens before `intro` (TITLE.PRG 0x8007136c calls 0x8006edbc). The saved location is 48, **Game Clear Data**. Cancelling preserves the existing card. SAVE and LOAD use the title owner's resident menu sounds;
 - the Sound and Vibration pickers set the title's own options.
 
 It counts 60 Hz display frames as the retail title counts vertical blanks:
@@ -52,7 +60,7 @@ It counts 60 Hz display frames as the retail title counts vertical blanks:
 
 ## Added Settings item
 
-Settings follows Sound on the wheel, which therefore has five words; words resting off the drum (rows 0 and 128) are dropped before a rotation so that the fifth word never keeps travelling. Its lettering is composed at install time (`TitleConversion.ComposeSettings`):
+Settings follows Sound on the wheel, which therefore has five words; words resting off the drum (rows 0 and 128) are dropped before a rotation so that the fifth word never keeps travelling. Its lettering is composed from the disc's (`TitleConversion.ComposeSettings`):
 
 - The capital S and the small E, T, I and N are the disc's own glyphs.
 - The title has no small S or G, so these are the disc's capital S and G, area-reduced to small-capital height and set one column apart.
@@ -61,8 +69,14 @@ It shares New Game's glow. Confirming Settings opens a dialog with the engine's 
 
 With HDR 2D active (the shared display owner enables it on Forward+), the window's buffer holds linear colour. The capture path in the title contracts therefore encodes captures to sRGB before saving them.
 
-## Not yet converted
+## Idle demonstrations
 
-- Menu sound effects, which need the game's sound driver.
-- The attract demo. The idle timeout currently returns straight to the intro.
-- Memory card saves. Continue shows a notice instead of the load screen.
+The idle timeout starts the retail field demonstrations, using the same room and event owners as the story.
+TITLE.PRG increments its title-visit counter at 0x8007138c. At 0x80071748 it selects 4 minus the counter's low bit;
+0x80071ce0 maps those choices to zone 20/map 0 first, then zone 2/map 1, with state flags 13 and 14 set. Returning
+from a demo advances the title visit and starts the intro again. A pad press, including a shoulder button, leaves
+the demonstration. Publisher and developer logos show only on the initial visit; Sound retains its session value.
+
+The title contract runs both demonstrations to their ends without input, checks their order and flags, then
+interrupts another with L1. It runs headlessly and on an isolated display with captures. Menu sounds use the game's
+sound driver, and Continue opens the memory-card LOAD screens and resumes the selected save.

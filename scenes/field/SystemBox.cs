@@ -14,7 +14,7 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// the bottom of the screen from three lines above its first line, with three lines darkening into it, over the HUD
 /// (retail footage). It prints in the system font (the upright set, white).
 /// </summary>
-public sealed partial class SystemBox : Control
+public sealed partial class SystemBox : RetailScreen
 {
     private const int Left = 16, Columns = 24, Cell = 12, LineHeight = 13;
 
@@ -51,10 +51,6 @@ public sealed partial class SystemBox : Control
     {
         _font = font;
         _labels = labels;
-        MouseFilter = MouseFilterEnum.Ignore;
-        AnchorRight = 1;
-        AnchorBottom = 1;
-        TextureFilter = TextureFilterEnum.Nearest;
     }
 
     /// <summary>The text shown, a line to each newline; empty clears the box.</summary>
@@ -72,6 +68,10 @@ public sealed partial class SystemBox : Control
         }
     }
 
+    /// <summary>Entry <paramref name="index"/> of a converted string table, its places filled with <paramref name="strings"/>; empty where the table has none.</summary>
+    public static string Entry(Godot.Collections.Array table, int index, params string[] strings) =>
+        index >= 0 && index < table.Count ? Fill(table[index].AsGodotDictionary(), strings) : "";
+
     /// <summary>
     /// A retail string (an installed entry: its text and tokens) with what the game fills in: its string tokens (ff n)
     /// from <paramref name="strings"/> and its number tokens (fe n) from <paramref name="numbers"/>, by slot.
@@ -79,17 +79,14 @@ public sealed partial class SystemBox : Control
     public static string Fill(Godot.Collections.Dictionary entry, string[]? strings = null, int[]? numbers = null)
     {
         string text = entry["text"].AsString();
-        var tokens = entry.GetValueOrDefault("tokens", new Godot.Collections.Array()).AsGodotArray();
-        // From the last place back, so the earlier places stand.
-        for (int i = tokens.Count - 1; i >= 0; i--)
+        var rawTokens = entry.GetValueOrDefault("tokens", new Godot.Collections.Array()).AsGodotArray();
+        var tokens = new Wol.Games.Vagrant.Field.RetailTextToken[rawTokens.Count];
+        for (int i = 0; i < rawTokens.Count; i++)
         {
-            var token = tokens[i].AsGodotDictionary();
-            int at = Math.Clamp(token["offset"].AsInt32(), 0, text.Length), slot = token.GetValueOrDefault("slot", 0).AsInt32();
-            string kind = token["type"].AsString();
-            string fill = kind == "string" ? (strings != null && slot < strings.Length ? strings[slot] : "") : kind == "number" ? (numbers != null && slot < numbers.Length ? numbers[slot].ToString() : "") : "";
-            text = text.Insert(at, fill);
+            var t = rawTokens[i].AsGodotDictionary();
+            tokens[i] = new(t["offset"].AsInt32(), t.GetValueOrDefault("slot", 0).AsInt32(), t["type"].AsString());
         }
-        return text;
+        return Wol.Games.Vagrant.Field.RetailText.Fill(text, tokens, strings, numbers);
     }
 
     public override void _Draw()

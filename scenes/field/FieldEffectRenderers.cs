@@ -239,7 +239,23 @@ public sealed partial class FieldEffect
             tiled ? new Vector2(side, rowV[row]) :
             transposed ? new Vector2(rowV[row], (quad + side) / (float)spread) :
             new Vector2((quad % textureColumns + side) / (float)textureColumns, rowV[row]), closed);
-        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Particle { Position = centre * 4096 }, r.Age);
+        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Wol.Games.Vagrant.Field.EffectParticle { Position = ToNumerics(centre * 4096) }, r.Age);
+    }
+
+    /// <summary>
+    /// A grid, surface or tube record's motion: its extent (0x24), its growth a frame (0x4c), its row step (0x58), the
+    /// growth's acceleration (0x64) and the row step's (0x70).
+    /// </summary>
+    private (Vector3 Extent, Vector3 Growth, Vector3 Step, Vector3 Acceleration, Vector3 Jerk) Motion(Renderer r) =>
+        (Triple(r, 0x24, 9), Triple(r, 0x4C, 0xD), Triple(r, 0x58, 0xD), Triple(r, 0x64, 0xE), Triple(r, 0x70, 0xE));
+
+    /// <summary>A surface's or tube's frame of growth: its height and radius speeds take their acceleration, and the height and radius their growth and speed.</summary>
+    private static void Grow(Renderer r, Vector3 growth, Vector3 acceleration)
+    {
+        r.HeightSpeed += (int)acceleration.Y;
+        r.Height += (int)growth.Y + r.HeightSpeed;
+        r.RadiusSpeed += (int)acceleration.X;
+        r.Radius += (int)growth.X + r.RadiusSpeed;
     }
 
     /// <summary>
@@ -251,11 +267,7 @@ public sealed partial class FieldEffect
     {
         var e = r.E;
         var centre = Centre(instance, r);
-        var extent = Triple(r, 0x24, 9);
-        var growth = Triple(r, 0x4C, 0xD);
-        var step = Triple(r, 0x58, 0xD);
-        var acceleration = Triple(r, 0x64, 0xE);
-        var jerk = Triple(r, 0x70, 0xE);
+        var (extent, growth, step, acceleration, jerk) = Motion(r);
         var ripple = Triple(r, 0x34, 0xA);
         var phaseStep = Triple(r, 0x40, 0xB);
         var (rowPhaseX, rowPhaseZ) = Pair(r, 0xA4, 0xC);
@@ -311,15 +323,8 @@ public sealed partial class FieldEffect
         bool mirrored = r.Kind.StartsWith("mirrored", StringComparison.Ordinal);
         int rows = mirrored ? 9 : 5, textureColumns = r.Kind.EndsWith(":4") ? 4 : 16;
         var centre = Centre(instance, r);
-        var extent = Triple(r, 0x24, 9);
-        var growth = Triple(r, 0x4C, 0xD);
-        var step = Triple(r, 0x58, 0xD);
-        var acceleration = Triple(r, 0x64, 0xE);
-        var jerk = Triple(r, 0x70, 0xE);
-        r.HeightSpeed += (int)acceleration.Y;
-        r.Height += (int)growth.Y + r.HeightSpeed;
-        r.RadiusSpeed += (int)acceleration.X;
-        r.Radius += (int)growth.X + r.RadiusSpeed;
+        var (extent, growth, step, acceleration, jerk) = Motion(r);
+        Grow(r, growth, acceleration);
         float height = r.Height + extent.Y, radius = r.Radius + extent.X, radiusStep = 0, heightStep = 0;
         var points = new Vector3[rows, 16];
         var colours = new Color[rows];
@@ -347,17 +352,10 @@ public sealed partial class FieldEffect
     {
         int textureColumns = r.Kind.EndsWith(":4") ? 4 : 16;
         var centre = Centre(instance, r);
-        var extent = Triple(r, 0x24, 9);
-        var growth = Triple(r, 0x4C, 0xD);
-        var step = Triple(r, 0x58, 0xD);
-        var acceleration = Triple(r, 0x64, 0xE);
-        var jerk = Triple(r, 0x70, 0xE);
+        var (extent, growth, step, acceleration, jerk) = Motion(r);
         var twist = Triple(r, 0x40, 0xB);
         var (slow, fast) = Pair(r, 0xA4, 0xC);
-        r.HeightSpeed += (int)acceleration.Y;
-        r.Height += (int)growth.Y + r.HeightSpeed;
-        r.RadiusSpeed += (int)acceleration.X;
-        r.Radius += (int)growth.X + r.RadiusSpeed;
+        Grow(r, growth, acceleration);
         float height = r.Height + extent.Y, radius = r.Radius + extent.X;
         r.Angle += RandomBetween(slow, fast);
         float angle = r.Angle, angleSpeed = 0, angleAccel = 0, heightStep = 0, radiusStep = 0, heightAt = 0;
@@ -411,7 +409,7 @@ public sealed partial class FieldEffect
             r.Triangles.Add(new Triangle(0, blend, ab, pb, bc, uv[1], uv[3], uv[4], mc, cc, mc));
             r.Triangles.Add(new Triangle(0, blend, ca, bc, pc, uv[2], uv[4], uv[5], mc, mc, cc));
         }
-        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Particle { Position = centre * 4096 }, r.Age);
+        if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Wol.Games.Vagrant.Field.EffectParticle { Position = ToNumerics(centre * 4096) }, r.Age);
     }
 
     /// <summary>
@@ -585,7 +583,7 @@ public sealed partial class FieldEffect
                 colours.Add(colour * (r.Fade[Math.Min(samples - 1, fade)] / 128f));
             }
             Ribbon(r, camera, points, widths, texture, colours, mode);
-            if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Particle { Position = t.Points[t.Current] * 4096 }, r.Age);
+            if (r.E[3] > 0) Fire(instance, r.E[3] - 1, 0, new Wol.Games.Vagrant.Field.EffectParticle { Position = ToNumerics(t.Points[t.Current] * 4096) }, r.Age);
         }
     }
 

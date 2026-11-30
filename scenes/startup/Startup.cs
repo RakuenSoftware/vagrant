@@ -27,6 +27,85 @@ public partial class Startup : Control
     public override void _Ready()
     {
         _content = GetNode<RetailContent>("/root/RetailContent");
+        if (Array.IndexOf(OS.GetCmdlineUserArgs(), "--verify-package") >= 0)
+        {
+            try
+            {
+                if (OS.HasFeature("editor")) throw new InvalidOperationException("Verify the exported executable, not the editor.");
+                string legacyData = System.IO.Path.Combine(OS.GetDataDir(), OperatingSystem.IsLinux() ? "godot" : "Godot", "app_userdata", "Vagrant");
+                if (!System.IO.Path.GetFullPath(OS.GetUserDataDir()).Equals(System.IO.Path.GetFullPath(legacyData),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    throw new InvalidOperationException("The renamed player must retain existing installations, saves and preferences.");
+                if (!ClassDB.ClassExists("NativePs1AudioSandbox")) throw new InvalidOperationException("The compiled engine audio runtime is missing.");
+                if (typeof(Wol.Engine.World.FieldScene).Assembly == typeof(Startup).Assembly)
+                    throw new InvalidOperationException("The engine must be a separately compiled binary dependency.");
+                var gameplay = typeof(Wol.Games.Vagrant.Runtime.VibrationDriver).Assembly;
+                if (gameplay == typeof(Startup).Assembly)
+                    throw new InvalidOperationException("Gameplay must be a separately compiled engine-independent assembly.");
+                foreach (var reference in gameplay.GetReferencedAssemblies())
+                    if (reference.Name is not { } name || !name.StartsWith("System", StringComparison.Ordinal) && name != "WolEngine.Core")
+                        throw new InvalidOperationException("The gameplay assembly depends on a host engine.");
+                foreach (var reference in typeof(Wol.Engine.Imaging.RasterImage).Assembly.GetReferencedAssemblies())
+                    if (reference.Name is not { } name || !name.StartsWith("System", StringComparison.Ordinal))
+                        throw new InvalidOperationException("The portable engine core depends on a host backend.");
+                foreach (var type in typeof(Startup).Assembly.GetTypes())
+                    if (type.Namespace == "Wol.Games.Vagrant.Tests") throw new InvalidOperationException("Test code was compiled into the player.");
+                var retailHashes = new System.Collections.Generic.HashSet<string>(RetailDisc.Catalog.FileDigests.Values, StringComparer.OrdinalIgnoreCase);
+                var retailFormats = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string name in RetailDisc.Catalog.FileDigests.Keys) retailFormats.Add(System.IO.Path.GetExtension(name));
+                foreach (string name in RetailDisc.Catalog.StreamDigests.Keys) retailFormats.Add(System.IO.Path.GetExtension(name));
+                retailFormats.UnionWith(new[] { ".xa", ".cue", ".iso", ".chd", ".img" });
+                var directories = new System.Collections.Generic.Stack<string>();
+                directories.Push("res://");
+                while (directories.TryPop(out var directory))
+                {
+                    using var resources = DirAccess.Open(directory) ?? throw new InvalidOperationException("Cannot audit resource directory: " + directory);
+                    resources.IncludeHidden = true;
+                    foreach (string child in resources.GetDirectories())
+                        if (child is not "." and not "..") directories.Push(directory.PathJoin(child));
+                    foreach (string file in resources.GetFiles())
+                    {
+                        string path = directory.PathJoin(file), extension = System.IO.Path.GetExtension(file).ToLowerInvariant();
+                        if (path.StartsWith("res://tests/", StringComparison.Ordinal) || path.Contains("/.dependencies/", StringComparison.Ordinal)
+                            || path.Contains("/disc/", StringComparison.Ordinal) || path.Contains("/cache/", StringComparison.Ordinal)
+                            || path.Contains("/captures/", StringComparison.Ordinal) || path.Contains("/screenshots/", StringComparison.Ordinal)
+                            || extension is ".cpp" or ".hpp" or ".h" or ".pdb" or ".cue" or ".iso")
+                            throw new InvalidOperationException("Development/disc content in player: " + path);
+                        // Godot requires C# resource paths but exports only newline stubs when scripts_content=false.
+                        if (extension == ".cs" && !string.IsNullOrWhiteSpace(Godot.FileAccess.GetFileAsString(path)))
+                            throw new InvalidOperationException("C# source in player: " + path);
+                        // Godot's UID index is generated metadata, not an installed disc BIN.
+                        if (retailFormats.Contains(extension) && path != "res://.godot/uid_cache.bin")
+                            throw new InvalidOperationException("Retail disc file format in player: " + path);
+                        byte[] bytes = Godot.FileAccess.GetFileAsBytes(path);
+                        bool rawSector = bytes.Length >= 12 && bytes[0] == 0 && bytes[11] == 0;
+                        for (int i = 1; i <= 10 && rawSector; i++) rawSector = bytes[i] == 0xFF;
+                        if (rawSector || bytes.AsSpan().StartsWith("PS-X EXE"u8)
+                            || bytes.Length >= 32 && retailHashes.Contains(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))))
+                            throw new InvalidOperationException("Retail disc content/signature in player: " + path);
+                    }
+                }
+                const string branding = "res://addons/wol_engine/runtime/branding/";
+                if (ProjectSettings.GetSetting("application/config/icon").AsString() != branding + "wol_icon.png"
+                    || ProjectSettings.GetSetting("application/boot_splash/image").AsString() != branding + "wol_splash.png"
+                    || !ProjectSettings.GetSetting("application/boot_splash/show_image").AsBool())
+                    throw new InvalidOperationException("The player must use the shared WoL launch splash and window icon.");
+                foreach (string image in new[] { "wol_icon.png", "wol_splash.png" })
+                {
+                    var texture = GD.Load<Texture2D>(branding + image);
+                    if (texture == null || texture.GetWidth() == 0 || texture.GetHeight() == 0)
+                        throw new InvalidOperationException("Missing shared WoL branding image: " + image);
+                }
+                // The disc's movie and XA music play natively from their raw sectors; no media tool is bundled.
+                foreach (string stream in new[] { "VideoStreamSTR", "AudioStreamXA" })
+                    if (!ClassDB.ClassExists(stream)) throw new InvalidOperationException("The compiled engine lacks its native " + stream + ".");
+                GD.Print("NATIVE_MEDIA_OK: STR movie and XA music streams present");
+                GD.Print("PACKAGE_OK: compiled engine present; player assembly/resources contain no tests, source or disc data");
+                GetTree().Quit();
+            }
+            catch (Exception error) { GD.PrintErr("PACKAGE_FAILED: " + error.Message); GetTree().Quit(1); }
+            return;
+        }
         foreach (string argument in OS.GetCmdlineUserArgs())
         {
             if (!argument.StartsWith("--install-disc=", StringComparison.Ordinal)) continue;
@@ -75,14 +154,14 @@ public partial class Startup : Control
         centre.AddChild(column);
         column.AddChild(new Label
         {
-            Text = "Vagrant Story",
+            Text = "Project Vagrant — unofficial Vagrant Story runtime",
             HorizontalAlignment = HorizontalAlignment.Center,
         });
         column.AddChild(new Label
         {
             Text = "This game runs only from your own copy of Vagrant Story (US, SLUS-01040).\n"
                 + "Choose your disc image (BIN or CUE). Its files are checked against the retail disc, "
-                + "and the game's content is converted from it on this computer. Nothing from the disc is included with this game.",
+                + "and copied to this computer as the disc holds them. Nothing from the disc is included with this game.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         });
         var row = new HBoxContainer();
@@ -120,7 +199,16 @@ public partial class Startup : Control
         _choose.Disabled = true;
         _message.Text = "Installing from your disc. This takes a minute…";
         string disc = _path.Text;
-        _worker = Task.Run(() => Install(disc, message => Callable.From(() => _message.Text = message).CallDeferred()));
+        _worker = Task.Run(() => Install(disc, message => Callable.From(() => { if (IsInstanceValid(_message)) _message.Text = message; }).CallDeferred()));
+    }
+
+    /// <summary>The install builds Godot resources on its own thread and needs the main loop running, so closing the window
+    /// during it keeps this scene alive (the scene manager quits only once it is freed) until the install is done.</summary>
+    public override void _Notification(int what)
+    {
+        if (what != NotificationPredelete || _worker is not { IsCompleted: false } worker) return;
+        CancelFree();
+        worker.ContinueWith(_ => Callable.From(QueueFree).CallDeferred());
     }
 
     public override void _Process(double delta)
@@ -151,9 +239,7 @@ public partial class Startup : Control
     {
         try
         {
-            var installation = new RetailInstallation(_content.GlobalRoot);
-            var manifest = installation.Install(disc, progress);
-            installation.RemoveStaleGenerations((string)manifest["content_dir"]!);
+            _content.Install(disc, progress);
             _content.CallDeferred(RetailContent.MethodName.Reload);
             return "";
         }

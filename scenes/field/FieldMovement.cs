@@ -1,0 +1,1245 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Collections.Generic;
+using Godot;
+using Wol.Games.Vagrant.Battle;
+using Wol.Games.Vagrant.Field;
+using Behaviour = Wol.Games.Vagrant.Battle.EnemyBehaviour;
+using Order = Wol.Games.Vagrant.Battle.EnemyOrder;
+using Body = Wol.Games.Vagrant.Battle.EnemyBodyCommand;
+using Mind = Wol.Games.Vagrant.Battle.EnemyMind;
+using PlanEntry = Wol.Games.Vagrant.Battle.EnemyPlanEntry;
+
+using Phase = Wol.Games.Vagrant.Battle.BattlePhase;
+
+namespace Wol.Games.Vagrant.Scenes.Field;
+
+/// <summary>
+/// How the enemies move, as BATTLE.PRG moves them: the map of the room their movement reads (0x800e6f9c), the tests of
+/// a tile and a step (0x800d954c, 0x800d96c8, 0x800d9b6c, 0x800e0678), the movers by kind (0x800e50a0: walking,
+/// flying, hopping), the obstacle steering and its detours (0x800e3600, 0x800e2f5c), the leaps it finds (0x800e49d8,
+/// 0x800d8400, 0x800db93c), the platform ride (0x800df8a4), the scripted walks of an event (0x800e5308), and the
+/// commands their bodies carry out (0x800deefc, and the actor side, 0x80075554).
+/// </summary>
+public sealed partial class FieldBattle
+{
+    public sealed partial class Combatant
+    {
+        /// <summary>Whether its body is busy with a jump, fall, hop, landing or rising, so its AI skips its tick (body +8 bits 16-18 and 28-30, the command under way).</summary>
+        public bool BodyBusy => Mover is { Busy: true } || HopState != 0 || Mind is { Settling: not 0 } or { Settled: true } or { Jump: not 0 };
+    }
+
+    private readonly BattleNavGrid _nav = new();
+    private int _claimed;
+    /// <summary>The height a flyer cruises above the floor (+0xbe) and its clearance over a straight route (+0xbc).</summary>
+    private const int Cruise = BattleNavGrid.Cruise;
+
+    /// <summary>Reads the room for the enemies' movement as the room loads (BATTLE.PRG 0x800e6f9c).</summary>
+    private void Survey()
+    {
+        var (width, depth) = _view.Tiles;
+        var rawTraps = _view.Document.GetValueOrDefault("traps", new Godot.Collections.Array()).AsGodotArray();
+        var traps = new List<(int X, int Z, int Level, int Type, int Value)>(rawTraps.Count);
+        foreach (var entry in rawTraps)
+        {
+            var trap = entry.AsGodotDictionary();
+            var at = trap["tile"].AsGodotArray();
+            traps.Add((at[0].AsInt32(), at[1].AsInt32(), trap["level"].AsInt32(), trap["type"].AsInt32(), trap["value"].AsInt32()));
+        }
+        var map = _view.Document.GetValueOrDefault("enemy_map", new Godot.Collections.Dictionary()).AsGodotDictionary();
+        var boundsArray = map.GetValueOrDefault("bounds", new Godot.Collections.Array()).AsGodotArray();
+        (int MaxX, int MaxZ, int MinX, int MinZ)? bounds = boundsArray.Count == 4
+            ? (boundsArray[0].AsInt32(), boundsArray[1].AsInt32(), boundsArray[2].AsInt32(), boundsArray[3].AsInt32())
+            : null;
+        var wallsArray = map.GetValueOrDefault("walls", new Godot.Collections.Array()).AsGodotArray();
+        byte[]? walls = null;
+        if (bounds.HasValue)
+        {
+            walls = new byte[wallsArray.Count];
+            for (int i = 0; i < wallsArray.Count; i++) walls[i] = (byte)wallsArray[i].AsInt32();
+        }
+        _nav.Survey(width, depth, (x, z) => _view.TileAttributes(x, z), (x, z) => _view.TileFloor(x, z), (x, z) => _view.Sample(x, z), traps, _view.TrapsCleared, bounds, walls, map.GetValueOrDefault("ceiling", 0).AsInt32());
+        _claimed = 0;
+    }
+
+    /// <summary>Updates resting crate counts on each tile (bits 10..12 of floors).</summary>
+    private void CountCrates()
+    {
+        var list = new List<(int X, int Z, bool Resting)>();
+        foreach (var (_, _, x, z, _, resting) in _view.CrateObjects) list.Add((x, z, resting));
+        _nav.CountCrates(list);
+    }
+
+    /// <summary>A tile's attribute in the grid (0x1f8003c0), 0x8000 off it.</summary>
+    private int Cell((int X, int Z) t) => _nav.Cell(t);
+
+    /// <summary>A tile's floor before its sign is kept to 15 bits (BATTLE.PRG 0x800e4320): below 0 where it has none.</summary>
+    private int RawFloor((int X, int Z) t) => _nav.RawFloor(t);
+
+    /// <summary>A tile's floor (BATTLE.PRG 0x800e42e0 and 0x800e42ec), y down.</summary>
+    internal int FloorOf((int X, int Z) t) => _nav.FloorOf(t);
+
+    /// <summary>The steps walled out of a tile (the room's bitmap), bit d the step in direction d.</summary>
+    private int WallsOf((int X, int Z) t) => _nav.WallsOf(t);
+
+    /// <summary>Whether a step out of a tile is walled.</summary>
+    internal bool Walled((int X, int Z) t, int d) => _nav.Walled(t, d);
+
+    /// <summary>The direction of a step of a tile (0x1f8003e0), -1 for none, -1 for one past a neighbour too.</summary>
+    internal static int Toward(int dx, int dz) => BattleNavGrid.Toward(dx, dz);
+
+    /// <summary>Where another stands for the tile tests (BATTLE.PRG 0x800d954c, 0x800d98e8): bound for a tile mid-leap or warp, else where it is.</summary>
+    private static Vector3 Placed(Combatant k) => k.Index != 0 && k.BodyBusy && k.Mind != null ? ToGodot(k.Mind.Bound) : k.Actor.Position;
+
+    private void Afresh(Mind m) => _nav.ResetProbe(m);
+
+    private int TileFree(Combatant c, (int X, int Z) t) =>
+        _nav.TileFree(c, t, Combatants.Values, k => ToNumerics(Placed(k)));
+
+    private bool Walkable(Combatant c, (int X, int Z) tile) => TileFree(c, tile) > 0;
+
+    private int Ahead(Combatant c, int d) =>
+        _nav.Ahead(c, d, ToNumerics(c.Actor.Position), Combatants.Values, k => ToNumerics(Placed(k)));
+
+    private bool WalkFree(Combatant c, int d) =>
+        _nav.WalkFree(c, d, ToNumerics(c.Actor.Position), Combatants.Values, k => ToNumerics(Placed(k)));
+
+    private IEnumerable<System.Numerics.Vector3> ActivePlatforms()
+    {
+        for (int i = _view.PlatformCount - 1; i >= 0; i--)
+            if (_view.PlatformState(i) is { Off: false } platform)
+                yield return ToNumerics(platform.Now);
+    }
+
+    private bool FlyFree(Combatant c, int d) =>
+        _nav.FlyFree(c, d, ToNumerics(c.Actor.Position), ActivePlatforms(), Combatants.Values, k => ToNumerics(k.Actor.Position));
+
+    private int Occupied(Combatant c, int d, int scale) =>
+        _nav.Occupied(c, d, scale, ToNumerics(c.Actor.Position), ActivePlatforms(), Combatants.Values, k => ToNumerics(k.Actor.Position));
+
+    /// <summary>
+    /// Whether a step is lawful (BATTLE.PRG 0x800d96c8): 1 yes, 0 no, -1 too near the target it chases. Never for one
+    /// keeping its feet, onto a tile off the map, marked 0x10 or 0x20, or in another zone unless it may cross; a step
+    /// beside it not with an actor ahead, and for one minding drops (or a rise) within its reach and the height it may
+    /// rise or drop (8192 for one that flies or hops). One keeping to steps that near its goal steps only nearer, and
+    /// not within its stop distance less 96 of the target it chases. Retail keeps the x step signed and makes the z
+    /// step positive twice; so it is here.
+    /// </summary>
+    private int Legal(Combatant c, (int X, int Z) from, (int X, int Z) to, int d)
+    {
+        var m = c.Mind!;
+        (int X, int Z)? chasePos = m.Mode == 1 && At(m.ChaseTarget) is { } t ? ((int)t.Actor.Position.X, (int)t.Actor.Position.Z) : null;
+        return m.StepLegal(from, to, d, _nav, dir => Ahead(c, dir), chasePos);
+    }
+
+    private static int Apart((int X, int Z) a, (int X, int Z) b) => Mind.Apart(a, b);
+
+    /// <summary>The steering's direction test: a flyer's (modes 2 and 3) or a walker's.</summary>
+    private bool Free(Combatant c, int d, bool flyer) => flyer ? FlyFree(c, d) : WalkFree(c, d);
+
+    private void Steer(Combatant c, int h, int mode)
+    {
+        var m = c.Mind!;
+        var p = c.Actor.Position;
+        int faceAngle = At(m.FaceTarget) is { } face ? Angle(p.X - face.Actor.Position.X, p.Z - face.Actor.Position.Z) : (int)MathF.Round(c.Actor.Facing);
+        bool flyer = mode >= 2;
+        int code = m.Steer(
+            h, mode, (int)p.X, (int)p.Z, faceAngle, _nav, _view.Content.Field,
+            d => Free(c, d, flyer),
+            wall => Ahead(c, wall) is var a && a != 0 ? At(a - 1)?.Mind : null,
+            (from, to, d) => Legal(c, from, to, d),
+            t => TileFree(c, t),
+            Roll,
+            (chance, kind) => Look(c, chance, kind));
+        if (code == -1) Face(c);
+        else if (code > 0) Issue(c, code);
+    }
+
+    /// <summary>A look about (<see cref="LookAround"/>) by its movement mode's timer, its order kept.</summary>
+    private bool Look(Combatant c, int chance, int kind)
+    {
+        var m = c.Mind!;
+        var order = m.Order;
+        bool looking = LookAround(c, chance, kind, m.Mode);
+        m.Order = order;
+        if (looking) m.Command = Body.Stand;
+        return looking;
+    }
+
+    private static void EndDetour(Mind m) => m.EndDetour();
+
+    /// <summary>
+    /// Gives an enemy's body a command (BATTLE.PRG 0x800deefc, by its table at 0x800f16f8): 0 stand, 5 step along a
+    /// direction, 7 along an angle, 8 to 12 a flyer's glide, flight, landing and rising, 13 warp, 14 leap to a tile.
+    /// </summary>
+    internal void Issue(Combatant c, int code)
+    {
+        var m = c.Mind!;
+        m.Command = code switch
+        {
+            5 or 7 => Body.Walk, 8 => Body.Glide, 9 or 10 => Body.Fly, 13 => Body.Warp, 14 => Body.Leap, 11 => Body.Land, 12 => Body.Rise, _ => Body.Stand,
+        };
+        _issued = code;
+        if (code == 5) m.Direction = (short)(m.Direction << 9);
+        if (code is 11 or 12)
+        {
+            // 0x800e4b10 and 0x800e4b18: its tile is where it lands or rises from; a landing takes the tile (0x800df458).
+            m.Aground = 0;
+            m.LeapTile = m.Tile;
+            if (code == 11) Reserve(m.LeapTile, true);
+            m.Command = code == 11 ? Body.Land : Body.Rise;
+        }
+        if (code == 14) Aim14(c);
+    }
+
+    /// <summary>The last command given (0x1f8003c8).</summary>
+    private int _issued;
+
+    /// <summary>
+    /// Moves an enemy by its kind (BATTLE.PRG 0x800e50a0, its table at 0x800f1740): to its goal tile (mode 0) or along
+    /// a heading (mode 1), walking (0x800e4b2c, 0x800e4b70), flying (0x800e0a68, 0x800e1238) or hopping (0x800e153c,
+    /// 0x800e1764).
+    /// </summary>
+    private void Move(Combatant c, int mode, int h)
+    {
+        switch (c.Gait)
+        {
+            case Gait.Fly:
+                if (mode == 0) FlyTo(c);
+                else FlyAlong(c, h);
+                break;
+            case Gait.Hop:
+                if (mode == 0) Hop(c);
+                else HopAlong(c, h);
+                break;
+            default:
+                if (mode == 0) WalkTo(c);
+                else WalkAlong(c, h);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A walker for its goal tile (BATTLE.PRG 0x800e4b2c): riding a platform, the ride; on its goal it faces; else the
+    /// goal's centre is the point it walks by, and it heads there by its waypoint (<see cref="Head"/>, 0x800e19fc).
+    /// </summary>
+    private void WalkTo(Combatant c)
+    {
+        var m = c.Mind!;
+        if (m.Riding != 0) { Ride(c); return; }
+        if (m.Goal == m.Tile) { Face(c); return; }
+        m.GoalPoint = (m.Goal.X * 128 + 64, m.Goal.Z * 128 + 64);
+        Head(c, Centre(m.Goal, c.Actor.Position.Y));
+    }
+
+    /// <summary>Walks for a point by the waypoint (0x800e19fc: not away, keeping to steps that near the goal; on a platform it landed on, by its raised edges), straight along the angle to it.</summary>
+    private void Head(Combatant c, Vector3 point)
+    {
+        var m = c.Mind!;
+        m.Away = false;
+        m.Nearer = true;
+        if (m.Raised) { RaisedEdges(c); return; }
+        var way = Waypoint(c, point);
+        if (m.Riding != 0) return;
+        m.Direction = (int)c.Actor.FacingToward(way);
+        Issue(c, 7);
+    }
+
+    /// <summary>A walker along a heading (BATTLE.PRG 0x800e4b70): on a platform it landed on, by its raised edges; riding a platform, the ride; else it crosses zones and steers (<see cref="Steer"/>, mode 1).</summary>
+    private void WalkAlong(Combatant c, int h)
+    {
+        var m = c.Mind!;
+        if (m.Raised) { RaisedEdges(c); return; }
+        if (m.Riding != 0) { Ride(c); return; }
+        m.CrossesZones = true;
+        Afresh(m);
+        Steer(c, h & 0xFFF, 1);
+    }
+
+    /// <summary>
+    /// Walks off a platform it landed on (BATTLE.PRG 0x800e1908): its own tile's walled steps are opened for the
+    /// frame toward each neighbour whose floor lies below it (0x800e1850); it steers for the point it walks by (mode 0);
+    /// and a step or walk found (5 or 7) is a plain walk at that heading, never run.
+    /// </summary>
+    private void RaisedEdges(Combatant c)
+    {
+        var m = c.Mind!;
+        int index = m.Tile.Z * _nav.Width + m.Tile.X;
+        bool walled = _nav.Walls != null && (uint)index < (uint)_nav.Walls.Length;
+        byte saved = walled ? _nav.Walls![index] : (byte)0;
+        if (walled)
+        {
+            int bits = saved, y = (int)c.Actor.Position.Y;
+            for (int d = 0; d < 8; d++)
+                if ((bits >> d & 1) != 0 && y < FloorOf((m.Tile.X + Directions[d].X, m.Tile.Z + Directions[d].Z))) bits &= ~(1 << d);
+            _nav.Walls![index] = (byte)bits;
+        }
+        var (gx, gz) = m.GoalPoint;
+        Steer(c, Angle((short)(int)c.Actor.Position.X - gx, (short)(int)c.Actor.Position.Z - gz) & 0xFFF, 0);
+        if (walled) _nav.Walls![index] = saved;
+        if (_issued is 5 or 7) { m.Run = false; m.Plain = true; }
+    }
+
+    /// <summary>
+    /// The speed and command a flyer moves by (BATTLE.PRG 0x800e4764): to run, its first profile that runs (0x20) then
+    /// walks (0x10), each A before B; to walk, one that walks then runs. Asked to run, retail goes round run, walk, run
+    /// until one is found, which would never end were neither flag set; but only flyers come here, and a flyer is one
+    /// whose two profile flag bytes (fixed as its AI record is made, 0x800e6350) hold 0x30 between them (0x800e6828),
+    /// so one of the four always answers and the null is never returned.
+    /// </summary>
+    private static (int Speed, int Code)? Pace(Mind m) => m.Pace();
+
+    /// <summary>The highest floor of the free steps about a heading (BATTLE.PRG 0x800e0850): one on a cardinal, else three; 0 at the lowest.</summary>
+    private int StepFloor(Combatant c, int h) => _nav.StepFloor(c.Mind!.Tile, h, d => FlyFree(c, d));
+
+    /// <summary>
+    /// When a flyer that can walk goes on foot (BATTLE.PRG 0x800e0918): near its goal, grounded, it walks; where its
+    /// cruising height would be over the ceiling, aloft it lands (on a tile it may stand on) and grounded it walks.
+    /// </summary>
+    private bool OnFoot(Combatant c, int h, bool toGoal)
+    {
+        var m = c.Mind!;
+        if ((m.Moves & 6) == 0) return false;
+        void Walker() { if (toGoal) WalkTo(c); else WalkAlong(c, h); }
+        if (toGoal && Apart(m.Goal, m.Tile) < 16)
+        {
+            if (m.Airborne) return false;
+            Walker();
+            return true;
+        }
+        if (_nav.Ceiling == 0 || FloorOf(m.Tile) + Cruise >= _nav.Ceiling) return false;
+        if (m.Airborne)
+        {
+            if (TileFree(c, m.Tile) <= 0) return false;
+            Unclaim(c);
+            Issue(c, 11);
+            return true;
+        }
+        Walker();
+        return true;
+    }
+
+    /// <summary>Lets go of the tile it was bound for and the platform it held (BATTLE.PRG 0x800e678c).</summary>
+    private void Unclaim(Combatant c)
+    {
+        var m = c.Mind!;
+        if (_nav.InBounds(m.LeapTile)) Reserve(m.LeapTile, false);
+        if (m.Riding != 0) _claimed &= -(1 << (_claimed & 31));
+        m.Raised = false;
+    }
+
+    public void MarkTrap(int x, int z)
+    {
+        if (!_nav.IsSurveyed) Survey();
+        _nav.MarkTrap(x, z);
+    }
+
+    /// <summary>Whether a tile carries a mark (its grid word, BATTLE.PRG [0x800F58B8]).</summary>
+    public bool Marked((int X, int Z) tile, int mark)
+    {
+        if (!_nav.IsSurveyed) Survey();
+        return _nav.IsMarked(tile, mark);
+    }
+
+    /// <summary>Marks a tile taken (0x80, BATTLE.PRG 0x800e4c1c) or frees it (0x800e4c28).</summary>
+    private void Reserve((int X, int Z) t, bool taken) => _nav.Reserve(t, taken);
+
+    /// <summary>
+    /// A flyer along a heading (BATTLE.PRG 0x800e1238): on foot if it should be; with no pace it faces; else it keeps
+    /// its feet and steers (mode 3), then flies the way found, straight up where the next step's cruising height is
+    /// above it, taking off first if grounded.
+    /// </summary>
+    private void FlyAlong(Combatant c, int h)
+    {
+        var m = c.Mind!;
+        if (OnFoot(c, h, false)) return;
+        if (Pace(m) is not { } pace) { Face(c); return; }
+        m.Grounded = true;
+        Steer(c, h, 3);
+        if (_issued == 5) h = (short)m.Direction;
+        else if (_issued != 7) { Unclaim(c); Face(c); return; }
+        Ascend(c, h, pace.Code);
+    }
+
+    /// <summary>Flies a way found (or straight up under a higher step), taking off first if grounded.</summary>
+    private void Ascend(Combatant c, int h, int code)
+    {
+        var m = c.Mind!;
+        int a = (3072 - h) & 0xFFF;
+        m.Course = StepFloor(c, h) + Cruise < (int)c.Actor.Position.Y ? new System.Numerics.Vector3(0, -4096, 0) : new System.Numerics.Vector3(Cos(a), 0, Sin(a));
+        if (!m.Airborne) { Issue(c, 12); return; }
+        m.Aground = 0;
+        Issue(c, code);
+    }
+
+    /// <summary>
+    /// A flyer for its goal tile (BATTLE.PRG 0x800e0a68): on foot if it should be; grounded, it takes off; with no pace
+    /// it faces. Beside a target it cannot reach (its goal's 0x40), it comes down to it, or up under the ceiling. On its
+    /// goal it closes on the centre, at the target's middle if the target stands there. Else it steers (mode 2): a
+    /// cardinal it flies; a free straight line it follows in an arc over the route's highest floor, cutting across
+    /// within a step.
+    /// </summary>
+    private void FlyTo(Combatant c)
+    {
+        var m = c.Mind!;
+        if (OnFoot(c, 0, true)) return;
+        if (!m.Airborne) { Issue(c, 12); return; }
+        m.Grounded = true;
+        if (Pace(m) is not { } pace) { Face(c); return; }
+        int spd = pace.Speed;
+        var p = c.Actor.Position;
+        int x = (int)p.X, y = (int)p.Y, z = (int)p.Z, gx = m.Goal.X * 128 + 64, gz = m.Goal.Z * 128 + 64;
+        int toward = Angle(x - gx, z - gz) & 0xFFF;
+        if (m.Descends && Apart(m.Tile, m.Goal) < 2 && (Cell(m.Goal) & 0x40) != 0 && At(m.ChaseTarget) is { } target)
+        {
+            int ty = (int)target.Actor.Position.Y, fl = FloorOf(m.Tile);
+            int t = ty >= fl ? fl + Cruise : _nav.Ceiling != 0 && _nav.Ceiling >= ty ? _nav.Ceiling : ty;
+            if (Math.Abs(t - y) < spd)
+            {
+                int ox = m.Tile.X * 128 + 64, oz = m.Tile.Z * 128 + 64, b = (3072 - Angle(x - ox, z - oz)) & 0xFFF;
+                m.Course = new System.Numerics.Vector3(Math.Abs(x - ox) < spd ? ox : ((x << 12) + spd * Cos(b)) / 4096, t, Math.Abs(z - oz) < spd ? oz : ((z << 12) + spd * Sin(b)) / 4096);
+                Issue(c, 8);
+                return;
+            }
+            m.Course = new System.Numerics.Vector3(0, t - y, 0);
+            if (t - y > 0 && Occupied(c, 0, 0) != 0) m.Course = System.Numerics.Vector3.Zero;
+            Issue(c, pace.Code);
+            return;
+        }
+        if (m.Goal == m.Tile)
+        {
+            if (!m.Descends || Occupied(c, 0, 0) != 0) { Face(c); return; }
+            int s3 = Cruise + ((Cell(m.Goal) & 0x20) != 0 ? 0 : FloorOf(m.Goal));
+            float ey = s3 - y;
+            if (At(m.FaceTarget) is { } on && TileOf(on) == m.Goal) ey = on.Actor.Position.Y - (on.Mind?.Head ?? 128) / 2 - y;
+            if (ey > 0 && s3 < y + spd) ey = 0;
+            m.Course = new System.Numerics.Vector3(Math.Abs(gx - x) < spd ? 0 : gx - x, ey, Math.Abs(gz - z) < spd ? 0 : gz - z);
+            Issue(c, pace.Code);
+            return;
+        }
+        Steer(c, toward, 2);
+        if (_issued == 5)
+        {
+            int h = (short)m.Direction;
+            int a = (3072 - h) & 0xFFF;
+            m.Course = StepFloor(c, h) + Cruise < y ? new System.Numerics.Vector3(0, -4096, 0) : new System.Numerics.Vector3(Cos(a), 0, Sin(a));
+            Issue(c, pace.Code);
+            return;
+        }
+        if (_issued != 7) return;
+        int arcCode = m.ComputeFlyArc(x, y, z, gx, gz, toward, spd, pace.Code, StepFloor(c, toward), _nav, _view.Content.Field);
+        if (arcCode < 0) FlyAlong(c, toward);
+        else Issue(c, arcCode);
+    }
+
+    /// <summary>
+    /// A flyer facing aloft (BATTLE.PRG 0x800e2ccc's first step): it counts the frames, and after 120 one that can walk
+    /// lands on a tile it may stand on instead of facing.
+    /// </summary>
+    private bool Hover(Combatant c)
+    {
+        if (!c.Mind!.ShouldLandHover(TileFree(c, c.Mind.Tile) > 0)) return false;
+        Unclaim(c);
+        Issue(c, 11);
+        return true;
+    }
+
+    /// <summary>
+    /// A hopper along a heading (BATTLE.PRG 0x800e1764): of the points its reach along the heading and the other way,
+    /// the one farther from the point it moves by (<see cref="Mind.GoalPoint"/>; the second on a tie), then for it.
+    /// </summary>
+    private void HopAlong(Combatant c, int h)
+    {
+        c.Mind!.AimHopAlong(h, _nav, _view.Content.Field, t => TileFree(c, t));
+        Hop(c);
+    }
+
+    private void PointAt(Combatant c, (int X, int Z) from, int heading, int reach) =>
+        c.Mind!.PointAt(from, heading, reach, _nav, _view.Content.Field, t => TileFree(c, t));
+
+    private void Hop(Combatant c)
+    {
+        var p = c.Actor.Position;
+        int code = c.Mind!.StepHop(c, (int)p.X, (int)p.Z, _nav, _view.Content.Field, t => TileFree(c, t));
+        if (code == 0) Face(c);
+        else if (code == 1) WalkTo(c);
+        else Issue(c, code);
+    }
+
+    /// <summary>
+    /// The ride on a platform (BATTLE.PRG 0x800df8a4): on the platform it gives it up and stands; else it waits for the
+    /// platform to stand at its dock, then leaps for the tile the dock serves, if it may stand there.
+    /// </summary>
+    private void Ride(Combatant c)
+    {
+        var m = c.Mind!;
+        if (_view.PlatformUnder(c.Actor.Position) >= 0)
+        {
+            m.Dock = null;
+            _claimed &= ~(1 << m.Riding);
+            m.Riding = 0;
+            m.Command = Body.Stand;
+            return;
+        }
+        int i = m.Dock is { } dock ? Docked((dock.X, dock.Z), false) : -1;
+        if (i < 0) { Face(c); return; }
+        var n = Docks()[i].Access;
+        if (TileFree(c, n) <= 0) { Face(c); return; }
+        m.Dock = null;
+        _claimed &= ~(1 << ((i >> 1) + 2));
+        m.Riding = 0;
+        m.LeapTile = n;
+        Issue(c, 14);
+    }
+
+    /// <summary>The room's platform docks (room sub-section 5 at 0x454): each an access tile and where its platform stands for it.</summary>
+    private List<((int X, int Z) Access, (int X, int Z) Dock)> Docks()
+    {
+        var docks = new List<((int, int), (int, int))>();
+        foreach (var entry in _view.Document.GetValueOrDefault("platform_docks", new Godot.Collections.Array()).AsGodotArray())
+        {
+            var e = entry.AsGodotArray();
+            docks.Add(((e[0].AsInt32(), e[1].AsInt32()), (e[2].AsInt32(), e[3].AsInt32())));
+        }
+        return docks;
+    }
+
+    /// <summary>
+    /// The dock entry for a tile (BATTLE.PRG 0x800dfaf8), by its access tile or its dock, whose platform stands at its
+    /// dock now; -1 none.
+    /// </summary>
+    private int Docked((int X, int Z) tile, bool access)
+    {
+        var docks = Docks();
+        for (int i = 0; i < docks.Count; i++)
+        {
+            if ((access ? docks[i].Access : docks[i].Dock) != tile || _view.PlatformState(i >> 1) is not { Off: false } platform) continue;
+            if (((int)platform.Now.X >> 7, (int)platform.Now.Z >> 7) == docks[i].Dock) return i;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// Where a target on a platform is reached from (BATTLE.PRG 0x8008e2d4 and 0x800dfa54): the access tile of the dock
+    /// its platform makes for, or its first.
+    /// </summary>
+    private (int X, int Z) Aim(Combatant c, Combatant t)
+    {
+        var m = c.Mind!;
+        int p = _view.PlatformUnder(t.Actor.Position);
+        if (p < 0 || !(m.Routes || (m.Moves & 0x38) != 0) || _view.PlatformState(p) is not { } platform) return TileOf(t);
+        var docks = Docks();
+        var bound = ((int)platform.Bound.X >> 7, (int)platform.Bound.Z >> 7);
+        if (2 * p + 1 >= docks.Count) return TileOf(t);
+        return docks[2 * p].Dock == bound ? docks[2 * p].Access : docks[2 * p + 1].Dock == bound ? docks[2 * p + 1].Access : docks[2 * p].Access;
+    }
+
+    /// <summary>
+    /// Where an enemy heads for to reach a point (BATTLE.PRG 0x800e19fc and the link handler 0x800dfbcc): in the point's
+    /// zone, or not routing, straight at it; else for the nearer to it of the two connector tiles the room links its
+    /// zone to the point's by, along z first then x (0x800def30); and on the connector, through it into the next zone:
+    /// its steps (bits 13 and 14, less one) in its direction (bits 11 and 12: octants 2, 6, 4 and 0; 0x800f175c). A
+    /// connector with bit 15 is not used. One with bit 10 boards a platform: when one stands at the dock it serves and
+    /// is waiting there unclaimed, the enemy claims it (Ashley does not) and makes for the dock at its other end
+    /// (<see cref="Ride"/>); otherwise it waits on the connector.
+    /// </summary>
+    private Vector3 Waypoint(Combatant enemy, Vector3 point)
+    {
+        var (target, boarded) = enemy.Mind!.ResolveWaypoint(
+            ToNumerics(enemy.Actor.Position),
+            ToNumerics(point),
+            enemy.Index != 0,
+            ref _claimed,
+            _view.TileZone,
+            _view.ZoneLink,
+            t => Docked(t, true),
+            p => _view.PlatformState(p) is { Waited: >= 0 },
+            Partner);
+        if (boarded) Face(enemy);
+        return ToGodot(target);
+    }
+
+    /// <summary>The other end of a platform's crossing (BATTLE.PRG 0x800df9a8): the dock of the entry paired with the one this tile accesses, and its platform; the tile itself without one.</summary>
+    private (int X, int Z, int Platform) Partner((int X, int Z) tile)
+    {
+        var docks = Docks();
+        for (int i = 0; i < docks.Count; i++)
+        {
+            if (docks[i].Access != tile) continue;
+            int j = (i & 1) == 0 ? i + 1 : i - 1;
+            if (j < docks.Count) return (docks[j].Dock.X, docks[j].Dock.Z, j >> 1);
+        }
+        return (tile.X, tile.Z, 0);
+    }
+
+    /// <summary>
+    /// The AI's command for an enemy's body (BATTLE.PRG 0x800deefc, by the AI tick at the frame's end): the order
+    /// becomes a command (stand, turn, go for its goal (mode 0) or along a heading (mode 1) by its kind,
+    /// <see cref="Move"/>) and is posted (node +8 = 0x80) for the next frame's actor update (<see cref="Embody"/>).
+    /// A body busy landing, rising, leaping, falling or hopping takes no command.
+    /// </summary>
+    private void Drive(Combatant enemy)
+    {
+        var m = enemy.Mind!;
+        if (enemy.BodyBusy) return;
+        if (enemy.Suspended || m.Held || enemy.Has(Paralysis) || _phase != Phase.Free && _phase != Phase.Drawing && _phase != Phase.Sheathing) return;
+        Afresh(m);
+        m.Zone = m.Passage = Cell(m.Tile) & 15;
+        _issued = -1;
+        m.BodyTurn = m.Plain = false;
+        switch (m.Order)
+        {
+            case Order.Stand:
+                m.Command = Body.Stand;
+                break;
+            case Order.Turn:
+                m.Command = Body.Turn;
+                break;
+            case Order.Path:
+                m.Command = Body.Stand;
+                Move(enemy, 0, 0);
+                break;
+            case Order.Away:
+                m.Command = Body.Stand;
+                Move(enemy, 1, (int)m.Heading);
+                break;
+            case Order.Fly:
+                // Guildenstern's final form's command 8: the point it flies to, the whole way in the frame.
+                m.Course = new System.Numerics.Vector3(m.FlyTo.X, m.FlyTo.Y, m.FlyTo.Z);
+                m.Command = Body.Glide;
+                break;
+        }
+        Post(enemy);
+    }
+
+    /// <summary>
+    /// Posts the command (node +8 = 0x80, +9 the actor code, +12 its value): a stand (2), or with a glance asked for
+    /// the glance (6, its angle); a turn straight to an angle (AI command 3: actor code 3, the angle); the turn head
+    /// first (AI command 4, 0x800df720), worked out from the facing and twist now: within a step of its goal (or on it)
+    /// the last step (4, the goal), else a step of the twist (7, the twist a step on) while one with a twist has it
+    /// short of 800 that way, else a step of the body (3, its facing a step on); the rest as they are.
+    /// </summary>
+    internal void Post(Combatant enemy) => enemy.Mind!.PostCommand(enemy.Actor.Facing, _issued);
+
+    /// <summary>
+    /// An enemy's body for a frame, before the AI's tick (BATTLE.PRG's frame: the actor update 0x80075554 carries out a
+    /// posted command, then the motion pass 0x800a4d8c, then the animation pass 0x800aef94 with the turn under way and
+    /// the twist, 0x800b002c): one falling or leaping carries on; a hop runs its course (vanished, it stands on its tile
+    /// facing its target and reappears, 21 then 22, then stands); a flyer's landing or rising runs its course; else a
+    /// posted command is carried out (<see cref="Dispatch"/>) and, with no walk this frame and no turn in place, a body
+    /// coming out of a turn or a walk settles to idle (0x800a6aa0 at speed 0). Then the turn steps and the twist moves.
+    /// </summary>
+    internal void Embody(Combatant enemy)
+    {
+        var actor = enemy.Actor;
+        var m = enemy.Mind!;
+        bool walked = false;
+        m.TurningInPlace = false;
+        m.Settled = false;
+        if (m.Raised && m.Jump == 0 && _view.PlatformUnder(actor.Position) < 0) m.Raised = false;
+        if (m.Jump != 0) StepJump(enemy);
+        else if (enemy.Mover is { Busy: true } falling)
+        {
+            falling.Step(null, walk: true);
+            if (!falling.Busy) { Reserve(m.LeapTile, false); Play(enemy, 1, 6); }
+        }
+        else if (enemy.HopState != 0)
+        {
+            if (enemy.HopState == 1 && !_view.Materialising(actor))
+            {
+                actor.Position = enemy.HopTo;
+                if (At(m.FaceTarget) is { } faced) actor.Facing = actor.FacingToward(faced.Actor.Position);
+                _view.Materialise(actor, appear: true);
+                if (Play(enemy, 21, 8, once: true) is { } set) actor.Queue($"{set}_22", 8);
+                enemy.HopState = 2;
+            }
+            if (enemy.HopState == 2 && !_view.Materialising(actor)) { Play(enemy, 1, 6); enemy.HopState = 0; Reserve(TileOf(enemy), false); }
+        }
+        else if (!Settle(enemy) && m.Posted)
+        {
+            m.Posted = false;
+            Gaze(enemy);
+            walked = Dispatch(enemy);
+        }
+        if (!walked && _walking.Contains(enemy) && enemy.Mover is { Busy: false } && !m.Airborne && m.Command is Body.Walk or Body.Stand or Body.Turn)
+        {
+            _walking.Remove(enemy);
+            enemy.Mover?.Halt();
+        }
+        if (!walked && !m.TurningInPlace && !m.Airborne && !enemy.BodyBusy)
+        {
+            // 0x800a6aa0 at speed 0: out of a walk or run (13 to 16) to 6, then idle, each blend 10; out of a turn (17,
+            // 18) to idle 1, blend 10. (Its other animations, an action's or a reaction's, are the battle's to end.)
+            int now = Pose(enemy);
+            if (now is >= 13 and <= 16) { Pose(enemy, 6, 10); Queue(enemy, 1, 10); }
+            else if (now is 17 or 18) Pose(enemy, 1, 10);
+        }
+        StepTurn(enemy);
+        StepTwist(enemy);
+    }
+
+    /// <summary>
+    /// Carries out a posted command (the actor update, BATTLE.PRG 0x80075554, table 0x80068918): stand (2: idle 1, or
+    /// 6 with no one to face, blend 16, and any turn under way stops, 0x8009e700); a body step (3: the twist held, a
+    /// turn to the value at R frames a turn, R 32 for a body under 128 wide, else 128, 0x800b6634); the last step (4:
+    /// the twist toward the goal, a turn to it at the turn speed a frame, 0x800b668c); a glance (6: still, the twist
+    /// toward the angle at 64 a frame); a step of the twist (7: still, the twist to the value at once); a walk or run
+    /// (the twist back to none, <see cref="Stride"/>); a leap, warp, flight or glide. Returns whether it walked.
+    /// </summary>
+    private bool Dispatch(Combatant enemy)
+    {
+        var m = enemy.Mind!;
+        var actor = enemy.Actor;
+        int easing = enemy.Girth > 128 ? 20 : 30;
+        switch (m.Command)
+        {
+            case Body.Stand or Body.Turn when m.Code == 2:
+                if (_walking.Remove(enemy)) enemy.Mover?.Halt();
+                if (Pose(enemy) is not (99 or 199)) Pose(enemy, m.FaceTarget < 16 ? 1 : 6, 16);
+                m.TurnFrames = 0;
+                return false;
+            case Body.Stand when m.Code == 6:
+                Twist(m, -4, 0, m.CodeValue, 64);
+                return false;
+            case Body.Turn when m.Code == 7:
+                Twist(m, -4, 0, (short)m.CodeValue, 4096);
+                return false;
+            case Body.Turn when m.Code == 3:
+                if (m.Twists) { m.TwistMode = -4; m.PitchTarget = m.Pitch; m.TwistTarget = m.Twist; m.TwistRate = 0; }
+                AimTurn(enemy, Wrap((short)m.CodeValue - (int)MathF.Round(actor.Facing)), -1, enemy.Girth < 128 ? 32 : 128);
+                TurnPose(enemy, (short)m.CodeValue);
+                return false;
+            case Body.Turn when m.Code == 4:
+            {
+                Twist(m, -3, 0, m.CodeValue, easing);
+                int d = Wrap(m.CodeValue - (int)MathF.Round(actor.Facing)), spd = Math.Max(1, (int)m.TurnRate);
+                AimTurn(enemy, d, Math.Abs(d) / spd + (Math.Abs(d) % spd != 0 ? 1 : 0), 0);
+                TurnPose(enemy, m.CodeValue);
+                return false;
+            }
+            case Body.Walk:
+                Twist(m, -2, 0, 0, easing);
+                return Stride(enemy, m.Direction);
+            case Body.Leap:
+                Leap(enemy);
+                return false;
+            case Body.Warp:
+                Warp(enemy);
+                return false;
+            case Body.Fly:
+                Fly(enemy);
+                return false;
+            case Body.Land or Body.Rise:
+                StartSettling(enemy, m.Command == Body.Land);
+                return false;
+            case Body.Glide:
+            {
+                // Actor code 19 (0x80075ca0 with 0x800b6530 and motion kind 4, 0x800a291c): there in the frame by the
+                // whole of the step to the point, with no change of animation; facing its target, else along the step
+                // (2048 with none across), its turn aimed afresh over 12 frames.
+                int x = (int)MathF.Round(actor.Position.X), y = (int)MathF.Round(actor.Position.Y), z = (int)MathF.Round(actor.Position.Z);
+                int vx = (short)((int)m.Course.X - x), vy = (short)((int)m.Course.Y - y), vz = (short)((int)m.Course.Z - z);
+                int facing = At(m.FaceTarget) is { } faced ? Angle((int)faced.Actor.Position.X - x, (int)faced.Actor.Position.Z - z) + 2048 : Angle(vx, vz) + 2048;
+                actor.Position = new Vector3((short)(x + vx), (short)(y + vy), (short)(z + vz));
+                AimTurn(enemy, Wrap((facing & 0xFFF) - ((int)MathF.Round(actor.Facing) & 0xFFF)), 12, 0);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static void Twist(Mind m, int mode, int pitch, int twist, int rate) => m.SetTwist(mode, pitch, twist, rate);
+    private static int Wrap(int d) => Mind.WrapAngle(d);
+    private static void AimTurn(Combatant enemy, int delta, int frames, int rate) =>
+        enemy.Actor.Facing = enemy.Mind!.AimTurn(enemy.Actor.Facing, delta, frames, rate);
+    private static void StepTurn(Combatant enemy) =>
+        enemy.Actor.Facing = enemy.Mind!.StepTurn(enemy.Actor.Facing);
+
+    /// <summary>
+    /// The turn in place's animation (BATTLE.PRG 0x800a249c), not aloft and not when already facing the angle: the
+    /// body is held still this frame, and unless it plays 117 or 118, 17 turning one way or 18 the other (blend 10).
+    /// </summary>
+    private void TurnPose(Combatant enemy, int angle)
+    {
+        var m = enemy.Mind!;
+        if (m.Airborne) return;
+        int d = Wrap(angle - (short)(int)MathF.Round(enemy.Actor.Facing));
+        if (d == 0) return;
+        m.TurningInPlace = true;
+        if (Pose(enemy) is 117 or 118) return;
+        Pose(enemy, d >= 0 ? 17 : 18, 10);
+    }
+
+    /// <summary>
+    /// The twist and pitch for a frame (BATTLE.PRG 0x800b002c from 0x800b04a4, after the turn): back toward none in
+    /// mode -2; otherwise toward the values (mode -4) or the goal less the facing (mode -3), wrapped and kept within
+    /// 800 either way, while the body plays an animation the twist is drawn with (idle 0, 1, 6, walking 13, 14, turning
+    /// 17, 18; 8 to 34 aloft), else toward none; never more than the rate a frame. It is drawn on the upper body.
+    /// </summary>
+    private void StepTwist(Combatant enemy)
+    {
+        var (update, heldYaw) = enemy.Mind!.StepTwist(Pose(enemy), enemy.Actor.Facing);
+        if (update) enemy.Actor.HeldYaw = heldYaw;
+    }
+
+    /// <summary>The animation an enemy's body plays now (body +0x5b8), -1 for none.</summary>
+    internal static int Pose(Combatant enemy)
+    {
+        string clip = enemy.Actor.Player?.CurrentAnimation ?? "";
+        int split = clip.LastIndexOf('_');
+        return split >= 0 && int.TryParse(clip[(split + 1)..], out int number) ? number : -1;
+    }
+
+    /// <summary>
+    /// Sets an enemy body's animation (BATTLE.PRG 0x800a0204): aloft, idle 1 or 6 is the airborne idle 8; one already
+    /// playing is not started again; the blend doubles for a body 128 or more wide. Returns whether it plays.
+    /// </summary>
+    private static bool Pose(Combatant enemy, int number, int blend)
+    {
+        if (enemy.Mind is { Airborne: true } && number is 1 or 6) number = 8;
+        if (Pose(enemy) == number) return true;
+        return Play(enemy, number, enemy.Girth >= 128 ? blend * 2 : blend) != null;
+    }
+
+    /// <summary>Queues an enemy body's next animation for when this one ends (BATTLE.PRG 0x800a01c8).</summary>
+    private static void Queue(Combatant enemy, int number, int blend)
+    {
+        foreach (string set in enemy.Set != "base" ? new[] { enemy.Set, "base" } : new[] { "base" })
+            if (enemy.Actor.HasClip($"{set}_{number}")) { enemy.Actor.Queue($"{set}_{number}", blend); return; }
+    }
+
+    /// <summary>
+    /// Walks or runs a frame along a heading (BATTLE.PRG 0x800def8c, carried out by the movement Ashley's is, 0x800a5280):
+    /// asked to run, the first profile that runs (flags 0x84), else the first that walks (0x42; retail tests the first
+    /// profile's speed byte for the second, kept); with neither it stands. Its corners a probe's step ahead (at that
+    /// profile's speed) are tested for walls and rises; one walled nudges it off the wall once a tile, to its girth
+    /// within the tile, at most 8 a frame. It moves at its record's speed, the second's where that profile's flags are
+    /// exactly walking (2, 64) or running (4, 128); walking it faces its target as it goes, else (and running) its
+    /// heading, its turn aimed afresh each frame. Returns whether it moved.
+    /// </summary>
+    private bool Stride(Combatant enemy, int heading)
+    {
+        var actor = enemy.Actor;
+        var m = enemy.Mind!;
+        if (enemy.Mover is not { } mover) return false;
+        bool run;
+        int probe;
+        if (m.Run && (m.FlagsA & 0x84) != 0) (run, probe) = (true, m.SpeedA);
+        else if (m.Run && (m.FlagsB & 0x84) != 0) (run, probe) = (true, m.SpeedB);
+        else if ((m.FlagsA & 0x42) != 0) (run, probe) = (false, m.SpeedA);
+        else if ((m.SpeedA & 0x42) != 0) (run, probe) = (false, m.SpeedB);
+        else return false;
+        var p = actor.Position;
+        int a = (3072 - heading) & 0xFFF, x = (int)p.X, z = (int)p.Z;
+        int px = x + (Cos(a) * probe >> 12), pz = z + (Sin(a) * probe >> 12), r = m.Radius, tx = m.Tile.X, tz = m.Tile.Z;
+        int c0 = ((px - r) >> 7) - tx, c1 = ((px + r) >> 7) - tx, r0 = ((pz - r) >> 7) - tz, r1 = ((pz + r) >> 7) - tz;
+        bool walled = false;
+        foreach (var (row, col) in new[] { (r0, c0), (r1, c0), (r0, c1), (r1, c1) })
+        {
+            int d = Toward(col, row);
+            if (d < 0) continue;
+            if (_nav.Walls != null) walled |= (WallsOf(m.Tile) >> d & 1) != 0 || _nav.CrateCount((tx + col, tz + row)) > _nav.CrateCount((tx, tz));
+            else walled |= Walled(m.Tile, d);
+        }
+        if (walled && !m.Plain)
+        {
+            int cx = tx * 128 + 64, cz = tz * 128 + 64;
+            int nx = (px < cx ? cx - 64 + r : cx + 63 - r) - x, nz = (pz < cz ? cz - 64 + r : cz + 63 - r) - z;
+            if ((nx | nz) != 0 && m.Nudged != m.Tile)
+            {
+                m.Nudged = m.Tile;
+                Nudge(enemy, Math.Clamp(nx, -8, 8), Math.Clamp(nz, -8, 8));
+                return true;
+            }
+        }
+        int speed = run ? (m.FlagsB is 4 or 128 ? m.SpeedB : m.SpeedA) : (m.FlagsB is 2 or 64 ? m.SpeedB : m.SpeedA);
+        if (speed <= 0) return false;
+        mover.WalkSpeed = speed;
+        // Walking (9) faces whom it faces, else its way; running (10) always its way (0x8007589c, 0x80075944).
+        int facing = !run && At(m.FaceTarget) is { } t ? (int)actor.FacingToward(t.Actor.Position) & 0xFFF : heading & 0xFFF;
+        // 0x800a6660, before the step: the turn is aimed afresh every frame it walks, the angle left to its facing over
+        // 12 frames (or one frame a 32 of it for a body over 128 wide, if more), so it closes a twelfth a frame.
+        int yaw = (int)MathF.Round(actor.Facing) & 0xFFF;
+        if (facing != yaw)
+        {
+            if (m.TurnFrames == 0) AimTurn(enemy, Wrap(facing - yaw), 12, 0);
+            else
+            {
+                int left = (short)(facing - yaw);
+                m.TurnLeft = left >= 2048 ? left - 4096 : left < -2048 ? left + 4096 : left;
+                m.TurnFrames = 12;
+            }
+            if (enemy.Girth >= 129 && Math.Abs((short)m.TurnLeft / 32) is var n && m.TurnFrames < n) m.TurnFrames = n;
+        }
+        mover.Step(heading & 0xFFF, walk: true);
+        if (!_walking.Contains(enemy) || enemy.Runs != run)
+        {
+            if (!run || Play(enemy, FieldPlayer.Run, 4) == null) Play(enemy, FieldPlayer.Walk, 4);
+            enemy.Runs = run;
+            _walking.Add(enemy);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// A nudge (actor code 13, its motion kind 2, 0x800a25ec): the body moves by the step where there is floor and no
+    /// wall, onto the floor, or from 64 or more above it falls.
+    /// </summary>
+    private void Nudge(Combatant enemy, int dx, int dz)
+    {
+        var actor = enemy.Actor;
+        var next = actor.Position + new Vector3(dx, 0, dz);
+        if (_view.FloorAt(next) is not { } floor || _view.Solid(next)) return;
+        actor.Position = floor - actor.Position.Y >= FieldPlayer.FallHeight ? next : next with { Y = floor };
+    }
+
+    /// <summary>
+    /// A leap to a tile asked of the body (BATTLE.PRG's command 14, 0x800df5f0): within the height it may step it is
+    /// the short jump (actor code 11); beyond it a hopper warps (23), a flyer leaps as one (18), a leaper (0xc0) as one
+    /// (14), else the short jump. Its speed is its profile's (running, the first that runs, 0x84, else the first that
+    /// walks, 0x42); with none it stands. Where it is bound (+0x174, +0x178) is the tile's centre at the floors grid's
+    /// floor, and that tile is taken (by any but Ashley).
+    /// </summary>
+    private void Aim14(Combatant c)
+    {
+        var m = c.Mind!;
+        int code = Math.Abs(FloorOf(m.LeapTile) - FloorOf(m.Tile)) < m.StepHeight ? 11 : (m.Moves & 8) != 0 ? 23 : (m.Moves & 0x30) != 0 ? 18 : (m.Moves & 0xC0) != 0 ? 14 : 11;
+        if (code == 23) { m.Command = Body.Warp; return; }
+        int speed = m.Run && (m.FlagsA & 0x84) != 0 ? m.SpeedA : m.Run && (m.FlagsB & 0x84) != 0 ? m.SpeedB
+            : (m.FlagsA & 0x42) != 0 ? m.SpeedA : (m.FlagsB & 0x42) != 0 ? m.SpeedB : -1;
+        if (speed < 0) { m.Command = Body.Stand; return; }
+        m.Bound = new System.Numerics.Vector3(m.LeapTile.X * 128 + 64, FloorOf(m.LeapTile), m.LeapTile.Z * 128 + 64);
+        if (c.Index != 0) Reserve(m.LeapTile, true);
+        m.Code = code;
+        m.CodeValue = speed;
+    }
+
+    /// <summary>
+    /// The body takes up a leap (actor codes 11, 14 and 18, 0x800759cc): the twist back to none, facing the tile's
+    /// centre always; a short jump by a leaper or a flyer goes as theirs; a leaper is marked one, a flyer marked and
+    /// shown aloft (31) first; a short jump takes the first animation set. Then the jump (<see cref="Launch"/>).
+    /// </summary>
+    private void Leap(Combatant enemy)
+    {
+        var m = enemy.Mind!;
+        var actor = enemy.Actor;
+        _walking.Remove(enemy);
+        Twist(m, -2, 0, 0, enemy.Girth > 128 ? 20 : 30);
+        int x = (int)MathF.Round(actor.Position.X), z = (int)MathF.Round(actor.Position.Z), cx = m.LeapTile.X * 128 + 64, cz = m.LeapTile.Z * 128 + 64;
+        int facing = Angle(cx - x, cz - z) + 2048;
+        int code = m.Code;
+        if (code == 11) code = (m.JumpMarks & 0x40) != 0 ? 14 : (m.JumpMarks & 0x20) != 0 ? 18 : 11;
+        if (code == 11) m.JumpSet = 1;
+        else if (code == 14) m.JumpMarks = m.JumpMarks & 0x9F | 0x40;
+        else { m.JumpMarks |= 0x60; Pose(enemy, 31, 8); }
+        Launch(enemy, m.CodeValue, facing);
+        StepJump(enemy);
+    }
+
+    /// <summary>The floor a jump lands on at a point (BATTLE.PRG 0x800a3500): the collision floor, or a crate's top on the tile where higher.</summary>
+    internal int JumpFloor(int x, int z)
+    {
+        int h = _view.Sample(x, z) << 17 >> 17;
+        foreach (var (_, _, tx, tz, bottom, resting) in _view.CrateObjects)
+            if (resting && tx == x >> 7 && tz == z >> 7 && (int)bottom - 128 < h) h = (int)bottom - 128;
+        return h;
+    }
+
+    /// <summary>
+    /// The floor under a point in the air for a jump (BATTLE.PRG 0x800a6ee8, its first way): the collision floor
+    /// (-3000 off it), a crate's top on the tile, 3000 over a pit, or a platform's top within 64 across and no more
+    /// than 256 above the body, whichever is highest.
+    /// </summary>
+    private int AirFloor(int x, int y, int z)
+    {
+        short sample = _view.Sample(x, z);
+        if (sample < 0) return -3000;
+        int h = JumpFloor(x, z);
+        if ((_view.TileAttributes(x >> 7, z >> 7) >> 17 & 1) != 0 && h >= 0) h = 3000;
+        for (int i = _view.PlatformCount - 1; i >= 0; i--)
+        {
+            if (_view.PlatformState(i) is not { Off: false } platform) continue;
+            int ex = (int)platform.Now.X, ez = (int)platform.Now.Z, top = (int)platform.Now.Y;
+            if (ex - 64 <= x && x < ex + 64 && ez - 64 <= z && z < ez + 64 && top >= y - 256) { if (top < h) h = top; break; }
+        }
+        return h;
+    }
+
+    // BATTLE.PRG's jump tables (0x800e90ac, 0x800e90b4): frames held at the top and the lift over the higher end, by
+    // the kind of jump (a drop 2, a small rise or level 1, a big rise 0; a floating body's 5, 4, 3); and the jump's
+    // animations by its set (0x800e92e8 the crouch's end, 0x800e92f0 near the top, 0x800e92f8 falling, 0x800e9300 the
+    // landing).
+    private void Launch(Combatant enemy, int speed, int facing)
+    {
+        var m = enemy.Mind!;
+        var actor = enemy.Actor;
+        int tx = m.LeapTile.X * 128 + 64, tz = m.LeapTile.Z * 128 + 64;
+        var (launched, cry, nextFacing) = m.LaunchJump(speed, facing, enemy.Index, ToNumerics(actor.Position), actor.Facing, JumpFloor(tx, tz));
+        if (!launched) return;
+        if (cry) _view.PlayActorSound(actor, $"c{actor.Character:X2}_12_p128");
+        Pose(enemy, 47, 4);
+        actor.Facing = nextFacing;
+    }
+
+    private void StepJump(Combatant enemy)
+    {
+        var actor = enemy.Actor;
+        int under = _view.PlatformUnder(actor.Position);
+        int? PlatformLanding(int nx, int ny, int nz)
+        {
+            for (int i = _view.PlatformCount - 1; i >= 0; i--)
+            {
+                if (i == under || _view.PlatformState(i) is not { Off: false } platform) continue;
+                int ex = (int)platform.Now.X, ez = (int)platform.Now.Z, top = (int)platform.Now.Y;
+                if (ex - 64 <= nx && nx < ex + 64 && ez - 64 <= nz && nz < ez + 64 && ny - 128 <= top && top < ny) return top;
+            }
+            return null;
+        }
+        actor.Position = ToGodot(enemy.Mind!.StepJump(
+            enemy.Index, enemy.Girth, ToNumerics(actor.Position),
+            (x, z) => _view.CeilingAt(x, z),
+            PlatformLanding,
+            AirFloor,
+            (num, blend) => Pose(enemy, num, blend),
+            Reserve,
+            TileOf(enemy)));
+    }
+
+    /// <summary>A warp (command 13, actor code 23, 0x800df4ec and 0x800a29e8): it fades out (19 then 20) to reappear on the tile, taking it until it lands.</summary>
+    private void Warp(Combatant enemy)
+    {
+        var m = enemy.Mind!;
+        var actor = enemy.Actor;
+        var spot = Centre(m.LeapTile, 0);
+        if (_view.FloorAt(spot) is not { } landing) return;
+        Reserve(m.LeapTile, true);
+        enemy.HopTo = spot with { Y = landing };
+        m.Bound = ToNumerics(enemy.HopTo);
+        enemy.HopState = 1;
+        _view.Materialise(actor, appear: false);
+        if (Play(enemy, 19, 8, once: true) is { } set) actor.Queue($"{set}_20", 8);
+    }
+
+    /// <summary>
+    /// Flies a frame (AI commands 9 and 10: actor codes 16 and 17, 0x80075b70 and 0x80075c2c, then motion kind 3,
+    /// 0x800a2790): the twist back to none; the flight vector made 4096 long in all three axes (the GTE's normalise),
+    /// moved along at its record's speed (the second profile's where its flags are exactly 16 walking or 32 running),
+    /// each axis's step truncated, through anything, and aloft; it faces its target, else its way (2048 straight up or
+    /// down), its turn aimed afresh over 12 frames; it plays its airborne idle with no speed, else rising (38), level
+    /// (37) or sinking (40) by its step down, blend 4, set again whenever another has taken over.
+    /// </summary>
+    private void Fly(Combatant enemy)
+    {
+        var m = enemy.Mind!;
+        var actor = enemy.Actor;
+        Twist(m, -2, 0, 0, enemy.Girth > 128 ? 20 : 30);
+        int speed = m.Code == 10 ? (m.FlagsB == 32 ? m.SpeedB : m.SpeedA) : (m.FlagsB == 16 ? m.SpeedB : m.SpeedA);
+        var (nx, ny, nz) = Normalise((int)m.Course.X, (int)m.Course.Y, (int)m.Course.Z);
+        int x = (int)MathF.Round(actor.Position.X), y = (int)MathF.Round(actor.Position.Y), z = (int)MathF.Round(actor.Position.Z);
+        int facing = At(m.FaceTarget) is { } t ? Angle((int)t.Actor.Position.X - x, (int)t.Actor.Position.Z - z) + 2048 : Angle(nx, nz) + 2048;
+        long s = (long)speed << 12;
+        int dx = (int)(nx * s / (1 << 24)), dy = (int)(ny * s / (1 << 24)), dz = (int)(nz * s / (1 << 24));
+        actor.Position = new Vector3((short)(x + dx), (short)(y + dy), (short)(z + dz));
+        m.Airborne = true;
+        m.JumpMarks |= 0x20;
+        AimTurn(enemy, Wrap((facing & 0xFFF) - ((int)MathF.Round(actor.Facing) & 0xFFF)), 12, 0);
+        int pose = s <= 0 ? 8 : dy < -2 ? 38 : dy < 3 ? 37 : 40;
+        if (Pose(enemy) != pose) Pose(enemy, pose, 4);
+        _walking.Add(enemy);
+    }
+
+    /// <summary>
+    /// Starts a flyer's landing (actor code 21, 0x800b65e8: state 1) or rising (22, 0x800b65f4: state 4) and runs its
+    /// first frame (0x800a2cd4). It turns to face its target, else (retail's slip, the point being divided away) the
+    /// map's corner, at 8 frames a turn (0x800a9eb4). Landing it plays 9 (blend 8) and is bound for its tile's centre
+    /// at the ground there; rising it plays 7 (blend 8) with 37 queued, is aloft, and is bound for the centre at its
+    /// cruising height. The way is covered at 8 frames per 128 units (body +0x5c2, 8 for every body: 0x8009bab0), the
+    /// frames ceil(root of the way squared * 8 / 128) (0x800aa290, 0x800aa698); with none it is there at once and done.
+    /// </summary>
+    private void StartSettling(Combatant enemy, bool landing)
+    {
+        var m = enemy.Mind!;
+        int cx = m.LeapTile.X * 128 + 64, cz = m.LeapTile.Z * 128 + 64;
+        int ty = landing ? Ground(cx, cz) : FloorOf(m.LeapTile) + Cruise;
+        System.Numerics.Vector3? facePos = At(m.FaceTarget) is { } t ? ToNumerics(t.Actor.Position) : null;
+        var (newPos, immediate, pose, queuedPose, landed) = m.StartSettling(
+            ToNumerics(enemy.Actor.Position), enemy.Actor.Facing, landing, ty, facePos, _view.Content.Field);
+        if (immediate)
+        {
+            enemy.Actor.Position = ToGodot(newPos);
+            if (landed) Reserve(TileOf(enemy), false);
+            Pose(enemy, pose, 8);
+            return;
+        }
+        Pose(enemy, pose, 8);
+        if (queuedPose is { } q) Queue(enemy, q, 8);
+    }
+
+    /// <summary>
+    /// The ground under a tile's centre as a landing takes it (BATTLE.PRG 0x800a6ee8, its fourth way): the collision
+    /// floor there, a crate on the tile its top instead, 3000 over a pit, -3000 off the map.
+    /// </summary>
+    private int Ground(int x, int z)
+    {
+        short sample = _view.Sample(x, z);
+        if (sample == -32768) return -3000;
+        int h = (sample & 0x7FFF) << 17 >> 17;
+        foreach (var (_, _, tx, tz, bottom, resting) in _view.CrateObjects)
+            if (resting && tx == x >> 7 && tz == z >> 7 && (int)bottom - 128 < h) h = (int)bottom - 128;
+        if ((_view.TileAttributes(x >> 7, z >> 7) >> 17 & 1) != 0 && h >= 0) h = 3000;
+        return h;
+    }
+
+    /// <summary>
+    /// A landing or rising under way (BATTLE.PRG 0x800a2cd4 states 2, 3 and 5): each frame it moves by its way left over
+    /// its frames left, truncated (0x800a2fbc), so the last frame takes the rest. Descending, a platform's top just
+    /// under it (within 128, and 64 across) stops the landing where it is, aloft, playing its airborne idle, its tile
+    /// left taken (0x800a9378); at the end it plays 10 (blend 8), is grounded, and waits out that animation, then lands.
+    /// Rising, at the end it plays its airborne idle (blend 8), which drops the queued 37.
+    /// Returns whether it was under way this frame.
+    /// </summary>
+    private bool Settle(Combatant enemy)
+    {
+        var (active, newPos, pose, landed) = enemy.Mind!.StepSettle(
+            ToNumerics(enemy.Actor.Position),
+            ActivePlatformsReversed(),
+            Ended(enemy, 10));
+        if (!active) return false;
+        enemy.Actor.Position = ToGodot(newPos);
+        if (landed) Reserve(TileOf(enemy), false);
+        if (pose is { } p) Pose(enemy, p, 8);
+        return true;
+    }
+
+    private IEnumerable<System.Numerics.Vector3> ActivePlatformsReversed()
+    {
+        for (int i = _view.PlatformCount - 1; i >= 0; i--)
+            if (_view.PlatformState(i) is { Off: false } platform)
+                yield return ToNumerics(platform.Now);
+    }
+
+    /// <summary>Whether a body's animation has reached its last frame and holds there (body +0x119c bit 0x20000).</summary>
+    private static bool Ended(Combatant enemy, int number)
+    {
+        if (Pose(enemy) != number || enemy.Actor.Player is not { } player) return Pose(enemy) != number;
+        return player.CurrentAnimationPosition >= player.CurrentAnimationLength;
+    }
+
+    /// <summary>
+    /// Sets an actor walking to a map point for an event (event opcodes 21 and 2a through 0x8007cff8 and
+    /// BATTLE.PRG 0x800e527c): only an actor with an AI record walks so (Ashley, and those of side 4); any other does
+    /// not move at all, and false is returned. It lets its token and icons go (0x800d82cc, 0x800d821c, 0x800dbf00) and
+    /// its AI is held by a walk record of its own (<see cref="Mind.Walker"/>, <see cref="StepScripted"/>). A second
+    /// walk while one runs does not turn it (retail's delay slot writes the new record's settings and point into the
+    /// AI's own record instead).
+    /// </summary>
+    public bool ScriptedWalk(string id, int x, int z)
+    {
+        if (!Combatants.TryGetValue(id, out var c)) return false;
+        // 0x800a0a1c(idx, 2): it passes through other bodies until a wait sees it on its walk's goal tile.
+        c.PassingThrough = true;
+        if (c.Mind is not { } m) return false;
+        ReleaseToken(c);
+        Show(c, 0);
+        Show(c, 0x40);
+        if (m.Script == null)
+        {
+            if (c.Mover == null) c.Mover = new FieldPlayer(c.Actor, _view.FloorAt, _view.Stairs) { Crowded = Crowded, Climbs = false, Animates = false, Turns = false };
+            m.Script = m.Walker();
+            m.Script.ScriptPoint = (x, z);
+            m.Held = true;
+        }
+        else
+        {
+            (m.StepHeight, m.StepReach, m.Routes, m.Detour) = (320, 3, true, 0);
+            m.ScriptPoint = (x, z);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Whether an event's wait on an actor's walk holds (BATTLE.PRG 0x8007d03c by 0x800e5154): while its walk record
+    /// has it on another tile than the record's goal; with no walk record (or no AI record) it is done.
+    /// </summary>
+    public bool Scripted(string id)
+    {
+        if (!Combatants.TryGetValue(id, out var c) || c.Mind?.Script is not { } walk) return false;
+        if (TileOf(c) != walk.Goal) return true;
+        c.PassingThrough = false;
+        return false;
+    }
+
+    /// <summary>
+    /// The event's frame of the scripted walks (BATTLE.PRG battle mode 3: the actor update, then 0x800e5308): each
+    /// actor's body first carries out what was posted (<see cref="Embody"/>); then each with a walk record and no
+    /// command waiting or under way walks by it, from where its body stands, never running and facing no one: a walker
+    /// within 32 of its point stands and its walk ends (0x800e5240), else heads for it by its waypoint; a flyer or
+    /// hopper on the tile it made for last frame stands and its walk ends, else makes for the point's tile.
+    /// </summary>
+    public void StepScripted()
+    {
+        foreach (var c in Fighters(includeHidden: true))
+        {
+            if (c.Dead || c.Mind is not { } own) continue;
+            if (own.Script is { } walk) c.Mind = walk;
+            try { if (c.Mind.Posted || c.BodyBusy || own.Script != null) Embody(c); }
+            finally { c.Mind = own; }
+        }
+        foreach (var c in Fighters(includeHidden: true))
+        {
+            if (c.Dead || c.Mind is not { Script: { } walk } own) continue;
+            if (walk.Posted || c.BodyBusy) continue;
+            c.Mind = walk;
+            try
+            {
+                if (walk.LeapHold != 0) walk.LeapHold--;
+                if ((walk.Detour >> 5 & 0x7F) != 0) walk.Detour -= 1u << 5;
+                walk.Pause = 0;
+                walk.Wades = true;
+                walk.Run = walk.CrossesZones = walk.Wary = false;
+                walk.FaceTarget = 16;
+                walk.Tile = TileOf(c);
+                walk.Zone = walk.Passage = Cell(walk.Tile) & 15;
+                Afresh(walk);
+                var (gx, gz) = walk.ScriptPoint;
+                int x = (ushort)(int)c.Actor.Position.X, z = (ushort)(int)c.Actor.Position.Z;
+                bool done;
+                walk.Command = Body.Stand;
+                walk.BodyTurn = false;
+                if (c.Gait == Gait.Walk || c == Ashley)
+                {
+                    long dx = (short)(gx - x), dz = (short)(gz - z);
+                    done = dx * dx + dz * dz < 1024;
+                    if (!done && walk.Riding != 0) Ride(c);
+                    else if (!done)
+                    {
+                        walk.Goal = (gx >> 7, gz >> 7);
+                        Head(c, new Vector3(gx, c.Actor.Position.Y, gz));
+                    }
+                }
+                else
+                {
+                    done = walk.Goal == walk.Tile;
+                    if (!done)
+                    {
+                        walk.Goal = (gx >> 7, gz >> 7);
+                        Move(c, 0, 0);
+                    }
+                }
+                Post(c);
+                if (done)
+                {
+                    own.Script = null;
+                    own.Held = false;
+                    (own.Airborne, own.Aground, own.Settling, own.SettleFrames, own.SettleLeft, own.SettleFacing, own.SettleTo, own.Settled) = (walk.Airborne, walk.Aground, walk.Settling, walk.SettleFrames, walk.SettleLeft, walk.SettleFacing, walk.SettleTo, walk.Settled);
+                    (own.Twist, own.Pitch, own.TwistMode, own.PitchTarget, own.TwistTarget, own.TwistRate) = (walk.Twist, walk.Pitch, walk.TwistMode, walk.PitchTarget, walk.TwistTarget, walk.TwistRate);
+                    (own.TurnFrames, own.TurnLeft, own.Code, own.CodeValue, own.Posted, own.Command, own.Direction) = (walk.TurnFrames, walk.TurnLeft, walk.Code, walk.CodeValue, walk.Posted, walk.Command, walk.Direction);
+                    (own.LeapTile, own.Bound, own.Course) = (walk.LeapTile, walk.Bound, walk.Course);
+                }
+            }
+            finally { c.Mind = own; }
+        }
+    }
+
+
+}
