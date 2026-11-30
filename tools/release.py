@@ -12,6 +12,8 @@ import shutil
 import sys
 import subprocess
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -143,7 +145,7 @@ class DesktopRelease:
         self.preflight(managed=True)
         editor, _ = self.prepare()
         # Editor import creates UID metadata beside scripts. Keep those writes out of the immutable SDK.
-        with tempfile.TemporaryDirectory(prefix="vagrant-projection-", dir=self.cache) as temporary:
+        with tempfile.TemporaryDirectory(prefix="vagrant-projection-", dir=self.cache, ignore_cleanup_errors=True) as temporary:
             stage = Path(temporary)
             for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg",
                          "runtime", "gameplay", "scenes", "tests"):
@@ -161,14 +163,33 @@ class DesktopRelease:
                 self.run(editor, "--headless", "--path", stage, f"res://tests/{scene}.tscn",
                          "--", "--install-root=" + str(stage / "empty-installation"))
 
+    def fetch(self, url, destination=None):
+        """Fetch a URL, retrying a network that falters for a moment.
+
+        A build that fails because a connection broke once is not a build that
+        says anything about the game.
+        """
+        failure = None
+        for attempt in range(3):
+            try:
+                if destination is None:
+                    with urllib.request.urlopen(url) as response:
+                        return response.read()
+                urllib.request.urlretrieve(url, destination)
+                return destination
+            except (urllib.error.URLError, OSError) as error:
+                failure = error
+                time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"Download failed: {url}") from failure
+
     def download(self, filename):
         base = f"https://github.com/godotengine/godot/releases/download/{self.VERSION}-stable/"
-        sums = urllib.request.urlopen(base + "SHA512-SUMS.txt").read().decode()
+        sums = self.fetch(base + "SHA512-SUMS.txt").decode()
         expected = next(line.split()[0] for line in sums.splitlines() if line.endswith(filename))
         target = self.cache / filename
         if not target.exists():
             partial = target.with_suffix(target.suffix + ".download")
-            urllib.request.urlretrieve(base + filename, partial)
+            self.fetch(base + filename, partial)
             partial.replace(target)
         with target.open("rb") as source:
             if hashlib.file_digest(source, "sha512").hexdigest() != expected:
@@ -198,7 +219,7 @@ class DesktopRelease:
         if self.engine.exists():
             raise RuntimeError("Move the existing addon aside before replacing the vendored release.")
         release = {"schema": 1, "godot": self.VERSION, "targets": {}}
-        with tempfile.TemporaryDirectory(prefix="vagrant-vendor-", dir=self.cache) as temp:
+        with tempfile.TemporaryDirectory(prefix="vagrant-vendor-", dir=self.cache, ignore_cleanup_errors=True) as temp:
             stage = Path(temp)
             for archive_name in self.args.vendor_runtime:
                 archive = Path(archive_name).resolve()
@@ -412,7 +433,9 @@ class DesktopRelease:
         editor, api = self.prepare()
         output.mkdir(parents=True, exist_ok=True)
         # A whitelist prevents local discs, caches, test assets and unrelated engine content entering the exporter.
-        with tempfile.TemporaryDirectory(prefix="vagrant-export-", dir=self.cache) as temp:
+        # The editor may still hold the stage when the export ends, and a locked directory is not a
+        # failed build: the stage is a cache, and the next build makes another.
+        with tempfile.TemporaryDirectory(prefix="vagrant-export-", dir=self.cache, ignore_cleanup_errors=True) as temp:
             stage = Path(temp)
             for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg", "runtime", "gameplay", "scenes"):
                 source = self.root / name
@@ -586,7 +609,7 @@ class DesktopRelease:
                 with (executable / "Contents/Info.plist").open("rb") as info:
                     executable = executable / "Contents/MacOS" / plistlib.load(info)["CFBundleExecutable"]
             executable.chmod(executable.stat().st_mode | 0o111)
-            with tempfile.TemporaryDirectory(prefix="vagrant-no-disc-") as empty:
+            with tempfile.TemporaryDirectory(prefix="vagrant-no-disc-", ignore_cleanup_errors=True) as empty:
                 self.run(executable, "--headless", "--", "--verify-package", "--install-root=" + empty, cwd=output)
         archive = output.parent / f"ProjectVagrant-{version}-{self.args.target}.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
