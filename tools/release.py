@@ -143,7 +143,7 @@ class DesktopRelease:
         self.preflight(managed=True)
         editor, _ = self.prepare()
         # Editor import creates UID metadata beside scripts. Keep those writes out of the immutable SDK.
-        with tempfile.TemporaryDirectory(prefix="vagrant-projection-", dir=self.cache) as temporary:
+        with tempfile.TemporaryDirectory(prefix="vagrant-projection-", dir=self.cache, ignore_cleanup_errors=True) as temporary:
             stage = Path(temporary)
             for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg",
                          "runtime", "gameplay", "scenes", "tests"):
@@ -198,7 +198,7 @@ class DesktopRelease:
         if self.engine.exists():
             raise RuntimeError("Move the existing addon aside before replacing the vendored release.")
         release = {"schema": 1, "godot": self.VERSION, "targets": {}}
-        with tempfile.TemporaryDirectory(prefix="vagrant-vendor-", dir=self.cache) as temp:
+        with tempfile.TemporaryDirectory(prefix="vagrant-vendor-", dir=self.cache, ignore_cleanup_errors=True) as temp:
             stage = Path(temp)
             for archive_name in self.args.vendor_runtime:
                 archive = Path(archive_name).resolve()
@@ -412,7 +412,9 @@ class DesktopRelease:
         editor, api = self.prepare()
         output.mkdir(parents=True, exist_ok=True)
         # A whitelist prevents local discs, caches, test assets and unrelated engine content entering the exporter.
-        with tempfile.TemporaryDirectory(prefix="vagrant-export-", dir=self.cache) as temp:
+        # The editor may still hold the stage when the export ends, and a locked directory is not a
+        # failed build: the stage is a cache, and the next build makes another.
+        with tempfile.TemporaryDirectory(prefix="vagrant-export-", dir=self.cache, ignore_cleanup_errors=True) as temp:
             stage = Path(temp)
             for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg", "runtime", "gameplay", "scenes"):
                 source = self.root / name
@@ -586,7 +588,7 @@ class DesktopRelease:
                 with (executable / "Contents/Info.plist").open("rb") as info:
                     executable = executable / "Contents/MacOS" / plistlib.load(info)["CFBundleExecutable"]
             executable.chmod(executable.stat().st_mode | 0o111)
-            with tempfile.TemporaryDirectory(prefix="vagrant-no-disc-") as empty:
+            with tempfile.TemporaryDirectory(prefix="vagrant-no-disc-", ignore_cleanup_errors=True) as empty:
                 self.run(executable, "--headless", "--", "--verify-package", "--install-root=" + empty, cwd=output)
         archive = output.parent / f"ProjectVagrant-{version}-{self.args.target}.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
