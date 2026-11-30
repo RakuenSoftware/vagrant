@@ -162,7 +162,8 @@ into the application's own framework; that package therefore carries no managed
 assembly, and the audit checks the application's own data and the engine's
 library where the desktop players check their pinned DLLs.
 
-`.github/workflows/mobile.yml` builds the Android player on Ubuntu and the iOS
+`.github/workflows/players.yml` builds the desktop players on native hosted
+Linux, Windows and macOS runners, the Android player on Ubuntu and the iOS
 player on macOS. The iOS job signs the package when the repository variables
 `IOS_TEAM_ID` and `IOS_SIGNING_IDENTITY` are set and the
 `IOS_CERTIFICATE_P12_BASE64` secret holds the certificate; without them it
@@ -172,9 +173,8 @@ The Android job signs with the owner's keystore when the
 `ANDROID_KEYSTORE_USER` secrets are present, and otherwise exercises the build
 with a throwaway key that signs nothing that is distributed. A failed phone build
 reports what went wrong as an error annotation, so the reason for a failure is
-readable without the log. Each mobile
-preview is published under its own name, so it never competes with the desktop
-workflow for the version tag.
+readable without the log. Every platform is built for the same release, so one
+release carries the desktop players and the phone packages together.
 
 ## Build and CI
 
@@ -222,14 +222,15 @@ selected binary engine dependencies. Output defaults to `dist/<target>`;
 `--output` must name an empty directory. Debug and ExportRelease compiler
 warnings are errors; solution Release maps to ExportRelease.
 
-`.github/workflows/desktop.yml` builds and tests on native hosted Linux, Windows
+`.github/workflows/players.yml` builds and tests on native hosted Linux, Windows
 and macOS runners for PRs into main, pushes to main, manual runs and `v*` tags.
 Checkout is an ordinary non-recursive clone using its repository token. PR and
 manual runs upload game archives/checksums as CI artifacts. Every merge to main
 also publishes a preview named `v0.1.0-preview.main.<workflow run number>`, with
-its release tag pointing to the exact merged commit. These automatic previews
+its release tag pointing to the exact merged commit; the preview carries the
+three desktop players and the two phone packages. These automatic previews
 use a separate name from manually versioned `v*` releases, which remain supported.
-Publication requires all three native jobs and downloaded checksum checks to
+Publication requires all five platform jobs and downloaded checksum checks to
 pass. A failed platform prevents publication. A failed build reports what went
 wrong as an error annotation, so the reason for a failure is readable without
 the log. PR checks do not publish releases. Releases inherit
