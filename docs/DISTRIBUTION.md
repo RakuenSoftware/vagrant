@@ -170,7 +170,9 @@ builds the unsigned Xcode project instead, so the iOS build is always checked.
 The Android job signs with the owner's keystore when the
 `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and
 `ANDROID_KEYSTORE_USER` secrets are present, and otherwise exercises the build
-with a throwaway key that signs nothing that is distributed. Each mobile
+with a throwaway key that signs nothing that is distributed. A failed phone build
+reports what went wrong as an error annotation, so the reason for a failure is
+readable without the log. Each mobile
 preview is published under its own name, so it never competes with the desktop
 workflow for the version tag.
 
@@ -228,7 +230,9 @@ also publishes a preview named `v0.1.0-preview.main.<workflow run number>`, with
 its release tag pointing to the exact merged commit. These automatic previews
 use a separate name from manually versioned `v*` releases, which remain supported.
 Publication requires all three native jobs and downloaded checksum checks to
-pass. A failed platform prevents publication. PR checks do not publish releases. Releases inherit
+pass. A failed platform prevents publication. A failed build reports what went
+wrong as an error annotation, so the reason for a failure is readable without
+the log. PR checks do not publish releases. Releases inherit
 the repository visibility; this workflow does not make a private repository public.
 Automatic reviews remain enabled.
 
