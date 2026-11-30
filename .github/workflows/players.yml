@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-name: Mobile player packages
+name: Player packages
 
 on:
   pull_request:
@@ -15,18 +15,106 @@ on:
     tags: ['v*']
 
 concurrency:
-  group: mobile-${{ github.event.pull_request.number || github.sha }}
+  group: packages-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
-  # A phone preview carries its own name, so its archives and its release agree and
-  # neither competes with the desktop workflow for the version tag.
-  BUILD_VERSION: ${{ (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || inputs.version || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.ref == 'refs/heads/main' && format('v0.1.0-preview.mobile.main.{0}', github.run_number)) || github.ref_name }}
+  BUILD_VERSION: ${{ (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || inputs.version || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.ref == 'refs/heads/main' && format('v0.1.0-preview.main.{0}', github.run_number)) || github.ref_name }}
 
 jobs:
+  build_tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/release.py
+            /tests/release/
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check release preflight and source-ZIP provenance without exporting
+        run: python -m unittest discover -s tests/release -v
+  gameplay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /global.json
+            /Directory.Build.props
+            /gameplay/
+            /tests/gameplay/
+            /addons/wol_engine/platforms/*/portable/
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.403'
+      - name: Check gameplay with only the portable core and no Godot backend
+        run: dotnet run --project tests/gameplay/GameplayContracts.csproj -c Release
+  player:
+    needs: [gameplay, build_tools]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x64
+          - os: windows-2022
+            target: windows-x64
+          - os: macos-15
+            target: macos-universal
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.403'
+      - name: Install Linux desktop runtime dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon0 libxcursor1 libxinerama1 libxi6 libgl1
+      - name: Verify attached-rig projection with synthetic data
+        shell: bash
+        run: python tools/release.py "$TARGET" --verify-projection
+      - name: Build, audit and verify the player using binary engine dependencies
+        shell: bash
+        run: |
+          set -o pipefail
+          python tools/release.py "$TARGET" --version "$BUILD_VERSION" \
+            2>&1 | tee "$RUNNER_TEMP/player-build.log" || {
+              echo "::error title=$TARGET build failed::$(tail -n 25 "$RUNNER_TEMP/player-build.log" | tr '\n' ' ' | sed 's/%/%25/g')"
+              exit 1
+            }
+      - name: Upload player archives only
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectVagrant-${{ matrix.target }}
+          path: |
+            dist/ProjectVagrant-*.zip
+            dist/ProjectVagrant-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
   android:
     name: Android arm64
     runs-on: ubuntu-22.04
@@ -171,7 +259,7 @@ jobs:
           retention-days: 14
   release:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
-    needs: [android, ios]
+    needs: [player, android, ios]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -186,17 +274,15 @@ jobs:
       - name: Verify release archive checksums
         working-directory: release-dist
         run: sha256sum -c *.zip.sha256
-      - name: Publish the verified mobile preview release
+      - name: Publish the verified preview release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          # The desktop workflow owns the version tag itself, so the mobile preview carries its
-          # own name and never competes for it.
+          release_args=(--prerelease --title "Project Vagrant $BUILD_VERSION — unofficial runtime preview" --notes-file distribution/RELEASE-NOTES.txt)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            name="${BUILD_VERSION}-mobile"
+            release_args+=(--verify-tag)
           else
-            name="$BUILD_VERSION"
+            release_args+=(--target "$GITHUB_SHA")
           fi
-          release_args=(--prerelease --title "Project Vagrant $name — mobile preview" --notes-file distribution/RELEASE-NOTES.txt --target "$GITHUB_SHA")
-          gh release create "$name" release-dist/*.zip release-dist/*.zip.sha256 "${release_args[@]}"
+          gh release create "$BUILD_VERSION" release-dist/*.zip release-dist/*.zip.sha256 "${release_args[@]}"
