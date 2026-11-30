@@ -331,6 +331,24 @@ class MobileReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'native library'):
             self.release.audit(output)
 
+    def test_runtime_pack_is_found_in_the_sdk_packs_or_the_nuget_cache(self):
+        name = 'Microsoft.NETCore.App.Runtime.Mono.android-arm64'
+        version = '10.0.15'
+        cache = self.root / 'nuget'
+        sdk = self.root / 'dotnet'
+        with patch.dict(os.environ, {'NUGET_PACKAGES': str(cache)}, clear=True), \
+             patch.object(release_module.shutil, 'which', return_value=None):
+            self.assertEqual(self.release.package_directory(name, version), cache / name.lower() / version)
+            # A runtime pack that the installed workload carries lives in the SDK's own packs,
+            # where the restore finds it and never copies it into the cache.
+            pack = sdk / 'packs' / name / version
+            pack.mkdir(parents=True)
+            with patch.dict(os.environ, {'NUGET_PACKAGES': str(cache), 'DOTNET_ROOT': str(sdk)}, clear=True):
+                self.assertEqual(self.release.package_directory(name, version), pack)
+            cached = cache / name.lower() / version
+            cached.mkdir(parents=True)
+            self.assertEqual(self.release.package_directory(name, version), cached)
+
 
 if __name__ == '__main__':
     unittest.main()

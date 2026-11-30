@@ -53,6 +53,27 @@ class DesktopRelease:
         print("+", " ".join(map(str, command)), flush=True)
         subprocess.run(list(map(str, command)), cwd=cwd or self.root, check=True)
 
+    def package_directory(self, name, number):
+        """Where a package was unpacked: the NuGet cache, or the SDK's own packs.
+
+        A runtime pack that the installed workload carries lives in the SDK's packs folder,
+        where the restore finds it and never copies it into the NuGet cache.
+        """
+        nuget = Path(os.environ.get("NUGET_PACKAGES", Path.home() / ".nuget/packages"))
+        candidates = [nuget / name.lower() / number]
+        roots = []
+        if os.environ.get("DOTNET_ROOT"):
+            roots.append(Path(os.environ["DOTNET_ROOT"]))
+        dotnet = shutil.which("dotnet")
+        if dotnet:
+            roots.append(Path(dotnet).resolve().parent)
+        for root in roots:
+            candidates.append(root / "packs" / name / number)
+        for candidate in candidates:
+            if candidate.is_dir():
+                return candidate
+        return candidates[0]
+
     def preflight(self, *, managed=False, source=False):
         """Check build inputs before downloads, exports or output-directory creation."""
         errors = []
@@ -470,8 +491,12 @@ class DesktopRelease:
             self.run(*command)
             if self.args.target == "ios-arm64":
                 # The ahead-of-time compiler's own packages are the runtime the application carries.
-                assets = stage / "obj/project.assets.json"
-                self.aot_packages = json.loads(assets.read_text()).get("libraries", {}) if assets.is_file() else {}
+                # The SDK keeps its restore output beside the project it belongs to.
+                assets = [path for path in sorted(stage.rglob("project.assets.json"))
+                          if "ExportRelease" in path.parts]
+                if not assets:
+                    assets = sorted(stage.rglob("project.assets.json"))
+                self.aot_packages = json.loads(assets[0].read_text()).get("libraries", {}) if assets else {}
                 # The exporter builds the application with Xcode and leaves its project, its
                 # resources and the archive it made beside the package. Only the package is the
                 # release.
@@ -503,7 +528,6 @@ class DesktopRelease:
         shutil.copy2(self.engine / "licenses/WOL-THIRD-PARTY-NOTICES.txt", notices / "WOL-THIRD-PARTY-NOTICES.txt")
         shutil.copy2(self.engine / "licenses/PS1-SPU-LICENSE.txt", notices / "PS1-SPU-LICENSE.txt")
         # The self-contained .NET runtime is distributed under its own MIT/third-party notices.
-        nuget = Path(os.environ.get("NUGET_PACKAGES", Path.home() / ".nuget/packages"))
         runtime_notices = 0
         dependencies = {deps.name: deps.read_text() for deps in output.rglob("Vagrant.deps.json")}
         if self.args.target == "android-arm64":
@@ -517,16 +541,16 @@ class DesktopRelease:
             for dependency in json.loads(text).get("libraries", {}):
                 name, _, number = dependency.partition("/")
                 if "Microsoft.NETCore.App.Runtime." in name:
-                    packages.add((name.removeprefix("runtimepack.").lower(), number))
+                    packages.add((name.removeprefix("runtimepack."), number))
         if self.args.target == "ios-arm64":
             # The iOS player carries no managed assembly: its code is compiled ahead of time, and
             # the compiler that built it is the runtime the application carries.
             for library, entry in self.aot_packages.items():
                 name, _, number = library.partition("/")
                 if entry.get("type") == "package" and ("ILCompiler" in name or "NETCore.App.Runtime" in name):
-                    packages.add((name.lower(), number))
+                    packages.add((name.removeprefix("runtimepack."), number))
         for name, number in sorted(packages):
-            package = nuget / name / number
+            package = self.package_directory(name, number)
             carried = 0
             for filename in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"):
                 source = package / filename
