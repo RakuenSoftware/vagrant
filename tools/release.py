@@ -12,6 +12,8 @@ import shutil
 import sys
 import subprocess
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -161,14 +163,33 @@ class DesktopRelease:
                 self.run(editor, "--headless", "--path", stage, f"res://tests/{scene}.tscn",
                          "--", "--install-root=" + str(stage / "empty-installation"))
 
+    def fetch(self, url, destination=None):
+        """Fetch a URL, retrying a network that falters for a moment.
+
+        A build that fails because a connection broke once is not a build that
+        says anything about the game.
+        """
+        failure = None
+        for attempt in range(3):
+            try:
+                if destination is None:
+                    with urllib.request.urlopen(url) as response:
+                        return response.read()
+                urllib.request.urlretrieve(url, destination)
+                return destination
+            except (urllib.error.URLError, OSError) as error:
+                failure = error
+                time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"Download failed: {url}") from failure
+
     def download(self, filename):
         base = f"https://github.com/godotengine/godot/releases/download/{self.VERSION}-stable/"
-        sums = urllib.request.urlopen(base + "SHA512-SUMS.txt").read().decode()
+        sums = self.fetch(base + "SHA512-SUMS.txt").decode()
         expected = next(line.split()[0] for line in sums.splitlines() if line.endswith(filename))
         target = self.cache / filename
         if not target.exists():
             partial = target.with_suffix(target.suffix + ".download")
-            urllib.request.urlretrieve(base + filename, partial)
+            self.fetch(base + filename, partial)
             partial.replace(target)
         with target.open("rb") as source:
             if hashlib.file_digest(source, "sha512").hexdigest() != expected:
