@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using Godot;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Scenes.Field;
 
 namespace Wol.Games.Vagrant.Tests;

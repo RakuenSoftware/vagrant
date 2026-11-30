@@ -16,7 +16,7 @@ namespace Wol.Games.Vagrant.Runtime;
 /// chain to, characters with their animation sets, weapons, visual effects, overlays, the menus' data, and which
 /// bank each sound and music piece plays from. Everything is decoded once per session and kept.
 /// </summary>
-public sealed class FieldContent
+public sealed class FieldContent : Wol.Games.Vagrant.Battle.IBattlePlannerRules
 {
     /// <summary>The model-alias byte table in BATTLE.PRG (loaded at 0x80068800), one entry per model id.</summary>
     private const long ModelAliases = 0x800E8960;
@@ -677,6 +677,40 @@ public sealed class FieldContent
 
     /// <summary>The executable's inverse square root table (SLUS_010.40 0x80040D98, read by its normaliser 0x80041af4): entry <paramref name="index"/> is 4096 over the root of (index + 64) / 64, read as <see cref="SquareRoot"/> is.</summary>
     public int InverseSquareRoot(int index) => BitConverter.ToInt16(_executable, InverseRootTable + index * 2);
+
+    /// <summary>SLUS_010.40 0x80041b94: integer square root using the executable's root table; 0 for 0.</summary>
+    public int Root(long value)
+    {
+        int n = (int)value;
+        int zeros = n < 0 ? System.Numerics.BitOperations.LeadingZeroCount((uint)~n) : System.Numerics.BitOperations.LeadingZeroCount((uint)n);
+        if (zeros == 32) return 0;
+        int even = zeros & 0x1E, mantissa = even >= 24 ? n << (even - 24) : n >> (24 - even);
+        return (int)((uint)(SquareRoot(mantissa - 64) << ((31 - even) >> 1)) >> 12);
+    }
+
+    /// <summary>SLUS_010.40 ratan2 (0x8004137c): 0 along +z, 1024 along +x, in [-2048, 2048].</summary>
+    public int Angle(int dx, int dz)
+    {
+        if (dz == 0 && dx == 0) return 0;
+        int ax = Math.Abs(dz), ay = Math.Abs(dx);
+        int table = ax < ay ? 512 - Arctangent((ax << 9) / ay) : Arctangent((ay << 9) / ax);
+        if (dz < 0) table = 1024 - table;
+        table <<= 1;
+        return dx < 0 ? -table : table;
+    }
+
+    /// <summary>SLUS_010.40 0x80041abc: normalises a 16-bit vector to length 4096 using the inverse-root table.</summary>
+    public (int X, int Y, int Z) Normalise(int dx, int dy, int dz)
+    {
+        dx = (short)dx;
+        dy = (short)dy;
+        dz = (short)dz;
+        int length = dx * dx + dy * dy + dz * dz;
+        int zeros = length < 0 ? System.Numerics.BitOperations.LeadingZeroCount((uint)~length) : System.Numerics.BitOperations.LeadingZeroCount((uint)length);
+        int even = zeros & ~1, mantissa = even >= 24 ? length << (even - 24) : length >> (24 - even);
+        int inverse = InverseSquareRoot(mantissa - 64), shift = ((31 - even) >> 1) & 31;
+        return (dx * inverse >> shift, dy * inverse >> shift, dz * inverse >> shift);
+    }
 
     /// <summary>
     /// How one fighter stands to another as a battle begins (BATTLE.PRG 0x80069C0C, read by 0x800e7370): by its

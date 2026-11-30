@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Scenes.Field;
 
 namespace Wol.Games.Vagrant.Tests;
@@ -62,7 +63,7 @@ public partial class JumpContracts : Node
     }
 
     /// <summary>Her heights over the take-off floor, a frame at a time, until she is back on the ground.</summary>
-    private List<float> Jump(EventActor actor, Vector3 at, float? heading, Func<Vector3, float?>? floor = null, Func<int, int, int>? ceiling = null)
+    private List<float> Jump(EventActor actor, Vector3 at, float? heading, Func<System.Numerics.Vector3, float?>? floor = null, Func<int, int, int>? ceiling = null)
     {
         actor.Position = at;
         var body = new FieldPlayer(actor, floor ?? _view.FloorAt, _view.Stairs) { Ceiling = ceiling ?? _view.CeilingAt };

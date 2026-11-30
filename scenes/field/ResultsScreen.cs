@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using Godot;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Engine.Imaging;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -61,24 +63,18 @@ public sealed partial class ResultsScreen : RetailScreen
     private GDictionary _tables = new();
     private Texture2D? _labels;
     private Runtime.HudLettering? _lettering;
-    private readonly RandomNumberGenerator _random = new();
-
-    private int _score, _percent, _shownScore, _shownPercent, _rank, _reel;
-    private int _timer, _state, _stateTimer, _speed, _slide;
-    private int _selection;
-    /// <summary>Whether this is ENDING.PRG's copy (0x8006C214): over the rank's picture, without the bonus, any button closing it.</summary>
-    private bool _ending;
+    private readonly ResultsState _state = new();
 
     /// <summary>Plays one of the screen's resident sounds (MENUF.PRG's ids).</summary>
-    public Action<int>? Sound;
+    public Action<int>? Sound { get => _state.Sound; set => _state.Sound = value; }
     /// <summary>Stops one of them that is still playing.</summary>
-    public Action<int>? StopSound;
+    public Action<int>? StopSound { get => _state.StopSound; set => _state.StopSound = value; }
 
     /// <summary>Whether the screen is up.</summary>
-    public bool Showing { get; private set; }
+    public bool Showing => _state.Showing;
 
     /// <summary>The bonus the reel stopped on, once the screen has ended: its stat sprite (13 STR, 14 AGL, 15 INT, 16 HP, 17 MP) and amount.</summary>
-    public (int Stat, int Amount) Result { get; private set; }
+    public (int Stat, int Amount) Result => _state.Result;
 
     /// <summary>Takes RANK.DIS (loaded into video memory as MENUF loads it), MENUF's tables, and the HUD's labels and lettering for the prompt.</summary>
     public void Configure(byte[] rank, GDictionary? tables, Texture2D? labels, Runtime.HudLettering? lettering)
@@ -96,55 +92,53 @@ public sealed partial class ResultsScreen : RetailScreen
             LoadImage(832 + 64 * part, 256, BitConverter.ToUInt16(rank, image + 8), 255, rank, image + 12);
         }
         _tables = tables ?? new GDictionary();
+        _state.Configure(LoadTables(_tables));
         _labels = labels;
         _lettering = lettering;
         Visible = false;
     }
 
-    /// <summary>
-    /// The score MENUF reckons, capped at 999,999,999: <paramref name="kills"/> by enemy class and
-    /// <paramref name="attacks"/> by weapon kind times their points, <paramref name="maxChain"/> by its band,
-    /// <paramref name="clears"/> times a hundred thousand, and the streak and other scores.
-    /// </summary>
-    public long Reckon(int[] kills, int[] attacks, int maxChain, int clears, int timeTrials, long playMinutes, long streak, long other)
+    private static ResultsTables LoadTables(GDictionary tables)
     {
-        long score = 0;
-        var killPoints = _tables.GetValueOrDefault("kill_points", new GArray()).AsGodotArray();
-        var attackPoints = _tables.GetValueOrDefault("attack_points", new GArray()).AsGodotArray();
-        for (int i = 0; i < kills.Length && i < killPoints.Count; i++) score += (long)kills[i] * killPoints[i].AsInt32();
-        for (int i = 0; i < attacks.Length && i < attackPoints.Count; i++) score += (long)attacks[i] * attackPoints[i].AsInt32();
-        score += maxChain * maxChain switch { <= 5 => 10, <= 10 => 20, <= 15 => 40, <= 20 => 80, <= 25 => 160, <= 30 => 320, <= 50 => 640, _ => 1280 };
-        score += timeTrials * 20000L + clears * 100000L;
-        // A cleared game's play time multiplies all that (MENUF 0x80108ab0): under 300 doubles it, under 540 adds half,
-        // under 600 a quarter. The time is the game record's word at +0x90 (0x8005FF30), in minutes: ENDING marks a
-        // clear under 600 of it in the record's flags (0x801031FC), which only ten hours makes reachable.
-        if (clears > 0 && playMinutes < 600) score = playMinutes >= 540 ? score + score / 4 : playMinutes >= 300 ? score + score / 2 : score * 2;
-        score += streak + other;
-        return Math.Min(999999999L, score);
+        int[] Ints(string key)
+        {
+            var array = tables.GetValueOrDefault(key, new GArray()).AsGodotArray();
+            var result = new int[array.Count];
+            for (int i = 0; i < array.Count; i++) result[i] = array[i].AsInt32();
+            return result;
+        }
+        long[] Longs(string key)
+        {
+            var array = tables.GetValueOrDefault(key, new GArray()).AsGodotArray();
+            var result = new long[array.Count];
+            for (int i = 0; i < array.Count; i++) result[i] = array[i].AsInt64();
+            return result;
+        }
+        var rawReels = tables.GetValueOrDefault("reels", new GArray()).AsGodotArray();
+        var reels = new (int, int)[rawReels.Count][];
+        for (int r = 0; r < rawReels.Count; r++)
+        {
+            var reel = rawReels[r].AsGodotArray();
+            reels[r] = new (int, int)[reel.Count];
+            for (int i = 0; i < reel.Count; i++)
+            {
+                var stop = reel[i].AsGodotArray();
+                reels[r][i] = (stop[0].AsInt32(), stop[1].AsInt32());
+            }
+        }
+        return new ResultsTables(Ints("kill_points"), Ints("attack_points"), Ints("title_thresholds"), Longs("score_thresholds"), reels);
     }
 
-    /// <summary>The rank a score and a count of titles earn: the first whose title and score thresholds are met (MENUF; ENDING 0x8006DFD0).</summary>
-    public int Rank(long score, int titles)
-    {
-        var titleThresholds = _tables.GetValueOrDefault("title_thresholds", new GArray()).AsGodotArray();
-        var scoreThresholds = _tables.GetValueOrDefault("score_thresholds", new GArray()).AsGodotArray();
-        for (int i = 0; i < 16 && i < titleThresholds.Count && i < scoreThresholds.Count; i++)
-            if (titles >= titleThresholds[i].AsInt32() && score >= scoreThresholds[i].AsInt64()) return i;
-        return 15;
-    }
+    public long Reckon(int[] kills, int[] attacks, int maxChain, int clears, int timeTrials, long playMinutes, long streak, long other) =>
+        _state.Reckon(kills, attacks, maxChain, clears, timeTrials, playMinutes, streak, other);
+
+    public int Rank(long score, int titles) => _state.Rank(score, titles);
 
     /// <summary>Opens the screen on <paramref name="score"/>, the map's percentage and the rank's title count, with the reel Ashley's stats choose.</summary>
     public void Open(int score, int percent, int titles, int strength, int intelligence, int agility)
     {
-        _score = score;
-        _percent = percent;
-        _rank = Rank(score, titles);
-        _reel = intelligence >= strength && agility >= strength ? 0 : strength >= intelligence && agility >= intelligence ? 1 : 2;
-        _selection = (int)(_random.Randi() & 0xF0) | 8;
-        _timer = _state = _stateTimer = _speed = _slide = 0;
-        _shownScore = _shownPercent = 0;
-        Result = (0, 0);
-        Showing = Visible = true;
+        _state.Open(score, percent, titles, strength, intelligence, agility);
+        Visible = true;
         Compose();
     }
 
@@ -157,92 +151,21 @@ public sealed partial class ResultsScreen : RetailScreen
     {
         int block = 8 + ((BitConverter.ToInt32(picture, 4) & 8) != 0 ? BitConverter.ToInt32(picture, 8) : 0);
         LoadImage(0, 256, BitConverter.ToUInt16(picture, block + 8), BitConverter.ToUInt16(picture, block + 10), picture, block + 12);
-        _ending = true;
-        Open(score, percent, titles, 0, 0, 0);
+        _state.Open(score, percent, titles, 0, 0, 0, ending: true);
+        Visible = true;
+        Compose();
     }
 
     /// <summary>A frame of the screen; Circle is <paramref name="circle"/> (any button for the ending's). False once it has ended (see <see cref="Result"/>).</summary>
     public bool Step(bool circle)
     {
-        if (!Showing) return false;
-        switch (_state)
+        if (!_state.Step(circle))
         {
-            case 0 when _ending:
-                // The ending's (0x8006C214): its timer stops at 4096; a button closes it after this frame.
-                _timer = Math.Min(4096, _timer + 1);
-                Count();
-                Compose();
-                if (circle) { _state = 3; _stateTimer = 0; }
-                return true;
-            case 0:
-                if (circle && _timer < 273) { _timer = 272; _shownScore = _score; _shownPercent = _percent; circle = false; }
-                _timer++;
-                Count();
-                if (_timer >= 273) _selection = (_selection + _speed / 8) & 0xFF;
-                if (_timer > 288 && _speed < 48)
-                {
-                    _slide = ++_speed;
-                    // The reel's turning, a loop, from the eighth frame of its speeding up until it lands.
-                    if (_speed == 8) { Sound?.Invoke(0x74); Sound?.Invoke(0x75); }
-                }
-                if (_speed == 48 && (circle || _timer > 2072))
-                {
-                    if (circle) Sound?.Invoke(0x76);
-                    _state = 1;
-                }
-                break;
-            case 1:
-                _timer++;
-                _selection = (_selection + _speed / 8) & 0xFF;
-                if (_slide > 0) _slide--;
-                if (_speed > 8) _speed--;
-                else if ((_selection & 15) == 8)
-                {
-                    _state = 2;
-                    _stateTimer = 0;
-                    StopSound?.Invoke(0x74);
-                    StopSound?.Invoke(0x75);
-                    Sound?.Invoke(0x77);
-                    Sound?.Invoke(0x78);
-                }
-                break;
-            case 2:
-                _timer++;
-                if (circle || ++_stateTimer > 450) { _state = 3; _stateTimer = 0; }
-                break;
-            case 3:
-                if (++_stateTimer >= 8)
-                {
-                    var stop = Stop(_selection >> 4);
-                    Result = (stop[0].AsInt32(), stop[1].AsInt32());
-                    Showing = Visible = false;
-                    return false;
-                }
-                break;
+            Visible = false;
+            return false;
         }
         Compose();
         return true;
-    }
-
-
-    /// <summary>The score's and the percentage's counting up, and their sounds and the rank's (MENUF 0x80104DBC, 0x8010516C, 0x8010384C).</summary>
-    private void Count()
-    {
-        // The score counts up over its element's frames 32 to 64, the percentage over its own.
-        int scoreTime = _timer - 32, mapTime = _timer - 112;
-        _shownScore = scoreTime < 32 ? 0 : scoreTime < 64 ? Math.Min(_score, (_score >> 5) * (scoreTime - 32)) : _score;
-        // The count's ticking from its start, its close as it ends; the rank's chime as its words come in.
-        if (scoreTime == 32 || mapTime == 32) Sound?.Invoke(0x72);
-        if (scoreTime == 64 || mapTime == 64) Sound?.Invoke(0x73);
-        if (_timer == 208) { Sound?.Invoke(0x77); Sound?.Invoke(0x78); }
-        if (mapTime >= 64) _shownPercent = _percent;
-        else if (mapTime >= 32) _shownPercent = _percent >= 32 ? _percent * (mapTime - 32) / 32 : Math.Min(_percent, _shownPercent + 1);
-    }
-
-    private GArray Stop(int index)
-    {
-        var reels = _tables.GetValueOrDefault("reels", new GArray()).AsGodotArray();
-        return reels.Count > _reel ? reels[_reel].AsGodotArray()[index & 15].AsGodotArray() : new GArray { 13, 0 };
     }
 
     /// <summary>A sprite of MENUF's table (0x801091D8): its corner and size on its texture page, the page and its palette.</summary>
@@ -269,7 +192,7 @@ public sealed partial class ResultsScreen : RetailScreen
     {
         var s = Sprite(index);
         int u1 = (s.U + s.Width) & 255, v1 = (s.V + s.Height) & 255;
-        var corners = new Corner[]
+        var corners = new Ps1Corner[]
         {
             new(x, y, s.U, s.V, left.R, left.G, left.B), new(x + s.Width, y, u1, s.V, right.R, right.G, right.B),
             new(x, y + s.Height, s.U, v1, left.R, left.G, left.B), new(x + s.Width, y + s.Height, u1, v1, right.R, right.G, right.B),
@@ -316,7 +239,7 @@ public sealed partial class ResultsScreen : RetailScreen
             int width = Math.Min(12, s.Width - column);
             int near = Math.Clamp(edge - x, 0, 64), far = Math.Clamp(edge - (x + width), 0, 64);
             int u0 = (s.U + column) & 255, u1 = (s.U + column + width) & 255, v1 = (s.V + s.Height) & 255;
-            var corners = new Corner[]
+            var corners = new Ps1Corner[]
             {
                 new(x, y, u0, s.V, left.R * near >> 6, left.G * near >> 6, left.B * near >> 6),
                 new(x + width, y, u1, s.V, right.R * far >> 6, right.G * far >> 6, right.B * far >> 6),
@@ -332,7 +255,7 @@ public sealed partial class ResultsScreen : RetailScreen
     {
         var s = Sprite(index);
         int u1 = (s.U + s.Width) & 255, v0 = (s.V + row) & 255, v1 = (s.V + row + rows) & 255;
-        var corners = new Corner[]
+        var corners = new Ps1Corner[]
         {
             new(x, y, s.U, v0, shade, shade, shade), new(x + s.Width, y, u1, v0, shade, shade, shade),
             new(x, y + rows, s.U, v1, shade, shade, shade), new(x + s.Width, y + rows, u1, v1, shade, shade, shade),
@@ -368,9 +291,9 @@ public sealed partial class ResultsScreen : RetailScreen
     /// <summary>The frame's parts in the order MENUF builds them (0x8010384C); in the closing fade all at 8 less the frames gone.</summary>
     private void Compose()
     {
-        bool closing = _state == 3;
-        int Time(int start) => closing ? 8 - _stateTimer : Math.Clamp(_timer - start, 0, 64);
-        if (_ending)
+        bool closing = _state.Phase == 3;
+        int Time(int start) => closing ? 8 - _state.PhaseTimer : Math.Clamp(_state.Timer - start, 0, 64);
+        if (_state.Ending)
         {
             // The ending's draw environment (cleared to black, page 32, no dithering), and the rank's picture
             // (0x8006C3CC): five 64-wide quads of its 15-bit picture at (64 i, 256), lines 8 to 232, at twice t, behind
@@ -379,7 +302,7 @@ public sealed partial class ResultsScreen : RetailScreen
             int shade = Math.Clamp(Time(0), 0, 64) * 2;
             for (int i = 0; i < 5; i++)
             {
-                var corners = new Corner[] { new(i * 64, 8, 0, 0, shade, shade, shade), new(i * 64 + 64, 8, 64, 0, shade, shade, shade), new(i * 64, 232, 0, 224, shade, shade, shade), new(i * 64 + 64, 232, 64, 224, shade, shade, shade) };
+                var corners = new Ps1Corner[] { new(i * 64, 8, 0, 0, shade, shade, shade), new(i * 64 + 64, 8, 64, 0, shade, shade, shade), new(i * 64, 232, 0, 224, shade, shade, shade), new(i * 64 + 64, 232, 64, 224, shade, shade, shade) };
                 int page = (i + 16) | 0x180;
                 if (shade > 0) Order(1, () => Polygon(corners, page, 0, false, false));
             }
@@ -402,7 +325,7 @@ public sealed partial class ResultsScreen : RetailScreen
         {
             int x = 160 - ((Width(Score) + Width(Colon) + 2 * Width(Comma) + Width(Points) + 116) >> 1), edge = 160 + 8 * t, pair = closing ? ScoreFade : ScoreWipe;
             void Part(int index, int px, int py) { if (closing) Fade(index, px, py, pair, t); else Wipe(index, px, py, pair, edge); }
-            string digits = Math.Clamp(closing ? _score : _shownScore, 0, 999999999).ToString("D9");
+            string digits = Math.Clamp(closing ? _state.Score : _state.ShownScore, 0, 999999999).ToString("D9");
             Part(Score, x, 80);
             x += Width(Score);
             Part(Colon, x, 87);
@@ -422,7 +345,7 @@ public sealed partial class ResultsScreen : RetailScreen
         {
             int x = 160 - ((Width(Map) + Width(Colon) + Width(Percent) + 38) >> 1), edge = 160 + 8 * t, pair = closing ? MapFade : MapWipe;
             void Part(int index, int px, int py) { if (closing) Fade(index, px, py, pair, t); else Wipe(index, px, py, pair, edge); }
-            string percent = Math.Clamp(closing ? _percent : _shownPercent, 0, 999).ToString("D3");
+            string percent = Math.Clamp(closing ? _state.Percent : _state.ShownPercent, 0, 999).ToString("D3");
             Part(Map, x, 102);
             x += Width(Map);
             Part(Colon, x, 109);
@@ -435,9 +358,9 @@ public sealed partial class ResultsScreen : RetailScreen
         Fade(RankTitle, 160 - (Width(RankTitle) >> 1), 138, RankShade, Time(192));
         var ranks = _tables.GetValueOrDefault("ranks", new GArray()).AsGodotArray();
         t = Time(208);
-        if (t > 0 && _rank < ranks.Count)
+        if (t > 0 && _state.RankIndex < ranks.Count)
         {
-            var words = ranks[_rank].AsGodotArray();
+            var words = ranks[_state.RankIndex].AsGodotArray();
             int width = 0;
             foreach (var word in words) width += Width(word.AsInt32());
             int x = 160 - width / 2;
@@ -449,7 +372,7 @@ public sealed partial class ResultsScreen : RetailScreen
         }
 
         // BONUS and its reel (0x801060A8); the ending's has none.
-        t = _ending ? 0 : Time(272);
+        t = _state.Ending ? 0 : Time(272);
         if (t > 0)
         {
             int x = 130 - ((Width(Bonus) + Width(Colon) + Width(14) + Width(Plus) + 14) >> 1);
@@ -458,31 +381,31 @@ public sealed partial class ResultsScreen : RetailScreen
             Fade(Colon, x, 190, BonusShade, t);
             x += 2 + Width(Colon);
             // The window: the draw area put back after the stops (built first, drawn last), and the reel's own (built last, drawn first).
-            int open = _speed >> 3;
+            int open = _state.Speed >> 3;
             Order(0, () => DrawArea(0, 0, FrameWidth, FrameHeight));
-            if (_state < 2 && !closing)
+            if (_state.Phase < 2 && !closing)
             {
-                int y = 198 + (_selection & 15);
+                int y = 198 + (_state.Selection & 15);
                 for (int k = 0; k < 3; k++, y -= 16)
                 {
-                    var stop = Stop((_selection >> 4) + k - 1);
-                    int stat = stop[0].AsInt32(), at = x;
+                    var (stat, amount) = _state.Stop((_state.Selection >> 4) + k - 1);
+                    int at = x;
                     Lines(stat, at, y - 1);
                     at += Width(stat);
                     Lines(Plus, at, y + 4);
                     at += Width(Plus);
-                    foreach (char digit in stop[1].AsInt32().ToString()) { Lines(digit - '0', at, y - 1); at += 12; }
+                    foreach (char digit in amount.ToString()) { Lines(digit - '0', at, y - 1); at += 12; }
                 }
             }
             else
             {
-                var stop = Stop(_selection >> 4);
-                int stat = stop[0].AsInt32(), at = x;
+                var (stat, amount) = _state.Stop(_state.Selection >> 4);
+                int at = x;
                 Landed(stat, at, 189, t);
                 at += Width(stat);
                 Landed(Plus, at, 194, t);
                 at += Width(Plus);
-                foreach (char digit in stop[1].AsInt32().ToString()) { Landed(digit - '0', at, 189, t); at += 12; }
+                foreach (char digit in amount.ToString()) { Landed(digit - '0', at, 189, t); at += 12; }
             }
             Order(0, () => DrawArea(0, 190 - open, FrameWidth, open * 2 + 16));
         }
@@ -492,12 +415,12 @@ public sealed partial class ResultsScreen : RetailScreen
     public override void _Draw()
     {
         // The prompt, built last and so under every other part: PRESS BUTTON in the HUD lettering, sliding in from the right, the Circle button bobbing beside it.
-        if (_labels != null && _lettering != null && _slide > 0 && _state != 3)
+        if (_labels != null && _lettering != null && _state.Slide > 0 && _state.Phase != 3)
         {
             var (unit, offset) = FieldView.Pin(Size, 1);
             DrawSetTransform(offset);
-            float x = 214 + 288 - 6 * Math.Min(_slide, 48);
-            int frame = _timer & 15;
+            float x = 214 + 288 - 6 * Math.Min(_state.Slide, 48);
+            int frame = _state.Timer & 15;
             float bob = frame < 9 ? 193 + frame / 2 : 199 - frame / 4;
             DrawTextureRectRegion(_labels, new Rect2(new Vector2(x, bob - 2) * unit, new Vector2(16, 16) * unit), new Rect2(32, 130, 16, 16), Color.Color8(0xF0, 0x90, 0xB0));
             _lettering!.Draw(this, _tables.GetValueOrDefault("press", "PRESS").AsString(), new Vector2(x + 18, 187), unit, Prompt);

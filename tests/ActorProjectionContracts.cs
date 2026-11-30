@@ -8,6 +8,8 @@ namespace Wol.Games.Vagrant.Tests;
 /// <summary>Synthetic attached rigs must keep their own skeleton when projected near the eye; no game data.</summary>
 public partial class ActorProjectionContracts : Node
 {
+    private static System.Numerics.Vector3 Numerics(Vector3 value) => new(value.X, value.Y, value.Z);
+
     public override void _Ready()
     {
         Node3D? root = null;
@@ -115,7 +117,7 @@ public partial class ActorProjectionContracts : Node
             swordBones.SetBoneRest(2,new Transform3D(Basis.Identity,new Vector3(50,0,0))); swordBones.ResetBonePoses();
             var mounted = new EventActor("1",0,field.Actors["1"]) {Scene=field,Parent=new EventActor("0",0,field.Actors["0"]) {Scene=field},Visible=true};
             var offset = new Vector3(-100,0,0);
-            if(field.Present(default,new ActorGlide("1",EventActor.RetailSpace*offset,true,0) {FrameRate=30},_=>{})!=Error.Ok)
+            if(field.Present(default,new ActorGlide("1",Numerics(EventActor.RetailSpace*offset),true,0) {FrameRate=30},_=>{})!=Error.Ok)
                 throw new InvalidOperationException("Cannot place the synthetic sword with a relative glide.");
             mounted.Apply();
             var grip=swordBones.GlobalTransform*swordBones.GetBoneGlobalPose(1).Origin;
@@ -125,7 +127,7 @@ public partial class ActorProjectionContracts : Node
                 throw new InvalidOperationException("The scripted offset did not embed the tip with the grip at the raised hand.");
             if(mounted.Position.DistanceTo(offset)>.0001f || field.Actors["1"].Position.DistanceTo(EventActor.RetailSpace*offset)>.0001f)
                 throw new InvalidOperationException("Drawing an attachment overwrote its logical glide position.");
-            if(field.Present(default,new ActorGlide("1",EventActor.RetailSpace*new Vector3(0,0,128),true,8) {FrameRate=30},_=>{})!=Error.Ok)
+            if(field.Present(default,new ActorGlide("1",Numerics(EventActor.RetailSpace*new Vector3(0,0,128)),true,8) {FrameRate=30},_=>{})!=Error.Ok)
                 throw new InvalidOperationException("Cannot start the attached sword's timed glide.");
             field.AdvancePresentation(); mounted.Apply();
             if(mounted.Position.Z<=0 || mounted.Position.Z>=128) throw new InvalidOperationException("The attached glide did not advance over time.");

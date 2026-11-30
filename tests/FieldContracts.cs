@@ -4,6 +4,7 @@ using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using Godot;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Title;
 using Wol.Games.Vagrant.Runtime;
 using Wol.Games.Vagrant.Scenes.Field;
@@ -4396,7 +4397,8 @@ public partial class FieldContracts : Node
             if (!_view.Controlled || _view.Player == null) { Finish("control did not pass to the player after the prologue"); return; }
             if (CheckCombatRules() is { Length: > 0 } rules) { Finish(rules); return; }
             _start = _view.Player.Position;
-            _startEye = _view.Gameplay.Eye;
+            var eye = _view.Gameplay.Eye;
+            _startEye = new Vector3(eye.X, eye.Y, eye.Z);
             Input.ActionPress("ps_up");
         }
         if (_capture.Length != 0 && DisplayServer.GetName() != "headless" && elapsed % 20 == 0) Capture($"control_{elapsed:d3}");
@@ -4412,7 +4414,8 @@ public partial class FieldContracts : Node
                 GD.Print($"FIELD: Ashley's idle, walk and run last {string.Join(", ", new[] { 1, 13, 19 }.Select(n => clips.HasAnimation($"base_{n}") ? $"{clips.GetAnimation($"base_{n}").Length:f2} s" : "-"))}");
             GD.Print($"FIELD: control from {_start} moved {moved} (yaw {_view.Gameplay.Yaw}), eye {_startEye} -> {_view.Gameplay.Eye}");
             if (new Vector3(moved.X, 0, moved.Z).Length() < 64 || moved.Normalized().Dot(away) < 0.5f) { Finish("Ashley did not run where the stick pointed"); return; }
-            if ((_view.Gameplay.Eye - _startEye).Length() < 32) { Finish("the gameplay camera did not follow Ashley"); return; }
+            var nowEye = _view.Gameplay.Eye;
+            if ((new Vector3(nowEye.X, nowEye.Y, nowEye.Z) - _startEye).Length() < 32) { Finish("the gameplay camera did not follow Ashley"); return; }
             _startEye = new Vector3(_view.Gameplay.Yaw, 0, 0);
             Input.ActionPress("ps_l1");
         }
@@ -4569,7 +4572,7 @@ public partial class FieldContracts : Node
                     if (fighter.Hostile && !fighter.Dead)
                     {
                         ashley.Position = fighter.Actor.Position + new Vector3(160, 0, 160);
-                        _view.Gameplay.Place(ashley.Position);
+                        _view.Gameplay.Place(new System.Numerics.Vector3(ashley.Position.X, ashley.Position.Y, ashley.Position.Z));
                         break;
                     }
             var topics = _view.Content.Has("manual") ? _view.Content.Data("manual")["topics"].AsGodotArray() : new Godot.Collections.Array();
@@ -4814,7 +4817,7 @@ public partial class FieldContracts : Node
                             var spot = new Vector3((tx + dx) * 128 + 64, 0, (tz + dz) * 128 + 64);
                             if (_view.FloorAt(spot) is not { } beside || beside != floor) continue;
                             stander.Position = spot with { Y = beside };
-                            _view.Gameplay.Place(stander.Position);
+                            _view.Gameplay.Place(new System.Numerics.Vector3(stander.Position.X, stander.Position.Y, stander.Position.Z));
                             break;
                         }
                         break;
@@ -5706,14 +5709,14 @@ public partial class FieldContracts : Node
         GD.Print($"FIELD: OPTIONS offers \"{Entry(4)}\" ({Entry(5).Replace("\n", " ")}) and \"{Entry(6)}\", {Entry(30)} or {Entry(32)}");
         // How an entry shows (0x80085a34): the first of mode fields 0 to 8 that is set, the status showing (bits 16
         // and 17) last; nothing at all is a miss.
-        var shown = new (System.Action<FieldBattle.Outcome> Set, int Kind)[]
+        var shown = new (System.Action<Wol.Games.Vagrant.Battle.BattleOutcome> Set, int Kind)[]
         {
             (o => { o.MpMode = 2; o.ClassMode = 1; }, 5), (o => o.ClassMode = 1, 0), (o => o.ClassMode = 2, 5), (o => { o.RiskMode = 3; o.HpMode = 1; }, 0),
             (o => o.BladeDpMode = 2, 6), (o => o.Set = 0x20, 6), (_ => { }, 4),
         };
         foreach (var (set, kind) in shown)
         {
-            var entry = new FieldBattle.Outcome { Who = _view.Battle!.Ashley! };
+            var entry = new Wol.Games.Vagrant.Battle.BattleOutcome { Who = _view.Battle!.Ashley! };
             set(entry);
             entry.Showing();
             if (entry.Kind != kind) return $"an entry showed as {entry.Kind}, not {kind}";
@@ -5821,7 +5824,7 @@ public partial class FieldContracts : Node
             var start = record["start"].AsGodotArray();
             var top = new Vector3(start[0].AsSingle() + (footprint[0].AsSingle() + footprint[1].AsSingle()) / 2, start[1].AsSingle() + footprint[2].AsSingle(), start[2].AsSingle() + (footprint[4].AsSingle() + footprint[5].AsSingle()) / 2);
             ashley.Position = top;
-            _view.Gameplay.Place(top);
+            _view.Gameplay.Place(new System.Numerics.Vector3(top.X, top.Y, top.Z));
             _liftFrom = top;
             _liftAt = _frame;
             GD.Print($"FIELD: Ashley boards the lift of group {record["group"]} at {top}");
@@ -5932,7 +5935,7 @@ public partial class FieldContracts : Node
         }
         // A blow wears the weapon and gains it PP; Repair restores the DP for a hundredth of it in PP.
         var worn = new Godot.Collections.Dictionary { ["id"] = 3, ["category"] = 2, ["dp"] = 2000, ["max_dp"] = 2000, ["pp"] = 0, ["max_pp"] = 1000 };
-        var gear = FieldBattle.Gear.From(worn);
+        var gear = FieldBattle.GearFrom(worn);
         gear.Wear(700);
         gear.Gain(70);
         if (worn["dp"].AsInt32() != 1300 || worn["pp"].AsInt32() != 70) return $"wear left DP {worn["dp"]} and PP {worn["pp"]}";
@@ -6562,7 +6565,7 @@ public partial class FieldContracts : Node
             m.TurnTo = 2048;
             m.TurnRate = 128;
             m.BodyTurn = false;
-            m.Command = FieldBattle.Body.Turn;
+            m.Command = Wol.Games.Vagrant.Battle.EnemyBodyCommand.Turn;
             battle.Post(enemy);
             Frame();
             yaws.Add((int)MathF.Round(actor.Facing) & 0xFFF);

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using Godot;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -59,26 +60,6 @@ public sealed partial class FieldEffect : Node3D
         public int Bone = -1;
     }
 
-    private sealed class Particle
-    {
-        public Vector3 Position, Velocity, Force, Acceleration, Homing;
-        public int Mass = 4096, GravityScale = 4096, HomingStrength, Lifetime = -1, Age, Scale = 4, Flags, Anchor = -1;
-        public int Program, Table, Pc, TimeLeft, Frame, Death, Every;
-        /// <summary>Its layer mode: the firing event's depth, else its sprite program's frame's layer (0x800D6E44).</summary>
-        public int Depth, Layer;
-        public bool Stopped;
-        public int[] Colours = new int[3];
-        /// <summary>Where its colour curves start (emitter byte 0xC7; BATTLE.PRG keeps it at the particle's +0x77 and steps it each tick, wrapping at 256).</summary>
-        public int ColourPhase;
-    }
-
-    private sealed class Track
-    {
-        public int Type, Cursor, Firing = -1, Fired;
-        public List<int[]> Events = new();
-        public bool Done => Cursor >= Events.Count && Firing < 0;
-    }
-
     private sealed class Instance
     {
         public int Pc, Frame, Children;
@@ -86,10 +67,10 @@ public sealed partial class FieldEffect : Node3D
         public Instance? Parent;
         public bool Root, Ended;
         public Entity Source = null!, Secondary = null!, Target = null!;
-        public List<Track>? Timeline;
+        public List<EffectTrack>? Timeline;
         public int TimelineFrame, ChildAt;
         public bool Paused;
-        public readonly List<Particle> Particles = new();
+        public readonly List<EffectParticle> Particles = new();
         public readonly Anchor[] Anchors = new Anchor[16];
         public readonly List<(int Delay, Entity Target, int Timeline)> Pending = new();
         public readonly List<Renderer> Renderers = new();
@@ -140,8 +121,6 @@ public sealed partial class FieldEffect : Node3D
     /// </summary>
     public int Mode;
 
-    private static readonly int[] ModeEmitters = { 0, 43, 44, 45 };
-
     /// <summary>
     /// The depth (retail units) the GTE's divide stops at: half the projection distance after the view's scale. A sprite
     /// corner nearer than it is placed on the screen as if it stood there, as the character renderer's are (see
@@ -175,18 +154,10 @@ public sealed partial class FieldEffect : Node3D
     }
     private readonly Func<(Vector3 Eye, Vector3 Target, float Projection)>? _camera;
     private (Vector3 Eye, Vector3 Target, float Projection) _home;
-    private (Vector3 Eye, Vector3 Target) _moveFrom, _moveTo;
-    private (Vector3 Eye, Vector3 Target)? _view;
-    private int _moveTick, _moveLength;
-    private bool _moveHome;
+    private readonly EffectCameraMove _cameraMove = new();
 
-    /// <summary>
-    /// The camera an effect's move has set (track 12 actions 13 and 14; BATTLE.PRG 0x800D2560, 0x800D1B80): its eye and
-    /// look-at, and the projection distance the effect started under, which the move's record keeps (its +56, set
-    /// by 0x8007CCF0). Retail's camera stays where a move leaves it; here the effect holds it until a move back
-    /// (14) has run or the effect ends. Null while no move has run.
-    /// </summary>
-    public (Vector3 Eye, Vector3 Target, float Projection)? View => _view is { } view && !Finished ? (view.Eye, view.Target, _home.Projection) : null;
+    public (Vector3 Eye, Vector3 Target, float Projection)? View =>
+        _cameraMove.Current is { } view && !Finished ? (ToGodot(view.Eye), ToGodot(view.Target), _home.Projection) : null;
 
     /// <summary>
     /// Starts the pad's vibration (track 5; SLUS_010.40 0x800433B4 on any free channel, id 1): an envelope of block 11
@@ -229,14 +200,12 @@ public sealed partial class FieldEffect : Node3D
     /// The camera shake now (0x800d206c, each channel its wave times its envelope and gain over 256): across, up and
     /// toward the target in map units, and a roll in 4096ths of a turn.
     /// </summary>
-    public Vector4 Shake { get; private set; }
-
-    private sealed class ShakeChannel
+    public Vector4 Shake
     {
-        public bool On, SpeedCurve, JitterCurve;
-        public int Envelope, Gain, Speed, Jitter, Time, Phase;
+        get { var s = _shake.Current; return new(s.X, s.Y, s.Z, s.W); }
     }
-    private readonly ShakeChannel[] _shake = { new(), new(), new(), new() };
+
+    private readonly EffectShake _shake = new();
     private readonly List<int[]> _envelopes = new();
     private readonly List<byte[]> _rumbles = new();
     /// <summary>Whom the effect's colour shifts changed, restored should it end before its own events restore them.</summary>
@@ -344,7 +313,7 @@ public sealed partial class FieldEffect : Node3D
     public void Clear()
     {
         _instances.Clear();
-        Shake = Vector4.Zero;
+        _shake.Reset();
         Scene?.DrawTriangles(_key, ReadOnlySpan<Wol.Engine.World.FieldTriangle>.Empty, FieldView.EffectLayer);
         if (!Armed) Finish();
     }
@@ -356,9 +325,9 @@ public sealed partial class FieldEffect : Node3D
         return values;
     }
 
-    private int Curve(int id, int t) => id <= 0 || id > _curves.Count || _curves[id - 1].Length == 0 ? 0 : _curves[id - 1][((t % _curves[id - 1].Length) + _curves[id - 1].Length) % _curves[id - 1].Length];
+    private int Curve(int id, int t) => EffectCurves.Sample(_curves, id, t);
 
-    private static int Lerp(int start, int end, int value) => start + ((end - start) * value >> 7);
+    private static int Lerp(int start, int end, int value) => EffectCurves.Lerp(start, end, value);
 
     /// <summary>One 30 Hz tick: every live instance runs until it yields.</summary>
     public void Tick()
@@ -392,71 +361,46 @@ public sealed partial class FieldEffect : Node3D
     private void Finish()
     {
         Finished = true;
-        Shake = Vector4.Zero;
+        _shake.Reset();
         Scene?.DrawTriangles(_key, ReadOnlySpan<Wol.Engine.World.FieldTriangle>.Empty, FieldView.EffectLayer);
         foreach (var actor in _shifted) ColourShift?.Invoke(actor, 8, Vector3.Zero, 0);
         _shifted.Clear();
     }
 
-    private void Run(Instance instance)
+    private readonly struct ScriptHost(FieldEffect owner, Instance instance) : IEffectScriptHost
     {
-        int Byte(int at) => at < _script.Length ? _script[at] : 3;
-        int Word(int at) => Byte(at) | Byte(at + 1) << 8;
-        for (int steps = 0; steps < 256; steps++)
+        public int Mode { get => owner.Mode; set => owner.Mode = value; }
+        public int ParticleCount => instance.Particles.Count;
+        public int RendererCount => instance.Renderers.Count;
+        public bool TimelineDone => instance.Timeline == null || instance.Timeline.TrueForAll(t => t.Done);
+        public int PendingCount => instance.Pending.Count;
+        public void SpawnSibling(int pc) => owner._instances.Add(new Instance { Pc = pc, Source = instance.Source, Secondary = instance.Secondary, Target = instance.Target });
+        public void LoadTimeline(int index) => owner.LoadTimeline(instance, index);
+        public void ClearTimeline() => instance.Timeline = null;
+        public void RunTimeline(int childAt) { instance.ChildAt = childAt; owner.RunTimeline(instance); }
+        public void InitAnchors() => owner.InitAnchors(instance);
+        public void UpdateAnchors() => owner.UpdateAnchors(instance);
+        public void TickRenderers() => owner.TickRenderers(instance);
+        public void FireEmitter(int emitter) => owner.Fire(instance, emitter, 0, null, 0);
+        public void TickParticles() => owner.TickParticles(instance);
+        public void UpdateForces()
         {
-            int pc = instance.Pc, op = Byte(pc);
-            switch (op)
-            {
-                case 0: instance.Pc = Word(pc + 1); return;
-                case 1: instance.Pc = Word(pc + 1); continue;
-                case 2:
-                    _instances.Add(new Instance { Pc = Word(pc + 1), Source = instance.Source, Secondary = instance.Secondary, Target = instance.Target });
-                    instance.Pc += 3; continue;
-                case 3: instance.Ended = true; return;
-                case 4: instance.Pc += 2; continue;
-                case 5: instance.Pc += 6; continue;
-                case 6: instance.Pc = instance.Renderers.Count == 0 ? Word(pc + 1) : pc + 3; continue;
-                case 7: LoadTimeline(instance, Byte(pc + 1)); instance.Pc = 0xB7; continue;
-                case 8: instance.Pc = Mode == 0 ? Word(pc + 1) : pc + 3; continue;
-                case 15: if (Mode < 4) instance.Vars[3] = ModeEmitters[Mode]; instance.Pc += 1; continue;
-                case 35: Released?.Invoke(); instance.Pc += 1; continue;
-                case 36: Mode = 0; instance.Pc += 1; continue;
-                case 11: TickRenderers(instance); instance.Pc += 1; continue;
-                case 13: case 40: case 46: case 48: instance.Pc += 1; continue;
-                case 12: UpdateAnchors(instance); instance.Pc += 1; continue;
-                case 14: InitAnchors(instance); instance.Pc += 1; continue;
-                case 16: instance.Vars[Byte(pc + 1) & 3] = Byte(pc + 2); instance.Pc += 4; continue;
-                case 17: instance.Pc = instance.Vars[Byte(pc + 1) & 3] == Word(pc + 2) ? Word(pc + 4) : pc + 6; continue;
-                case 22: instance.Pc = instance.Particles.Count == Byte(pc + 1) ? Word(pc + 2) : pc + 4; continue;
-                case 32: Fire(instance, instance.Vars[Byte(pc + 1) & 3], 0, null, 0); instance.Pc += 2; continue;
-                case 33: TickParticles(instance); instance.Pc += 1; continue;
-                case 34:
-                    _gravityNow = new Vector3(Lerp(_gravity[0], _gravity[1], _curveTable[Math.Min(32, _gravityCurve)]), Lerp(_gravity[2], _gravity[3], _curveTable[Math.Min(32, _gravityCurve)]), Lerp(_gravity[4], _gravity[5], _curveTable[Math.Min(32, _gravityCurve)]));
-                    _dragNow = Lerp(_drag[0], _drag[1], _curveTable[Math.Min(32, _dragCurve)]);
-                    instance.Pc += 1; continue;
-                case 41:
-                {
-                    int timeline = instance.Vars[Byte(pc + 1) & 3];
-                    if (instance.Root && timeline < 4 && _remap[timeline] != 0) timeline = _remap[timeline] - 1;
-                    LoadTimeline(instance, timeline);
-                    instance.Pc += 2; continue;
-                }
-                case 42: instance.ChildAt = Word(pc + 1); RunTimeline(instance); instance.Pc += 3; continue;
-                case 43: instance.Pc = instance.Timeline == null || instance.Timeline.TrueForAll(t => t.Done) && instance.Pending.Count == 0 ? Word(pc + 1) : pc + 3; continue;
-                case 44: instance.Timeline = null; instance.Pc += 1; continue;
-                case 45:
-                {
-                    int packed = Byte(pc + 1) | Byte(pc + 2) << 8 | Byte(pc + 3) << 16, emitter = packed & 0x3F;
-                    if (emitter < _emitters.Count) { _emitters[emitter][0xC4] = (packed >> 6) & 0x3F; _emitters[emitter][0xC5] = (packed >> 12) & 0x3F; _emitters[emitter][0xC6] = (packed >> 18) & 0x3F; }
-                    instance.Pc += 4; continue;
-                }
-                case 47:
-                    if (instance.Parent != null) instance.Parent.Children = Math.Max(0, instance.Parent.Children - 1);
-                    instance.Pc += 1; continue;
-                default: instance.Ended = true; return;
-            }
+            owner._gravityNow = new Vector3(
+                Lerp(owner._gravity[0], owner._gravity[1], owner._curveTable[Math.Min(32, owner._gravityCurve)]),
+                Lerp(owner._gravity[2], owner._gravity[3], owner._curveTable[Math.Min(32, owner._gravityCurve)]),
+                Lerp(owner._gravity[4], owner._gravity[5], owner._curveTable[Math.Min(32, owner._gravityCurve)]));
+            owner._dragNow = Lerp(owner._drag[0], owner._drag[1], owner._curveTable[Math.Min(32, owner._dragCurve)]);
         }
+        public void SetEmitterAnchors(int emitter, int a, int b, int c)
+        {
+            if (emitter < owner._emitters.Count) { owner._emitters[emitter][0xC4] = a; owner._emitters[emitter][0xC5] = b; owner._emitters[emitter][0xC6] = c; }
+        }
+        public void OnReleased() => owner.Released?.Invoke();
+        public void DecrementParentChildren() { if (instance.Parent != null) instance.Parent.Children = Math.Max(0, instance.Parent.Children - 1); }
     }
+
+    private void Run(Instance instance) =>
+        EffectScriptVm.Run(_script, ref instance.Pc, ref instance.Ended, instance.Vars, instance.Root, _remap, new ScriptHost(this, instance));
 
     private void LoadTimeline(Instance instance, int index)
     {
@@ -467,7 +411,7 @@ public sealed partial class FieldEffect : Node3D
         foreach (var value in _timelines[index].AsGodotArray())
         {
             var record = value.AsGodotDictionary();
-            var track = new Track { Type = record["type"].AsInt32() };
+            var track = new EffectTrack { Type = record["type"].AsInt32() };
             foreach (var e in record["events"].AsGodotArray()) track.Events.Add(Ints(e.AsGodotArray()));
             instance.Timeline.Add(track);
         }
@@ -533,23 +477,8 @@ public sealed partial class FieldEffect : Node3D
                 }
                 if (track.Type == 13)
                 {
-                    // Camera shake (0x800D1EF0): on each channel the mask names, an envelope, a gain, and a phase
-                    // speed and jitter, each either a value or a curve read at the shake's age.
                     uint word = (uint)(e[4] | e[5] << 8 | e[6] << 16 | e[7] << 24);
-                    for (int c = 0; c < 4; c++)
-                    {
-                        if (((word >> c) & 1) == 0) continue;
-                        var channel = _shake[c];
-                        channel.On = true;
-                        channel.Envelope = (int)(word >> 4) & 0x1F;
-                        channel.Gain = (int)(word >> 9) & 0x7F;
-                        channel.SpeedCurve = ((word >> 16) & 1) != 0;
-                        channel.Speed = (int)(word >> 17) & 0x7F;
-                        channel.JitterCurve = ((word >> 24) & 1) != 0;
-                        channel.Jitter = (int)(word >> 25) & 0x7F;
-                        channel.Time = 0;
-                        channel.Phase = JitterOf(channel);
-                    }
+                    _shake.Trigger(word, _curves, n => _random.RandiRange(0, n - 1));
                 }
                 if (track.Type == 2)
                 {
@@ -621,24 +550,14 @@ public sealed partial class FieldEffect : Node3D
                     if (action == 8 && instance.Source.Actor != null) Released?.Invoke();
                     // 10 draws the second entity's carried weapon flat at the grey e[2] (0 gives it back its light).
                     if (action == 10) WeaponGlow?.Invoke(instance.Secondary.Actor, e[2]);
-                    // 11 plays one of the second entity's own sounds: n + 4 below 4, else one of 4 to 6 not the last.
                     if (action == 11 && ActorSound != null)
-                    {
-                        int sound = e[2] < 4 ? e[2] + 4 : 4 + _random.RandiRange(0, 2);
-                        if (e[2] >= 4 && sound == _lastActorSound) sound = 4 + (sound - 4 + 1 + _random.RandiRange(0, 1)) % 3;
-                        _lastActorSound = sound;
-                        ActorSound(instance.Secondary.Actor, sound);
-                    }
-                    // 13 (0x800D66FC) moves the camera's look-at to anchor e[2]'s point over e[3] ticks (0 is 1), the
-                    // eye staying; 14 (0x800D67C4) moves it back to where it stood as the effect was requested.
+                        ActorSound(instance.Secondary.Actor, EffectScriptVm.PickActorSound(e[2], ref _lastActorSound, n => _random.RandiRange(0, n - 1)));
                     if (action is 13 or 14 && _camera != null)
                     {
-                        var live = _view ?? (_camera().Eye, _camera().Target);
-                        _moveFrom = (Whole(live.Eye), Whole(live.Target));
-                        _moveTo = action == 13 ? (_moveFrom.Eye, Whole(AnchorAt(instance, e[2]))) : (Whole(_home.Eye), Whole(_home.Target));
-                        _moveLength = Math.Max(1, e[3]);
-                        _moveTick = 0;
-                        _moveHome = action == 14;
+                        var live = _cameraMove.Current is { } cur ? (ToGodot(cur.Eye), ToGodot(cur.Target)) : (_camera().Eye, _camera().Target);
+                        var toEye = action == 13 ? live.Item1 : _home.Eye;
+                        var toTarget = action == 13 ? AnchorAt(instance, e[2]) : _home.Target;
+                        _cameraMove.Start(ToNumerics(live.Item1), ToNumerics(live.Item2), ToNumerics(toEye), ToNumerics(toTarget), e[3], action == 14);
                     }
                 }
             }
@@ -657,81 +576,19 @@ public sealed partial class FieldEffect : Node3D
         if (!instance.Paused) instance.TimelineFrame++;
     }
 
-    private int JitterOf(ShakeChannel channel)
-    {
-        int jitter = channel.JitterCurve ? Curve(channel.Jitter, channel.Time) : channel.Jitter;
-        return jitter == 0 ? 0 : _random.RandiRange(0, jitter - 1);
-    }
-
-    /// <summary>An envelope at a time: straight between its points' values, -1 after its end.</summary>
-    private int Envelope(int index, int time)
-    {
-        if (index >= _envelopes.Count) return 0;
-        var points = _envelopes[index];
-        int at = 0;
-        while (at + 1 < points.Length && points[at] != 0 && time - points[at] >= 0) { time -= points[at]; at += 2; }
-        if (at + 1 >= points.Length) return -1;
-        if (points[at] != 0) return at + 3 < points.Length ? (points[at + 3] - points[at + 1]) * time / points[at] + points[at + 1] : points[at + 1];
-        return time == 0 ? points[at + 1] : -1;
-    }
-
-    /// <summary>
-    /// The shake's step (0x800D206C): each channel on reads its envelope at its age (a byte); past its end the channel
-    /// goes off and keeps its last value until no channel is on, when all are cleared. Its value is the executable's
-    /// sine of its phase (a byte, 32 a step) times the envelope and the gain over 256, in 4096ths of a map unit across,
-    /// up and toward the target, or over 2^20 a roll in 4096ths of a turn; its phase then steps by its speed and
-    /// jitter, each a value or a curve read at its age.
-    /// </summary>
-    private void StepShake()
-    {
-        for (int c = 0; c < 4; c++)
-        {
-            var channel = _shake[c];
-            if (!channel.On) continue;
-            int v = Envelope(channel.Envelope, channel.Time);
-            if (v < 0) { channel.On = false; continue; }
-            int product = Content.Sin((channel.Phase & 0xFF) << 5) * v * channel.Gain;
-            _shakeValues[c] = c == 3 ? product >> 20 : product >> 8;
-            channel.Phase = (channel.Phase + (channel.SpeedCurve ? Curve(channel.Speed, channel.Time) : channel.Speed) + JitterOf(channel)) & 0xFF;
-            channel.Time = (channel.Time + 1) & 0xFF;
-        }
-        if (!Array.Exists(_shake, channel => channel.On)) Array.Clear(_shakeValues);
-        var shake = new Vector4(_shakeValues[0] / 4096f, _shakeValues[1] / 4096f, _shakeValues[2] / 4096f, _shakeValues[3]);
-        Shake = shake;
-        MostShake = Math.Max(MostShake, Math.Max(Math.Abs(shake.X), Math.Abs(shake.Y)));
-    }
+    private void StepShake() => _shake.Step(_envelopes, _curves, Content.Sin, n => _random.RandiRange(0, n - 1));
 
     /// <summary>The largest shake across or up so far, for tests.</summary>
-    public float MostShake { get; private set; }
-
-    private readonly int[] _shakeValues = new int[4];
+    public float MostShake => _shake.MostShake;
 
     /// <summary>
     /// A camera move's step (0x800D2560, mode 2: 0x800D236C): the eye and look-at, each in whole map units, eased from
     /// the move's start to its end by 4096 less the cosine of the tick over the move's length as a half turn (8192 the
     /// whole way), one tick more than its length; then the move is over and the camera stays.
     /// </summary>
-    private void StepCamera()
-    {
-        if (_moveLength == 0) return;
-        int w = 4096 - Content.Cos((_moveTick << 11) / _moveLength);
-        _view = (Ease(_moveFrom.Eye, _moveTo.Eye, w), Ease(_moveFrom.Target, _moveTo.Target, w));
-        if (++_moveTick <= _moveLength) return;
-        _moveTick = _moveLength = 0;
-        // Back where it stood, the camera is the game's again.
-        if (_moveHome) _view = null;
-    }
+    private void StepCamera() => _cameraMove.Step(Content.Cos);
 
-    /// <summary>Retail's lerp of whole units by a weight over 8192, rounded toward zero (0x800D1678).</summary>
-    private static int Ease(int from, int to, int w) => from + (to - from) * w / 8192;
-
-    private static Vector3 Ease(Vector3 from, Vector3 to, int w) =>
-        new(Ease((int)from.X, (int)to.X, w), Ease((int)from.Y, (int)to.Y, w), Ease((int)from.Z, (int)to.Z, w));
-
-    /// <summary>A point in whole map units, as retail's 20.12 camera words shifted down (0x800D236C).</summary>
-    private static Vector3 Whole(Vector3 point) => new(Mathf.Floor(point.X), Mathf.Floor(point.Y), Mathf.Floor(point.Z));
-
-    private static uint Word(int[] e) => (uint)(e[0] | e[1] << 8 | e[2] << 16 | e[3] << 24);
+    private static uint Word(int[] e) => EffectScriptVm.PackWord(e);
 
     /// <summary>
     /// Anchors (block 10): each a frame on an entity (bits 1 and 3 to 4: the fixed actor, the instance's secondary or
@@ -818,80 +675,21 @@ public sealed partial class FieldEffect : Node3D
     /// </summary>
     private void Shape(Anchor anchor, int packed, int shape)
     {
-        Vector3 start = Truncated(anchor.Reversed ? anchor.To : anchor.From), end = Truncated(anchor.Reversed ? anchor.From : anchor.To);
-        var span = end - start;
-        int distance = (int)Math.Sqrt((double)span.X * span.X + (double)span.Y * span.Y + (double)span.Z * span.Z);
-        int along1 = (short)((((shape >> 8) & 15) - 8) * distance / 8), along2 = (short)((distance & 0xFFFF) + (((shape >> 12) & 15) - 8) * distance / 8);
-        int radius1 = (packed >> 3) & 0x1E0, radius2 = radius1, radiusJitter = (packed >> 12) << 5;
-        if ((packed & 0xF000) != 0) { radius1 += Rand() % radiusJitter; radius2 += Rand() % radiusJitter; }
-        int angle1 = (shape & 15) << 8, angle2 = angle1, angleJitter = (shape << 4) & 0xF00;
-        if ((shape & 0xF0) != 0) { angle1 += Rand() % angleJitter; angle2 += Rand() % angleJitter; }
-        var z = span.LengthSquared() > 0 ? span.Normalized() : Vector3.Zero;
-        var x = z.Cross(new Vector3(0, -1, 0));
-        x = x.LengthSquared() > 0 ? x.Normalized() : Vector3.Zero;
-        var y = x.Cross(z);
-        y = y.LengthSquared() > 0 ? y.Normalized() : Vector3.Zero;
-        Vector3 Placed(int angle, int radius, int along)
-        {
-            int across = (short)(Content.Cos(angle) * radius >> 12), up = (short)(Content.Sin(angle) * radius >> 12);
-            var point = start + x * across + y * up + z * along;
-            return new Vector3(Mathf.Floor(point.X), Mathf.Floor(point.Y), Mathf.Floor(point.Z));
-        }
-        anchor.Control1 = Placed(angle1, radius1, along1);
-        anchor.Control2 = Placed(angle2, radius2, along2);
+        var (c1, c2) = EffectCurves.BuildSplineControls(
+            ToNumerics(anchor.From), ToNumerics(anchor.To), anchor.Reversed, packed, shape,
+            Content.Cos, Content.Sin, Rand);
+        anchor.Control1 = ToGodot(c1);
+        anchor.Control2 = ToGodot(c2);
     }
 
     /// <summary>The executable's rand (0x80026EC4): 0 to 32767.</summary>
     private int Rand() => _random.RandiRange(0, 32767);
 
-    private static Vector3 Truncated(Vector3 point) => new((int)point.X, (int)point.Y, (int)point.Z);
-
-    /// <summary>
-    /// Where an anchor's path stands at its tick (0x800D0548), in whole map units. A line (0x800D01E4) eases from start
-    /// to end by a weight over 8192: the tick over the length (0), 4096 less the cosine of the tick over the length as
-    /// a half turn (1), or the anchor's curve (its byte 5 plus 1) at the tick times 64 (2). A spline (0x800D037C) runs
-    /// a cubic through start, the two control points and end at -4096, 0, 4096 and 8192 (0x800D1390), its parameter
-    /// three times the tick over the length less 4096 (0), 2048 less one and a half times the cosine (1), or the
-    /// curve times 96 less 4096 (2). No path on the disc uses mode 3, which leaves retail's weight unset.
-    /// </summary>
-    private Vector3 PathPoint(Anchor anchor)
-    {
-        Vector3 start = Truncated(anchor.Reversed ? anchor.To : anchor.From), end = Truncated(anchor.Reversed ? anchor.From : anchor.To);
-        if (anchor.Spline)
-        {
-            int u = anchor.Ease switch
-            {
-                1 => -Content.Cos((anchor.Tick << 11) / anchor.Limit) * 3 / 2 + 2048,
-                2 => Curve(anchor.Curve + 1, anchor.Tick) * 96 - 4096,
-                _ => (3 * anchor.Tick << 12) / anchor.Limit - 4096,
-            };
-            return new Vector3(Cubic((int)start.X, (int)anchor.Control1.X, (int)anchor.Control2.X, (int)end.X, u),
-                Cubic((int)start.Y, (int)anchor.Control1.Y, (int)anchor.Control2.Y, (int)end.Y, u),
-                Cubic((int)start.Z, (int)anchor.Control1.Z, (int)anchor.Control2.Z, (int)end.Z, u));
-        }
-        int w = anchor.Ease switch
-        {
-            1 => 4096 - Content.Cos((anchor.Tick << 11) / anchor.Limit),
-            2 => Curve(anchor.Curve + 1, anchor.Tick) << 6,
-            3 => 0,
-            _ => (anchor.Tick << 13) / anchor.Limit,
-        };
-        return Ease(start, end, w);
-    }
-
-    /// <summary>The cubic through four points at -4096, 0, 4096 and 8192 (0x800D1390), in retail's 32-bit integer steps.</summary>
-    private static int Cubic(int p0, int p1, int p2, int p3, int u)
-    {
-        unchecked
-        {
-            int t3 = -u, t2 = u - 4096, t1 = u + 4096, t0 = u - 8192;
-            int w0 = ((((t3 * t2) >> 12) * t0 >> 12) * 2730) >> 14;
-            int w1 = ((t1 * t2) >> 12) * t0 >> 13;
-            int w2 = ((t1 * t3) >> 12) * t0 >> 13;
-            int w3 = ((((t1 * u) >> 12) * t2 >> 12) * 2730) >> 14;
-            return (short)p0 * w0 + (short)p1 * w1 + (short)p2 * w2 + (short)p3 * w3 >> 12;
-        }
-    }
+    private Vector3 PathPoint(Anchor anchor) =>
+        ToGodot(EffectCurves.EvaluatePath(
+            ToNumerics(anchor.From), ToNumerics(anchor.To), anchor.Reversed, anchor.Spline,
+            anchor.Ease, anchor.Curve, anchor.Tick, anchor.Limit,
+            ToNumerics(anchor.Control1), ToNumerics(anchor.Control2), _curves, Content.Cos));
 
     private void UpdateAnchors(Instance instance)
     {
@@ -919,7 +717,10 @@ public sealed partial class FieldEffect : Node3D
     /// gravity scale, lifetime, program, frames and colours; its ranges are read through the curves sampled at the
     /// firing's emission count.
     /// </summary>
-    private void Fire(Instance instance, int index, int scale, Particle? parent, int counter, int depth = 0)
+    private static System.Numerics.Vector3 ToNumerics(Vector3 v) => new(v.X, v.Y, v.Z);
+    private static Vector3 ToGodot(System.Numerics.Vector3 v) => new(v.X, v.Y, v.Z);
+
+    private void Fire(Instance instance, int index, int scale, EffectParticle? parent, int counter, int depth = 0)
     {
         if (index < 0 || index >= _emitters.Count) return;
         for (int c = 1; c <= 32; c++) _curveTable[c] = Curve(c, counter);
@@ -947,7 +748,7 @@ public sealed partial class FieldEffect : Node3D
             1 => instance.Target.Position(),
             2 => AnchorAt(instance, e[0xC8]),
             // A parent kept relative to its anchor (a local emitter's) stands at that anchor plus its position.
-            4 => parent != null ? (parent.Anchor >= 0 ? AnchorFrame(instance, parent.Anchor) * (parent.Position / 4096f) : parent.Position / 4096f) : instance.Source.Position(),
+            4 => parent != null ? (parent.Anchor >= 0 ? AnchorFrame(instance, parent.Anchor) * (ToGodot(parent.Position) / 4096f) : ToGodot(parent.Position) / 4096f) : instance.Source.Position(),
             _ => Vector3.Zero,
         };
         bool local = (flags & (1 << 17)) != 0;
@@ -975,10 +776,10 @@ public sealed partial class FieldEffect : Node3D
                 if (aim.LengthSquared() > 0) direction = Rotate(aim.Normalized(), turn - angles);
             }
             float speed = Between(0xA4, 4) * 32;
-            var particle = new Particle
+            var particle = new EffectParticle
             {
-                Position = at * 4096, Velocity = direction * speed, Force = Random3(0x4C, 5), Acceleration = Random3(0x64, 6),
-                Homing = Triple(0x7C, 7) + Random3Symmetric(Triple(0x88, 8)), HomingStrength = Between(0xAC, 9),
+                Position = ToNumerics(at * 4096), Velocity = ToNumerics(direction * speed), Force = ToNumerics(Random3(0x4C, 5)), Acceleration = ToNumerics(Random3(0x64, 6)),
+                Homing = ToNumerics(Triple(0x7C, 7) + Random3Symmetric(Triple(0x88, 8))), HomingStrength = Between(0xAC, 9),
                 Mass = Math.Max(1, Between(0x94, 10)), GravityScale = Between(0x9C, 11), Lifetime = Between(0xB4, 12),
                 Program = e[0], Table = e[1], Death = e[2], Every = e[3], Flags = flags,
                 // The scale (4 is the record's size): the firing event's, else the emitter's own (flags 26 to 31),
@@ -997,49 +798,12 @@ public sealed partial class FieldEffect : Node3D
 
     /// <summary>Angles 4096 a turn, applied x, then y, then z.</summary>
     /// <summary>Turns a vector by angles (4096 a turn) as the GTE's RotMatrix builds them (0x80041200): Rx·Ry·Rz.</summary>
-    private static Vector3 Rotate(Vector3 v, Vector3 angles)
-    {
-        float Unit(float a) => a * Mathf.Tau / 4096f;
-        return new Basis(Vector3.Right, Unit(angles.X)) * (new Basis(Vector3.Up, Unit(angles.Y)) * (new Basis(Vector3.Back, Unit(angles.Z)) * v));
-    }
+    private static Vector3 Rotate(Vector3 v, Vector3 angles) => ToGodot(EffectCurves.Rotate(ToNumerics(v), ToNumerics(angles)));
 
     /// <summary>The spawn shapes (flags bits 3 to 5): an ellipsoid, a box, a cone along +y, a cylinder, a disc, a square, a polygon.</summary>
-    private Vector3 Shape(int shape, Vector3 extent, float inner, bool surface, int sides, int points)
-    {
-        float Radius() => surface ? 1 : Rand(inner, 1);
-        switch (shape)
-        {
-            case 0:
-            {
-                var d = new Vector3(_random.Randfn(), _random.Randfn(), _random.Randfn());
-                d = d.LengthSquared() > 0 ? d.Normalized() : Vector3.Up;
-                return d * extent * Radius();
-            }
-            case 1:
-            {
-                var p = new Vector3(Rand(-1, 1), Rand(-1, 1), Rand(-1, 1));
-                if (surface) { int axis = _random.RandiRange(0, 2); p[axis] = _random.Randf() < 0.5f ? -1 : 1; }
-                return p * extent;
-            }
-            case 2:
-            {
-                float y = Mathf.Sqrt(_random.Randf()), angle = _random.Randf() * Mathf.Tau, r = y * Radius();
-                return new Vector3(Mathf.Cos(angle) * r * extent.X, y * extent.Y, Mathf.Sin(angle) * r * extent.Z);
-            }
-            case 3:
-            {
-                float angle = _random.Randf() * Mathf.Tau, r = Radius();
-                return new Vector3(Mathf.Cos(angle) * r * extent.X, _random.Randf() * extent.Y, Mathf.Sin(angle) * r * extent.Z);
-            }
-            case 5:
-                return new Vector3(Rand(-extent.X, extent.X), 0, Rand(-extent.Z, extent.Z));
-            default:
-            {
-                float angle = shape == 6 && sides > 0 ? _random.RandiRange(0, sides - 1) * Mathf.Tau / sides : _random.Randf() * Mathf.Tau, r = Radius();
-                return new Vector3(Mathf.Cos(angle) * r * extent.X, 0, Mathf.Sin(angle) * r * extent.Z);
-            }
-        }
-    }
+    private Vector3 Shape(int shape, Vector3 extent, float inner, bool surface, int sides, int points) =>
+        ToGodot(EffectCurves.SampleSpawnShape(shape, ToNumerics(extent), inner, surface, sides,
+            _random.Randf, () => _random.Randfn(), _random.RandiRange));
 
     /// <summary>
     /// The particle tick (0x800D4C18): physics (velocity damped by drag over mass, plus force and gravity; force grows
@@ -1047,18 +811,11 @@ public sealed partial class FieldEffect : Node3D
     /// </summary>
     private void TickParticles(Instance instance)
     {
+        var gravity = ToNumerics(_gravityNow);
         foreach (var p in instance.Particles.ToArray())
         {
-            float mass = p.Mass;
-            p.Velocity = (p.Velocity * (mass - _dragNow) + p.Force * 4096) / mass + _gravityNow * p.GravityScale / 4096f;
-            p.Position += p.Velocity;
-            p.Force += p.Acceleration;
-            if (p.HomingStrength != 0)
-            {
-                var toward = p.Homing * 4096 - p.Position;
-                if (toward.LengthSquared() > 0) p.Force += toward.Normalized() * p.HomingStrength;
-            }
-            StepProgram(p);
+            p.StepPhysics(gravity, _dragNow);
+            p.StepProgram(_programs);
             p.Age++;
             if (p.Every > 0) Fire(instance, p.Every - 1, 0, p, p.Age);
             bool dies = p.Lifetime == -1 ? p.Stopped : --p.Lifetime <= 0;
@@ -1066,23 +823,6 @@ public sealed partial class FieldEffect : Node3D
             if (p.Death > 0) Fire(instance, p.Death - 1, 0, p, 0);
             instance.Particles.Remove(p);
         }
-    }
-
-    private void StepProgram(Particle p)
-    {
-        if (p.Program >= _programs.Length) { p.Stopped = true; return; }
-        var words = _programs[p.Program];
-        if (p.TimeLeft <= 0 && !p.Stopped)
-            for (int guard = 0; guard < 64 && p.Pc < words.Length; guard++)
-            {
-                uint word = words[p.Pc];
-                int command = (int)(word >> 28);
-                if (command == 0) { p.Frame = (int)(word & 0xFFFF); p.TimeLeft = (int)(word >> 16) & 0xFF; p.Layer = (int)(word >> 24) & 0x3F; p.Pc++; break; }
-                if (command == 2) { p.Pc = 0; continue; }
-                if (command == 3) { p.Stopped = true; break; }
-                p.Pc++;
-            }
-        p.TimeLeft -= 2;
     }
 
     /// <summary>A triangle to draw: its texture (0 the atlas, else a VRAM page), blend, corners, texture coordinates and colours.</summary>
@@ -1172,18 +912,20 @@ public sealed partial class FieldEffect : Node3D
                 var table = _frames[p.Table];
                 if (p.Frame >= table.Length) continue;
                 int parts = table[p.Frame][0], first = table[p.Frame][1];
-                var retail = p.Anchor >= 0 ? AnchorFrame(instance, p.Anchor) * (p.Position / 4096f) : p.Position / 4096f;
+                var pos = ToGodot(p.Position);
+                var vel = ToGodot(p.Velocity);
+                var retail = p.Anchor >= 0 ? AnchorFrame(instance, p.Anchor) * (pos / 4096f) : pos / 4096f;
                 var centre = EventActor.RetailSpace * retail;
                 var colour = new Color(Channel(p, 0), Channel(p, 1), Channel(p, 2));
                 float size = p.Scale / 4f * unit;
                 // Flag 16 turns the sprite on screen to follow its motion (toward where it will be 128 ticks on).
                 Vector3 across = right, down = -up;
-                if ((p.Flags & (1 << 16)) != 0 && p.Velocity.LengthSquared() > 0)
+                if ((p.Flags & (1 << 16)) != 0 && vel.LengthSquared() > 0)
                 {
                     // Use the same limited GTE projection as the drawn corners. Godot's unprojection divides
                     // by zero when a sprite or its projected motion passes through the camera plane.
                     float least = Math.Max(NearLimit, front / unit);
-                    var ahead = EventActor.GteProjection(eye * (EventActor.RetailSpace * (retail + p.Velocity / 4096f * 128)) / unit, Math.Max(1, Projection), least, front / unit).Screen
+                    var ahead = EventActor.GteProjection(eye * (EventActor.RetailSpace * (retail + vel / 4096f * 128)) / unit, Math.Max(1, Projection), least, front / unit).Screen
                         - EventActor.GteProjection(eye * centre / unit, Math.Max(1, Projection), least, front / unit).Screen;
                     if (ahead.LengthSquared() > 0)
                     {
@@ -1252,7 +994,7 @@ public sealed partial class FieldEffect : Node3D
     /// from the emitter's byte 0xC7 and stepping each tick as a byte, the value doubled less one, 128 a whole; no curve
     /// is a whole.
     /// </summary>
-    private float Channel(Particle p, int channel)
+    private float Channel(EffectParticle p, int channel)
     {
         int curve = p.Colours[channel];
         if (curve == 0) return 1;

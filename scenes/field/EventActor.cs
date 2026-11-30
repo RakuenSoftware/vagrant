@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using Godot;
+using Wol.Engine.Imaging;
+using Wol.Games.Vagrant.Field;
 
 namespace Wol.Games.Vagrant.Scenes.Field;
 
@@ -9,8 +11,13 @@ namespace Wol.Games.Vagrant.Scenes.Field;
 /// teleport, walk, glide and turn motions with their retail speed rules, animation by bank and number, and attachment
 /// to another actor's bone. It steps on the 30 Hz event clock and writes its node's transform for the field view.
 /// </summary>
-public sealed class EventActor
+public sealed class EventActor : IFieldActorBody
 {
+    System.Numerics.Vector3 IFieldActorBody.Position
+    {
+        get { var p = Position; return new(p.X, p.Y, p.Z); }
+        set => Position = new(value.X, value.Y, value.Z);
+    }
     /// <summary>Waiting bits, as the retail actor wait tests them: walking a route, moving, turning, scaling, animation not finished.</summary>
     public const int Routing = 0x01, Moving = 0x08, Turning = 0x10, Scaling = 0x20, Animating = 0x80;
     /// <summary>Default walk speed (frames per 128 units) and turn speed (frames per full turn) when a script leaves them unset.</summary>
@@ -144,15 +151,13 @@ public sealed class EventActor
     /// </summary>
     public static (Vector2 Screen, Vector3 Drawn) GteProjection(Vector3 local, float projection, float least, float nearest)
     {
-        float depth = -local.Z, divisor = Math.Max(depth, least);
-        var screen = new Vector2(Math.Clamp(projection * local.X * 9 / 8 / divisor, -1024 - 160, 1023 - 160), Math.Clamp(projection * -local.Y / divisor, -1024 - 112, 1023 - 112));
-        float shown = Math.Max(depth, nearest);
-        return (screen, new Vector3(screen.X * 8 / 9 / projection * shown, -screen.Y / projection * shown, -shown));
+        var (screen, drawn) = Ps1GteProjection.Project(new(local.X, local.Y, local.Z), projection, least, nearest);
+        return (new Vector2(screen.X, screen.Y), new Vector3(drawn.X, drawn.Y, drawn.Z));
     }
 
     /// <summary>Whether retail's GPU drops a triangle with these screen corners: one more than 1023 pixels across or 511 down.</summary>
     public static bool GpuDrops(Vector2 a, Vector2 b, Vector2 c) =>
-        Math.Max(a.X, Math.Max(b.X, c.X)) - Math.Min(a.X, Math.Min(b.X, c.X)) > 1023 || Math.Max(a.Y, Math.Max(b.Y, c.Y)) - Math.Min(a.Y, Math.Min(b.Y, c.Y)) > 511;
+        Ps1GteProjection.GpuDrops(new(a.X, a.Y), new(b.X, b.Y), new(c.X, c.Y));
 
     /// <summary>
     /// Draws the rig as the PSX would where the camera stands close to it (BATTLE.PRG's character renderer through the
@@ -446,7 +451,8 @@ public sealed class EventActor
         float perUnit = (speed < 0 ? DefaultMoveSpeed : speed) * Installation.MapConversion.UnitsPerMetre / 128f, perTurn = turnSpeed < 0 ? DefaultTurnSpeed : turnSpeed;
         // Retail tests the bytes as given: both 0 is the teleport, a default (0xff) is not.
         if (speed == 0 && turnSpeed == 0) perUnit = perTurn = 0;
-        Command(new Wol.Engine.World.ActorWalkTo(Id, RetailSpace * target, false, heading >= 0 ? Installation.EventConversion.Heading(heading) : null, perUnit, perTurn));
+        var point = RetailSpace * target;
+        Command(new Wol.Engine.World.ActorWalkTo(Id, new(point.X, point.Y, point.Z), false, heading >= 0 ? Installation.EventConversion.Heading(heading) : null, perUnit, perTurn));
     }
 
 
@@ -462,7 +468,8 @@ public sealed class EventActor
     public void Glide(Vector3 target, int speed)
     {
         if (Scene == null || !Scene.Actors.ContainsKey(Id)) { Position = target; return; }
-        Command(new Wol.Engine.World.ActorGlide(Id, RetailSpace * target, false, (speed < 0 ? DefaultMoveSpeed : speed) * Installation.MapConversion.UnitsPerMetre / 128f));
+        var point = RetailSpace * target;
+        Command(new Wol.Engine.World.ActorGlide(Id, new(point.X, point.Y, point.Z), false, (speed < 0 ? DefaultMoveSpeed : speed) * Installation.MapConversion.UnitsPerMetre / 128f));
     }
 
     /// <summary>Turns to a heading the shorter way, evenly over a number of event frames (as the player turns, 12).</summary>
@@ -480,12 +487,12 @@ public sealed class EventActor
     public void Rotate(Vector3 angles, bool relative, int speed)
     {
         float unit = Mathf.Tau / 4096;
-        Command(new Wol.Engine.World.ActorReshape(Id, new Vector3(angles.X * unit, -angles.Y * unit, -angles.Z * unit), relative, Math.Max(0, speed), null, 0));
+        Command(new Wol.Engine.World.ActorReshape(Id, new System.Numerics.Vector3(angles.X * unit, -angles.Y * unit, -angles.Z * unit), relative, Math.Max(0, speed), null, 0));
     }
 
     /// <summary>Retail 2e: eases its scale (1 its own size) over the frames.</summary>
     public void ScaleTo(Vector3 scale, int frames) =>
-        Command(new Wol.Engine.World.ActorReshape(Id, null, false, 0, scale, frames));
+        Command(new Wol.Engine.World.ActorReshape(Id, null, false, 0, new System.Numerics.Vector3(scale.X, scale.Y, scale.Z), frames));
 
     /// <summary>Retail 5d: the body's idle sway, its count climbing to the period (twice the script's byte) and back; 0 stops it.</summary>
     public void Sway(int period) => Command(new Wol.Engine.World.ActorSway(Id, period));
@@ -546,37 +553,20 @@ public sealed class EventActor
     /// them by where the actor stands at full volume; mode 1 holds the pan and volume given (0 for either leaves it to
     /// the actor's place), sliding to them over the frames given from where they were; mode 2 silences them.
     /// </summary>
-    public int SoundMode, SoundPan, SoundVolume;
-    private int _soundTargetPan, _soundTargetVolume, _soundFrames;
+    private readonly ActorSoundMix _soundMix = new();
+    public int SoundMode => _soundMix.Mode;
+    public int SoundPan => _soundMix.Pan;
+    public int SoundVolume => _soundMix.Volume;
 
     /// <summary>
     /// Sets the mix of the actor's sounds, as retail 24 does. <paramref name="placedPan"/> and
     /// <paramref name="placedVolume"/> are what its place gives now, from which a slide starts where nothing is held.
     /// </summary>
-    public void MixSounds(int mode, int pan, int volume, int frames, int placedPan, int placedVolume)
-    {
-        if (mode == 0) { SoundPan = SoundVolume = 0; _soundFrames = 0; }
-        else if (mode == 1 && frames == 0) { SoundPan = pan; SoundVolume = volume; _soundFrames = 0; }
-        else if (mode == 1)
-        {
-            (_soundTargetPan, _soundTargetVolume, _soundFrames) = (pan, volume, frames);
-            if (SoundMode == 0) (SoundPan, SoundVolume) = (placedPan, placedVolume);
-            else if (SoundMode == 1) { if (SoundPan == 0) SoundPan = placedPan; if (SoundVolume == 0) SoundVolume = placedVolume; }
-            else (SoundPan, SoundVolume) = (128, 1);
-            if (pan == 0) SoundPan = 0;
-            if (volume == 0) SoundVolume = 0;
-        }
-        SoundMode = mode;
-    }
+    public void MixSounds(int mode, int pan, int volume, int frames, int placedPan, int placedVolume) =>
+        _soundMix.Mix(mode, pan, volume, frames, placedPan, placedVolume);
 
     /// <summary>A frame of the event clock: a slide of the sounds' mix moves on (BATTLE.PRG 0x800af2b4).</summary>
-    public void StepSounds()
-    {
-        if (SoundMode != 1 || _soundFrames <= 0) return;
-        SoundVolume += (_soundTargetVolume - SoundVolume) / _soundFrames;
-        SoundPan += (_soundTargetPan - SoundPan) / _soundFrames;
-        _soundFrames--;
-    }
+    public void StepSounds() => _soundMix.Step();
 
     /// <summary>
     /// Retail 34, 38 and 39: the head turns towards a point or another actor, at most 800 either way and by the speed
@@ -592,17 +582,15 @@ public sealed class EventActor
     public void StepLook()
     {
         if (Head == null) return;
-        if (HeldYaw is { } held) { Head.Yaw = held; return; }
-        string clip = Player?.CurrentAnimation ?? "";
-        bool free = clip == $"base_{FieldPlayer.Idle}" || clip == $"base_{FieldPlayer.Walk}" || clip == $"base_{FieldPlayer.Walk + 1}";
         var point = LookTarget?.Position ?? LookPoint;
-        float want = 0;
-        if (free && point is { } target && (target - Position) is { } offset && new Vector2(offset.X, offset.Z).Length() > 1)
-        {
-            want = Mathf.Clamp(Mathf.Wrap(FacingToward(target) - Facing, -2048, 2048), -800, 800);
-        }
-        float step = LookSpeed <= 0 ? 0x1000 : LookSpeed;
-        Head.Yaw = Mathf.MoveToward(Head.Yaw, want, step);
+        Head.Yaw = ActorHeadLook.StepYaw(
+            Head.Yaw,
+            HeldYaw,
+            Player?.CurrentAnimation ?? "",
+            new(Position.X, Position.Y, Position.Z),
+            Facing,
+            point is { } p ? new System.Numerics.Vector3(p.X, p.Y, p.Z) : null,
+            LookSpeed);
     }
 
     /// <summary>Retail space for a node holding a converted rig: a half turn about x and 128 map units per engine unit.</summary>

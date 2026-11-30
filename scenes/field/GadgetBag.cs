@@ -26,7 +26,7 @@ public sealed partial class GadgetBag : RetailScreen
     /// <summary>One thing in the chest: its name, its count (0 for equipment), its bag category and its icon cell (-1 none).</summary>
     public readonly record struct Entry(string Name, int Count, int Category, int Icon, string Help, int Material = 0);
 
-    public static readonly int[] Limits = { 8, 16, 16, 8, 16, 48, 64 };
+    public static readonly int[] Limits = Wol.Games.Vagrant.Field.WorkshopRules.BagLimits;
     private static readonly int[] CategoryTops = { 25, 37, 49, 61, 73, 85, 97 };
     private static readonly Color IconTint = new(0.42f, 1.25f, 1.2f), IconBox = Color.Color8(0x30, 0x9C, 0x98), Grey = new(0.55f, 0.55f, 0.55f), Chosen = Color.Color8(0x50, 0x70, 0xFF);
 
