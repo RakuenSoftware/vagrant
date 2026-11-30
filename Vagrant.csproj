@@ -1,6 +1,9 @@
 <Project Sdk="Godot.NET.Sdk/4.7.2">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- An iOS player is published ahead of time for the phone's own system, which the
+         export names through the runtime identifier. -->
+    <TargetFramework Condition=" '$(GodotTargetPlatform)' == 'ios' ">net10.0-ios</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <Nullable>enable</Nullable>
     <RootNamespace>Wol.Games.Vagrant</RootNamespace>
