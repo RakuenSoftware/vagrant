@@ -43,10 +43,6 @@ window/dpi/allow_hidpi=true
 
 project/assembly_name="Vagrant"
 
-[editor_plugins]
-
-enabled=PackedStringArray("res://editor/MobileNative/plugin.cfg")
-
 [input]
 
 ps_circle={

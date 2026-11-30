@@ -13,8 +13,6 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(Configuration)' == 'Release' or '$(Configuration)' == 'ExportRelease'">
     <Compile Remove="tests/**/*.cs" />
-    <!-- The exporter's plugin is the editor's own work; a player never carries it. -->
-    <Compile Remove="editor/**/*.cs" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="gameplay/**/*.cs;tests/gameplay/**/*.cs" />

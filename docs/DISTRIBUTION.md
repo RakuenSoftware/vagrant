@@ -140,9 +140,10 @@ travels as the application's own native code. Android takes the arm64 `.so` in
 the application's `lib/arm64-v8a` directory, where the runtime loads it by its
 file name; iOS takes the arm64 `.dylib` as a framework that the exporter builds
 and embeds in the application bundle's `Frameworks` directory, where the runtime
-loads it by the name the descriptor gives. `editor/MobileNative` registers that
-library with the exporter and leaves the host's own library out of the phone's
-package.
+loads it by the name the descriptor gives. The descriptor names each platform's
+library, and the exporter reads that name to place the library where the target
+platform loads it from; a player's package therefore carries one library, the
+one its own platform takes.
 
 A phone has no pad, so `runtime/TouchPad` draws the console's buttons on the
 screen and gives each one the action a controller's button gives. The pad

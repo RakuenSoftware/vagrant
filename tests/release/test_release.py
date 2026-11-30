@@ -115,7 +115,7 @@ class ReleasePreflightTests(unittest.TestCase):
         # Git does not preserve the old, now-empty installation directory.
         for name in ('project.godot', 'Vagrant.csproj', 'Vagrant.sln', 'Directory.Build.props', 'export_presets.cfg'):
             (self.root / name).write_text('deliberate project fixture')
-        for name in ('runtime', 'gameplay/installation', 'scenes', 'tests', 'editor'):
+        for name in ('runtime', 'gameplay/installation', 'scenes', 'tests'):
             (self.root / name).mkdir(parents=True)
         catalog = self.root / 'gameplay/installation/retail_digests.json'
         catalog.write_text('{"synthetic": "catalog fixture"}')
