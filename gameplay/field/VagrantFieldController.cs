@@ -253,6 +253,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     public void Process(double delta)
     {
         if (_disposed || RoomDocument == null) return;
+        _driver.Advance(delta);
         foreach (var actor in Actors.Values)
             actor.ProjectAsRetail(Gameplay.Projection, 4096f);
         _field.UpdateRoomNearFaces(
@@ -272,6 +273,17 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         if (_host.IsActionJustPressed("ps_select")) _session.ZoomPressed = true;
         foreach (string button in BattleButtons)
             if (_host.IsActionJustPressed(button)) _session.Presses.Add(button);
+        EventButtons pressed = EventButtons.None;
+        if (_host.IsActionJustPressed("ps_circle")) pressed |= EventButtons.Circle;
+        if (_host.IsActionJustPressed("ps_cross")) pressed |= EventButtons.Cross;
+        if (_host.IsActionJustPressed("ps_triangle")) pressed |= EventButtons.Triangle;
+        if (_host.IsActionJustPressed("ps_square")) pressed |= EventButtons.Square;
+        if (_host.IsActionJustPressed("ps_l1")) pressed |= EventButtons.L1;
+        if (_host.IsActionJustPressed("ps_r1")) pressed |= EventButtons.R1;
+        if (_host.IsActionJustPressed("ps_l2")) pressed |= EventButtons.L2;
+        if (_host.IsActionJustPressed("ps_r2")) pressed |= EventButtons.R2;
+        if (pressed != EventButtons.None) _events.PressButtons(pressed);
+        if (_host.IsActionJustPressed("ps_start")) _events.Skip();
         if (_oddFrame)
         {
             if (_events.Loaded) StepEvent();
@@ -281,12 +293,23 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
             _mechanics.StepPlatforms(Player, null, (group, pos) => _field.SetActorPosition(group.ToString(), Vector3.Transform(pos, FieldActor.RetailSpaceMatrix)));
             _session.StepControl(this);
             StepMessage();
-            foreach (var actor in Actors.Values) { actor.StepSounds(); actor.Apply(); PlaceShadow(actor); }
+            foreach (var actor in Actors.Values) { RunClipScript(actor); actor.StepSounds(); actor.Apply(); PlaceShadow(actor); }
             _minimap.Set(Controlled && HudShown && !_menu.Open && !_session.ShortcutOpen && Battle?.Paused != true && Battle?.Hud?.Acting != true && !_lookAround, Gameplay.Yaw, Battle?.Drawn == true);
         }
     }
 
-    public void LoadRoom(int zone, int map, bool resume = false)
+    private void RunClipScript(FieldActor actor)
+    {
+        string clip = _field.ActorCurrentAnimation(actor.Id);
+        if (clip.Length == 0) clip = actor.AssignedClip;
+        if (clip.Length == 0) return;
+        var def = _content.Character($"character_{actor.Character:X2}")?.Definition;
+        var (nextClip, weaponOut) = ActorClipScript.StepScriptFromJson(def, clip, actor.ClipFrame(clip), Controlled, ref actor.ScriptClip, ref actor.ScriptFrame);
+        if (weaponOut is { } shown) actor.WeaponOut = shown;
+        if (nextClip != null) actor.Animate(nextClip, 0);
+    }
+
+    public void LoadRoom(int zone, int map, bool resume = false, bool continueEvent = false)
     {
         Zone = zone;
         Map = map;
@@ -329,7 +352,9 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
             _field.SetCameraPerspective(MathF.Atan(VisibleLines / 2f / 512f) * 360f / MathF.PI, 0.05f, 100f);
         }
         string entryEvent = $"event_z{zone:d3}_m{map:d2}";
-        if (!resume && StartEvent(entryEvent))
+        if (continueEvent)
+            Controlled = false;
+        else if (!resume && StartEvent(entryEvent))
             Controlled = false;
         else
             Controlled = true;
@@ -471,7 +496,8 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         var actor = new FieldActor(reference, character)
         {
             Presentation = _field,
-            Visible = true,
+            LoadAnimationSet = LoadActorAnimationSet,
+            Visible = reference != "slot:0",
             Flags = 3,
             ShadowRadius = loaded.Definition["shadow"]?.GetValue<int>() ?? 0,
             RoomLit = loaded.Definition["room_lit"]?.GetValue<bool>() ?? true,
@@ -481,6 +507,25 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         actor.MapPosition = pos;
         Actors[reference] = actor;
         return true;
+    }
+
+    private void LoadActorAnimationSet(FieldActor actor, string set)
+    {
+        try
+        {
+            var clips = _content.AnimationSet(actor.Character, set);
+            if (clips.Count == 0) return;
+            var donor = new Wol.Engine.Models.RiggedModel();
+            var def = _content.Character($"character_{actor.Character:X2}")?.Definition;
+            int bones = def?["bones"]?.GetValue<int>() ?? 32;
+            for (int i = 0; i < bones; i++) donor.Bones.Add(new Wol.Engine.Models.RigBone(-1, Vector3.Zero));
+            foreach (var (name, clip) in clips) donor.Animations.Add((name, clip));
+            byte[] glb = ExtractGltfPayload(_host.AssetBackend.CompileModel(donor));
+            string path = Path.Combine(Path.GetTempPath(), $"wol_vagrant_anim_{actor.Character:X2}_{set}.glb");
+            File.WriteAllBytes(path, glb);
+            _field.AddActorAnimationSet(actor.Id, path);
+        }
+        catch { }
     }
 
     private void LoadInventory()
@@ -663,8 +708,28 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     public bool StartEvent(string eventName)
     {
         if (_content.Data(eventName)?["events"] is not JsonArray events) return false;
+        _events.Flags[172] = Battle?.Drawn == true ? 1 : 0;
+        if (Controlled)
+        {
+            _events.Flags[175] = (int)(Gameplay.Yaw / 512) & 7;
+            _events.Flags[176] = Gameplay.TargetDistance == GameplayCamera.Near ? 0 : 1;
+        }
+        Controlled = false;
         _events.Load(eventName, events);
+        _events.Start();
         return true;
+    }
+
+    private FieldActor? ResolveActor(string selector)
+    {
+        if (string.IsNullOrEmpty(selector)) return null;
+        if (Actors.TryGetValue(selector, out var direct)) return direct;
+        if (selector == "0" || selector == "player") return Player;
+        if (selector.StartsWith("char:", StringComparison.Ordinal) && int.TryParse(selector["char:".Length..], out int ch))
+            return Actors.Values.FirstOrDefault(a => a.Character == ch);
+        if (selector.StartsWith("slot:", StringComparison.Ordinal)) return Actors.GetValueOrDefault(selector);
+        if (int.TryParse(selector, out int slot)) return Actors.GetValueOrDefault($"slot:{slot}");
+        return null;
     }
 
     private void StepEvent()
@@ -675,7 +740,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         {
             var room = pending.Room;
             _arrival = (room.TileX, room.TileZ, room.Facing, room.Level);
-            LoadRoom(room.Zone == 0 ? Zone : room.Zone, room.Map);
+            LoadRoom(room.Zone == 0 ? Zone : room.Zone, room.Map, resume: false, continueEvent: room.ContinueEvent);
             if (pending.Receipt is { } completed) _events.Complete(completed);
             return;
         }
@@ -703,10 +768,96 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
 
     void IFlowPresentation<EventCommand>.Present(in PresentationReceipt receipt, in EventCommand command)
     {
+        if (command.Field is ActorCommand actorCmd)
+        {
+            var actor = ResolveActor(actorCmd.Actor);
+            if (actor == null)
+            {
+                if (actorCmd is ActorWait) _events.Complete(receipt);
+                return;
+            }
+            if (actorCmd is ActorWait wait && (wait.Activity & ActorActivity.Routing) != 0 && Battle?.Scripted(actor.Id) == true)
+            {
+                _events.WaitFor(receipt, () => Battle?.Scripted(actor.Id) != true);
+                return;
+            }
+            var resolved = actorCmd with { Actor = actor.Id };
+            if (command.PlaceActorOnFloor)
+            {
+                Vector3 Grounded(Vector3 dest)
+                {
+                    var retail = Vector3.Transform(dest, FieldActor.InverseRetailSpaceMatrix);
+                    retail.Y = FloorAt(retail) ?? retail.Y;
+                    return Vector3.Transform(retail, FieldActor.RetailSpaceMatrix);
+                }
+                resolved = resolved switch
+                {
+                    ActorWalkTo walk => walk with { Destination = Grounded(walk.Destination) },
+                    ActorGlide glide => glide with { Destination = Grounded(glide.Destination) },
+                    _ => resolved,
+                };
+            }
+            if (resolved is ActorClip clip && !actor.HasClip(clip.Clip))
+            {
+                if (!clip.Clip.StartsWith("base_", StringComparison.Ordinal) || !actor.HasClip("base_0")) return;
+                resolved = clip with { Clip = "base_0" };
+            }
+            var r = receipt;
+            if (!_field.PresentCommand(r, resolved, done => _events.Complete(done)))
+                _events.Complete(r);
+            return;
+        }
+        if (command.Field is EventDialogueCommand dialogue)
+        {
+            PresentDialogue(receipt, dialogue);
+            return;
+        }
         if (command.Field is EventRuleCommand rule) { _eventPresenter.PresentRule(receipt, rule); return; }
-        if (command.Field is EventWorldCommand world) { _eventPresenter.PresentWorld(receipt, world); return; }
-        if (command.Field is EventActorCommand actor) { _eventPresenter.PresentEventActor(receipt, actor, out _); return; }
+        if (command.Field is EventWorldCommand world)
+        {
+            if (world is RoomCutaway cutaway) { _cutaway = cutaway.Enabled; return; }
+            _eventPresenter.PresentWorld(receipt, world);
+            return;
+        }
+        if (command.Field is EventActorCommand eventActor) { _eventPresenter.PresentEventActor(receipt, eventActor, out _); return; }
         if (command.Field is EventAudioCommand audio) { _eventPresenter.PresentAudio(receipt, audio); return; }
+        if (command.Field is CameraLens lens)
+        {
+            if (lens.Near) _eventNear = lens.Distance; else _eventFar = lens.Distance;
+            return;
+        }
+        if (command.Field is CameraPitch pitch) { Gameplay.Pitch = pitch.Pitch; return; }
+        if (command.Field is CameraReturn handoff)
+        {
+            if (!handoff.Automatic && !handoff.Immediate)
+            {
+                if (handoff.Yaw >= 0) Gameplay.Yaw = handoff.Yaw;
+                if (handoff.Distance > 0) Gameplay.Distance = Gameplay.TargetDistance = handoff.Distance;
+            }
+            if (Player is { } p) { Gameplay.Place(p.MapPosition); p.Visible = true; }
+            Controlled = true;
+            return;
+        }
+        if (command.Field is CameraGuide guide)
+        {
+            var resolved = guide;
+            if (guide.Actor.Length != 0)
+            {
+                if (ResolveActor(guide.Actor) is not { } target) return;
+                resolved = guide with { Actor = target.Id };
+            }
+            var r = receipt;
+            if (!_field.PresentCommand(r, resolved, done => _events.Complete(done)))
+                _events.Complete(r);
+            return;
+        }
+        if (command.Field is CameraAnchorTo anchor)
+        {
+            var r = receipt;
+            if (!_field.PresentCommand(r, anchor with { Actor = ResolveActor(anchor.Actor)?.Id ?? "" }, done => _events.Complete(done)))
+                _events.Complete(r);
+            return;
+        }
         if (command.Field is { } fieldCmd)
         {
             var r = receipt;
@@ -715,6 +866,51 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
             return;
         }
         _events.Complete(receipt);
+    }
+
+    private void PresentDialogue(in PresentationReceipt receipt, EventDialogueCommand command)
+    {
+        switch (command)
+        {
+            case DialogueOpen show:
+                if (show.Text == null)
+                {
+                    _field.CloseDialogue("box" + show.Box);
+                    return;
+                }
+                var geom = show.Fit(show.Layout);
+                if ((geom.Flags & 15) == 4)
+                {
+                    _messageFrames = 0;
+                    _systemBox.Open(Math.Max(1, (geom.Height - 4) / DialogueConversion.LineHeight), (geom.Flags >> 8) & 15);
+                    _systemBox.Text = show.Text.Text;
+                }
+                else
+                {
+                    _field.OpenDialogue("box" + show.Box, show.Text.Text, new PortableDialogueStyle(
+                        new Vector2(geom.X, geom.Y), new Vector2(geom.Width, geom.Height),
+                        ShowPortrait: false, Wrap: false));
+                }
+                if (show.Awaited)
+                {
+                    _events.ClearButtons();
+                    _events.WaitFor(receipt, () => _events.IsButtonPressed(EventButtons.Circle | EventButtons.Cross));
+                }
+                break;
+            case DialogueClose close:
+                _systemBox.Text = "";
+                for (int i = 0; i < 8; i++)
+                    if (close.Box < 0 || close.Box == i) _field.CloseDialogue("box" + i);
+                break;
+            case DialogueSkipped skipped:
+                _systemBox.Text = "";
+                for (int i = 0; i < 8; i++) _field.CloseDialogue("box" + i);
+                if (skipped.StopMusic && _driver.MusicPlaying) _driver.Stop();
+                break;
+            default:
+                _events.Complete(receipt);
+                break;
+        }
     }
 
     void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt) { }
@@ -943,10 +1139,15 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     void IFieldEventHost.SetActorsDefeated(string selector, bool defeated) { if (Battle?.Combatants.TryGetValue(selector, out var c) == true) c.Dead = defeated; }
     bool IFieldEventHost.MusicPlaying => _driver.MusicPlaying;
     string IFieldEventHost.MusicAsset => _musicAsset;
-    void IFieldEventHost.StartMusic(string asset, int volume, int? fadeInFrames) { _musicAsset = asset; _musicLevel = volume / 127f; }
+    void IFieldEventHost.StartMusic(string asset, int volume, int? fadeInFrames)
+    {
+        _musicAsset = asset;
+        _musicLevel = volume / 127f;
+        if (_content.Music(asset) is { } m) _driver.PlayMusic(m.Sequence, m.Bank, volume);
+    }
     void IFieldEventHost.FadeMusicVolume(int volume, int frames) => _musicLevel = volume / 127f;
-    void IFieldEventHost.StopMusic(string? asset, bool waitForFade, in PresentationReceipt receipt) { _musicAsset = ""; _events.Complete(receipt); }
-    void IFieldEventHost.HaltMusic() => _musicAsset = "";
+    void IFieldEventHost.StopMusic(string? asset, bool waitForFade, in PresentationReceipt receipt) { _musicAsset = ""; _driver.Stop(); _events.Complete(receipt); }
+    void IFieldEventHost.HaltMusic() { _musicAsset = ""; _driver.Stop(); }
     void IFieldEventHost.SnapshotMusic() { }
     int IFieldEventHost.MusicBar => _driver.MusicBar;
     void IFieldEventHost.PlaySound(string asset, int volume, int group) { }
