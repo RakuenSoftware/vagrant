@@ -207,11 +207,13 @@ public sealed class VagrantTitleController : ITitleHost, IDisposable
         foreach (var (action, button) in Buttons)
             if (_host.IsActionPressed(action)) raw |= button;
         _flow.Tick(raw);
+        if (_disposed) return;
         SyncPresentation();
     }
 
     private void SyncPresentation()
     {
+        if (_disposed) return;
         bool notice = _flow.Failure.Length > 0;
         _host.SetNoticeText(_flow.Failure);
         if (!_flow.Visible)

@@ -260,6 +260,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
             Ps1GteProjection.Project, Ps1GteProjection.GpuDrops);
         ApplyCamera();
         ShowRoomGroups();
+        _field.AdvancePresentation();
     }
 
     public void PhysicsProcess(double delta)
@@ -307,6 +308,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         _field.LoadField(portableDoc, textures);
         _field.PrepareEnvironment();
         _field.SetRoomNearFaces(roomFaces);
+        _field.CameraScriptMode = true;
         _collision.LoadFromJson(RoomDocument);
         _mechanics.LoadPlatformsFromJson(RoomDocument["platforms"] as JsonArray, _arrival.Level);
         _crates.LoadFromJson(RoomDocument["crates"] as JsonArray, id => _field.HasActor(id), i => _events.Flags[i], (id, v) => _field.SetActorVisible(id, v), (x, z) => _collision.TileFloor(x, z), _ => { });
@@ -318,16 +320,19 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         Battle = new FieldBattleController<FieldActor>(this, BuildBattleHud());
         Battle.Assign(Inventory.Abilities, Inventory.ChainButtons, Inventory.DefenseButtons);
         SpawnRoomActors();
-        string? entryEvent = !resume ? RoomDocument["event"]?.GetValue<string>() : null;
-        if (!string.IsNullOrEmpty(entryEvent) && StartEvent(entryEvent))
-            Controlled = false;
-        else
-            Controlled = true;
         if (Player is { } ashley)
         {
             _control = new FieldPlayer(ashley, FloorAt, Stairs) { Crowded = Battle.Crowded };
             Gameplay.Place(ashley.MapPosition);
+            _field.CameraEye = Vector3.Transform(Gameplay.Eye, FieldActor.RetailSpaceMatrix);
+            _field.CameraTarget = Vector3.Transform(Gameplay.LookAt, FieldActor.RetailSpaceMatrix);
+            _field.SetCameraPerspective(MathF.Atan(VisibleLines / 2f / 512f) * 360f / MathF.PI, 0.05f, 100f);
         }
+        string entryEvent = $"event_z{zone:d3}_m{map:d2}";
+        if (!resume && StartEvent(entryEvent))
+            Controlled = false;
+        else
+            Controlled = true;
     }
 
     private BattleHudController? BuildBattleHud()
@@ -348,11 +353,11 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     private (PortableFieldDocument Doc, Dictionary<string, RasterImage> Textures, List<(string ActorId, int[][] Faces)> Faces) BuildPortableField(JsonObject doc)
     {
         var textures = new Dictionary<string, RasterImage>(StringComparer.Ordinal);
-        if (doc["textures"] is JsonArray texArr)
-            foreach (var t in texArr)
+        if (doc["textures"] is JsonObject texObj)
+            foreach (var (texKey, texVal) in texObj)
             {
-                string? name = t?.GetValue<string>();
-                if (name != null && _content.Image(name) is { } img) textures[name] = img;
+                string? assetName = texVal?.GetValue<string>();
+                if (assetName != null && _content.Image(assetName) is { } img) textures[texKey] = img;
             }
         var models = new List<PortableModel>();
         var modelFaces = new List<int[][]>();
@@ -369,19 +374,31 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
                                 if (grp is not JsonObject g) continue;
                                 var verts = ReadVec3Array(g["vertices"] as JsonArray);
                                 if (verts.Length == 0) continue;
-                                var uvs = ReadVec2Array(g["uvs"] as JsonArray);
+                                string texName = g["texture"]?.GetValue<string>() ?? "";
+                                if (texName.Length > 0 && !textures.ContainsKey(texName) && _content.Image(texName) is { } texImg)
+                                    textures[texName] = texImg;
+                                var uvs = ReadVec2Array((g["uv"] ?? g["uvs"]) as JsonArray);
                                 var indices = ReadIntArray(g["indices"] as JsonArray);
                                 var faces = ReadIntArray(g["faces"] as JsonArray);
                                 if (faces.Length > 0) facesList.Add(faces);
+                                float gain = g["colour_gain"]?.GetValue<float>() ?? 1f;
+                                var colours = ReadVec4Array(g["colors"] as JsonArray, gain);
+                                var orderCorners = ReadFloatArray(g["order_corners"] as JsonArray);
+                                string? cull = g["cull"]?.GetValue<string>();
+                                bool unshaded = g["unshaded"]?.GetValue<bool>() ?? (g["unlit"]?.GetValue<bool>() ?? false);
                                 surfaces.Add(new PortableSurface
                                 {
-                                    TextureName = g["texture"]?.GetValue<string>() ?? "",
+                                    TextureName = texName,
                                     Blend = g["blend"]?.GetValue<string>() ?? "mix",
-                                    DoubleSided = g["double_sided"]?.GetValue<bool>() ?? false,
-                                    Unlit = g["unlit"]?.GetValue<bool>() ?? false,
+                                    Cull = cull,
+                                    DoubleSided = cull == "disabled" || (g["double_sided"]?.GetValue<bool>() ?? false),
+                                    Unlit = unshaded,
+                                    Unshaded = unshaded,
                                     AlphaCutout = g["alpha_cutout"]?.GetValue<bool>() ?? false,
                                     Positions = verts,
                                     Uvs = uvs,
+                                    FloatColours = colours.Length > 0 ? colours : null,
+                                    OrderCorners = orderCorners.Length > 0 ? orderCorners : null,
                                     Indices = indices,
                                 });
                             }
@@ -395,7 +412,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
             {
                 if (o is not JsonObject item) continue;
                 int modelIdx = item["model"]?.GetValue<int>() ?? -1;
-                string id = (item["id"]?.GetValue<int>() ?? 0).ToString();
+                string id = item["id"] is JsonValue idv && idv.TryGetValue(out int idn) ? idn.ToString() : item["id"]?.ToString() ?? "0";
                 var pos = ReadVec3(item["position"] as JsonArray);
                 objects.Add(new PortableSceneObject(id, modelIdx, pos, Vector3.Zero, Vector3.One, true));
                 if (modelIdx >= 0 && modelIdx < modelFaces.Count && modelFaces[modelIdx].Length > 0)
@@ -411,11 +428,35 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         for (int i = 0; i < list.Count; i++)
         {
             if (list[i] is not JsonObject entry || (entry["virtual"]?.GetValue<bool>() ?? false)) continue;
-            string slot = entry["slot"]?.GetValue<string>() ?? $"slot:{i + 1}";
+            string slot = entry["slot"] is JsonValue sv && sv.TryGetValue(out int sn) ? $"slot:{sn}" : $"slot:{i + 1}";
             int character = entry["character"]?.GetValue<int>() ?? 0;
-            int tx = entry["x"]?.GetValue<int>() ?? 0, tz = entry["z"]?.GetValue<int>() ?? 0;
+            var tile = entry["tile"] as JsonArray;
+            int tx = tile?[0]?.GetValue<int>() ?? (entry["x"]?.GetValue<int>() ?? 0);
+            int tz = tile?[1]?.GetValue<int>() ?? (entry["z"]?.GetValue<int>() ?? 0);
             Spawn(slot, character, tx, tz);
         }
+    }
+
+    private static byte[] ExtractGltfPayload(byte[] artifact)
+    {
+        if (artifact.Length >= 8 && BitConverter.ToUInt32(artifact, 0) == 0x4D4C4F57u)
+        {
+            using var stream = new MemoryStream(artifact, false);
+            using var reader = new BinaryReader(stream);
+            reader.ReadUInt32(); // magic
+            reader.ReadInt32();  // version
+            int loops = reader.ReadInt32();
+            for (int i = 0; i < loops; i++) reader.ReadString();
+            int surfaces = reader.ReadInt32();
+            for (int i = 0; i < surfaces; i++)
+            {
+                reader.ReadInt32(); reader.ReadBoolean(); reader.ReadBoolean();
+                reader.ReadSingle(); reader.ReadSingle(); reader.ReadSingle(); reader.ReadSingle();
+            }
+            int length = reader.ReadInt32();
+            return reader.ReadBytes(length);
+        }
+        return artifact;
     }
 
     private bool Spawn(string reference, int character, int tileX, int tileZ)
@@ -424,7 +465,8 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         var ch = _content.Character(asset);
         if (ch is not { } loaded) return false;
         string path = Path.Combine(Path.GetTempPath(), $"wol_vagrant_{asset}.glb");
-        if (!File.Exists(path)) File.WriteAllBytes(path, loaded.Model);
+        byte[] glb = ExtractGltfPayload(loaded.Model);
+        if (!File.Exists(path) || new FileInfo(path).Length != glb.Length) File.WriteAllBytes(path, glb);
         if (!_field.SpawnGltfActor(reference, path)) return false;
         var actor = new FieldActor(reference, character)
         {
@@ -542,6 +584,21 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         var res = new Vector2[a.Count / 2];
         for (int i = 0; i < res.Length; i++)
             res[i] = new(a[i * 2]?.GetValue<float>() ?? 0, a[i * 2 + 1]?.GetValue<float>() ?? 0);
+        return res;
+    }
+    private static Vector4[] ReadVec4Array(JsonArray? a, float gain = 1f)
+    {
+        if (a == null) return Array.Empty<Vector4>();
+        var res = new Vector4[a.Count / 4];
+        for (int i = 0; i < res.Length; i++)
+            res[i] = new((a[i * 4]?.GetValue<float>() ?? 0) * gain, (a[i * 4 + 1]?.GetValue<float>() ?? 0) * gain, (a[i * 4 + 2]?.GetValue<float>() ?? 0) * gain, a[i * 4 + 3]?.GetValue<float>() ?? 1f);
+        return res;
+    }
+    private static float[] ReadFloatArray(JsonArray? a)
+    {
+        if (a == null) return Array.Empty<float>();
+        var res = new float[a.Count];
+        for (int i = 0; i < res.Length; i++) res[i] = a[i]?.GetValue<float>() ?? 0;
         return res;
     }
     private static int[] ReadIntArray(JsonArray? a)

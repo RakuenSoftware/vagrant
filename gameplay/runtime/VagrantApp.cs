@@ -115,11 +115,24 @@ public sealed class VagrantApp : IGameApp
         }
     }
 
+    private string? _capturePath;
+    private int _captureFramesLeft;
+
     public void Start(IGameHost host, string installRoot, string cliDiscPath)
     {
         _host = host;
         _content = new FieldContent(installRoot, host.AssetBackend);
-        StartTitle();
+        int? startZone = null;
+        int startMap = 0;
+        foreach (string arg in host.CommandLineArgs)
+        {
+            if (arg.StartsWith("--zone=", StringComparison.Ordinal) && int.TryParse(arg["--zone=".Length..], out int z)) startZone = z;
+            else if (arg.StartsWith("--map=", StringComparison.Ordinal) && int.TryParse(arg["--map=".Length..], out int m)) startMap = m;
+            else if (arg.StartsWith("--capture=", StringComparison.Ordinal)) { _capturePath = arg["--capture=".Length..]; if (_captureFramesLeft <= 0) _captureFramesLeft = 90; }
+            else if (arg.StartsWith("--capture-frames=", StringComparison.Ordinal) && int.TryParse(arg["--capture-frames=".Length..], out int f)) _captureFramesLeft = f;
+        }
+        if (startZone is { } zone) LaunchField(zone, startMap, null, false);
+        else StartTitle();
     }
 
     public void StartTitle()
@@ -167,6 +180,19 @@ public sealed class VagrantApp : IGameApp
         _title?.Process(delta);
         _field?.Process(delta);
         _ending?.Process(delta);
+        if (_capturePath != null && --_captureFramesLeft <= 0 && _host != null)
+        {
+            string outPath = _capturePath;
+            _capturePath = null;
+            if (_host.CaptureViewport() is { } img)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(outPath) ?? ".");
+                File.WriteAllBytes(outPath, _host.AssetBackend.EncodeImage(img));
+                _host.Log($"CAPTURE_OK: {outPath} ({img.Width}x{img.Height})");
+            }
+            else _host.LogError("CAPTURE_FAILED: viewport returned null");
+            _host.Quit(0);
+        }
     }
 
     public void PhysicsProcess(double delta)
