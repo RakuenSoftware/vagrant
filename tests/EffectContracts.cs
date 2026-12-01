@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Godot;
-using Wol.Engine.Install;
+using Wol.Engine.PS1;
 using Wol.Games.Vagrant.Installation;
 
 namespace Wol.Games.Vagrant.Tests;

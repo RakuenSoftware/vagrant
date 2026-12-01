@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Text.Json;
 using Wol.Engine.Install;
+using Wol.Engine.PS1;
 
 namespace Wol.Games.Vagrant.Installation;
 

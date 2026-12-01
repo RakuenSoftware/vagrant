@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Nodes;
 using Godot;
 using Wol.Games.Vagrant.Scenes.Field;
-using GDictionary = Godot.Collections.Dictionary;
 
 namespace Wol.Games.Vagrant.Tests;
 
@@ -26,11 +26,11 @@ public partial class ContainerContracts : Node
             if (!_view.Controlled) return;
             _view.ProcessMode = ProcessModeEnum.Disabled;
             _view.Equipment.Clear(); _view.Stored.Clear(); _view.Items.Clear(); _view.StoredItems.Clear();
-            var first = new GDictionary { ["kind"] = "armour", ["record"] = new GDictionary { ["id"] = 195, ["category"] = 5 } };
-            var second = new GDictionary { ["kind"] = "armour", ["record"] = new GDictionary { ["id"] = 196, ["category"] = 5 } };
-            _view.Equipment.Add(first); _view.Equipment.Add(first.Duplicate(true));
-            _view.Equipment.Add(second); _view.Equipment.Add(second.Duplicate(true));
-            var menu = _view.GetNode<FieldMenu>("Hud/Menu");
+            var first = new JsonObject { ["kind"] = "armour", ["record"] = new JsonObject { ["id"] = 195, ["category"] = 5 } };
+            var second = new JsonObject { ["kind"] = "armour", ["record"] = new JsonObject { ["id"] = 196, ["category"] = 5 } };
+            _view.Equipment.Add(first); _view.Equipment.Add((JsonObject)first.DeepClone());
+            _view.Equipment.Add(second); _view.Equipment.Add((JsonObject)second.DeepClone());
+            var menu = _view.Menu;
             menu.OpenContainer(); menu.Step(key => key == "ps_circle");
             for (int n = 0; _view.ContainerAccessing && n < 1000; n++) menu.Step(_ => false);
             if (_view.ContainerAccessing) throw new InvalidOperationException("container card access did not finish");
@@ -58,7 +58,7 @@ public partial class ContainerContracts : Node
             menu.Step(key => key == "ps_cross"); menu.Step(key => key == "ps_circle");
             int a = 0, b = 0;
             foreach (var value in _view.Stored)
-                if (value.AsGodotDictionary()["record"].AsGodotDictionary()["id"].AsInt32() == 195) a++; else b++;
+                if ((value["record"]?["id"]?.GetValue<int>() ?? 0) == 195) a++; else b++;
             if (a != 1 || b != 1 || _view.Equipment.Count != 1)
                 throw new InvalidOperationException("discarding a candidate changed the pending transfer's entries");
             menu.Step(key => key == "ps_up"); menu.Step(key => key == "ps_circle");

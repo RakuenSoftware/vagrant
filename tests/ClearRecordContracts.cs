@@ -30,9 +30,8 @@ public partial class ClearRecordContracts : Node
             _view.ProcessMode = ProcessModeEnum.Disabled;
             var recordClear = typeof(FieldView).GetMethod("RecordClear", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var content = _view.Content;
-            var results = new ResultsScreen();
-            AddChild(results);
-            results.Configure(content.Disc("SMALL/RANK.DIS"), content.Data("results"), null, null);
+            var results = new Wol.Games.Vagrant.Field.ResultsPresenter();
+            results.Configure(content.Disc("SMALL/RANK.DIS"), content.Field.Data("results"), null);
             foreach (int links in new[] { 0, 5, 6, 10, 11, 15, 16, 20, 21, 25, 26, 30, 31, 50, 51 })
             {
                 int factor = links switch { <= 5 => 10, <= 10 => 20, <= 15 => 40, <= 20 => 80, <= 25 => 160, <= 30 => 320, <= 50 => 640, _ => 1280 };

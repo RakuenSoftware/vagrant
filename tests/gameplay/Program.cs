@@ -7,12 +7,16 @@ using Wol.Games.Vagrant.Runtime;
 var assembly = typeof(VibrationDriver).Assembly;
 if (assembly == typeof(Program).Assembly) throw new InvalidOperationException("Gameplay was compiled into the test host.");
 foreach (var dependency in assembly.GetReferencedAssemblies())
-    if (dependency.Name is not { } name || !name.StartsWith("System", StringComparison.Ordinal) && name != "WolEngine.Core")
+    if (dependency.Name is not { } name || (!name.StartsWith("System", StringComparison.Ordinal) && name != "WolEngine.Core" && name != "WolEngine.PS1"))
         throw new InvalidOperationException("Gameplay depends on a host backend: " + dependency.FullName);
 
 foreach (var dependency in typeof(Wol.Engine.Imaging.RasterImage).Assembly.GetReferencedAssemblies())
     if (dependency.Name is not { } name || !name.StartsWith("System", StringComparison.Ordinal))
         throw new InvalidOperationException("The portable core depends on a backend: " + dependency.FullName);
+
+foreach (var dependency in typeof(Wol.Engine.PS1.PlayStationDisc).Assembly.GetReferencedAssemblies())
+    if (dependency.Name is not { } name || (!name.StartsWith("System", StringComparison.Ordinal) && name != "WolEngine.Core"))
+        throw new InvalidOperationException("WolEngine.PS1 depends on a backend: " + dependency.FullName);
 ContentContracts.Check();
 InstallationContracts.Check();
 CharacterContracts.Check();
@@ -42,6 +46,7 @@ BattlePlannerContracts.Check();
 SaveCardStoreContracts.Check();
 WeaponNamingStateContracts.Check();
 FieldSessionContracts.Check();
+ScreenContracts.Check();
 
 bool wasEnabled = VibrationDriver.Enabled;
 try

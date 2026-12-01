@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Numerics;
+using System.Text.Json.Nodes;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -156,5 +157,40 @@ public static class ActorClipScript
         }
         scriptFrame = clipFrame;
         return (null, weaponOut);
+    }
+
+    public static Vector3 StepMovementFromJson(JsonObject? characterDef, string clip, int clipFrame, ref string moveClip, ref int moveFrame)
+    {
+        var steps = clip.Length > 0 ? (characterDef?["movement"] as JsonObject)?[clip] as JsonArray : null;
+        return StepMovement(clip, clipFrame, ref moveClip, ref moveFrame, steps?.Count ?? 0, i =>
+        {
+            var s = steps![i] as JsonArray;
+            return new Vector3(s?[0]?.GetValue<int>() ?? 0, s?[1]?.GetValue<int>() ?? 0, s?[2]?.GetValue<int>() ?? 0);
+        });
+    }
+
+    public static void CollectSoundsFromJson(
+        JsonObject? characterDef, string clip, int clipFrame, float posY,
+        ref string soundClip, ref int soundFrame, Func<int, int> roll, Action<int> playSound)
+    {
+        var raw = clip.Length > 0 ? (characterDef?["events"] as JsonObject)?[clip] as JsonArray : null;
+        var list = new System.Collections.Generic.List<(int At, int Op, int Arg)>(raw?.Count ?? 0);
+        if (raw != null)
+            foreach (var node in raw)
+                if (node is JsonArray e && e.Count >= 2)
+                    list.Add((e[0]?.GetValue<int>() ?? 0, e[1]?.GetValue<int>() ?? 0, e.Count >= 3 ? e[2]?.GetValue<int>() ?? -1 : -1));
+        CollectSounds(clip, clipFrame, posY, ref soundClip, ref soundFrame, list, roll, playSound);
+    }
+
+    public static (string? NextClip, bool? WeaponOut) StepScriptFromJson(
+        JsonObject? characterDef, string clip, int clipFrame, bool controlled, ref string scriptClip, ref int scriptFrame)
+    {
+        var raw = clip.Length > 0 ? (characterDef?["events"] as JsonObject)?[clip] as JsonArray : null;
+        var list = new System.Collections.Generic.List<(int At, int Op)>(raw?.Count ?? 0);
+        if (raw != null)
+            foreach (var node in raw)
+                if (node is JsonArray e && e.Count >= 2)
+                    list.Add((e[0]?.GetValue<int>() ?? 0, e[1]?.GetValue<int>() ?? 0));
+        return StepScript(clip, clipFrame, controlled, ref scriptClip, ref scriptFrame, list);
     }
 }

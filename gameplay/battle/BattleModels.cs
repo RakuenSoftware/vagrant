@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Text.Json.Nodes;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Runtime;
 
 namespace Wol.Games.Vagrant.Battle;
@@ -123,6 +125,44 @@ public sealed class BattleGear
             told?.Invoke(affinity ? other + 6 : other, false);
         }
     }
+
+    /// <summary>Builds a live <see cref="BattleGear"/> backed by a portable <see cref="JsonObject"/> inventory record.</summary>
+    public static BattleGear FromJson(JsonObject? record)
+    {
+        if (record == null || record.Count == 0) return new BattleGear();
+        int Int(string key) => record[key]?.GetValue<int>() ?? 0;
+        var gear = new BattleGear
+        {
+            Id = Int("id"),
+            Strength = Int("strength"),
+            Intelligence = Int("intelligence"),
+            Agility = Int("agility"),
+            Dp = Int("dp"),
+            MaxDp = Int("max_dp"),
+            Pp = Int("pp"),
+            MaxPp = Int("max_pp"),
+            OnDpChanged = dp => record["dp"] = dp,
+            OnPpChanged = pp => record["pp"] = pp,
+            ReadBaseValue = (affinity, i) =>
+            {
+                string key = affinity ? "affinities" : "classes";
+                return record[key] is JsonArray arr && i < arr.Count ? arr[i]?.GetValue<int>() : null;
+            },
+            WriteBaseValue = (affinity, i, next) =>
+            {
+                string key = affinity ? "affinities" : "classes";
+                if (record[key] is JsonArray arr && i < arr.Count) arr[i] = next;
+            },
+        };
+        if (record["types"] is JsonArray types)
+            for (int i = 0; i < Math.Min(types.Count, gear.Types.Length); i++) gear.Types[i] = types[i]?.GetValue<int>() ?? 0;
+        if (record["classes"] is JsonArray classes)
+            for (int i = 0; i < Math.Min(classes.Count, gear.Classes.Length); i++) gear.Classes[i] = classes[i]?.GetValue<int>() ?? 0;
+        if (record["affinities"] is JsonArray affinities)
+            for (int i = 0; i < Math.Min(affinities.Count, gear.Affinities.Length); i++) gear.Affinities[i] = affinities[i]?.GetValue<int>() ?? 0;
+        if (Int("special") is > 0 and var special) gear.Effects.Add(special);
+        return gear;
+    }
 }
 
 /// <summary>A limb: its hit points, agility bonus, type and affinity defences, armour, damage split and bone.</summary>
@@ -139,6 +179,9 @@ public sealed class BattleLimb
     public int[] Actions = new int[4];
     public BattleGear Armour = new();
 }
+
+/// <summary>How an enemy moves (BATTLE.PRG 0x800e6828): walking, hopping or flying.</summary>
+public enum Gait { Walk, Hop, Fly }
 
 /// <summary>
 /// Engine-agnostic combatant statistics, equipment, status flags/timers, and body collision rules.
@@ -166,6 +209,171 @@ public class BattleFighter
         WeaponRange[3] = angle;
         AttackRange = new Vector3(rx + Reach, ry + Reach, rz + Reach) * 32f;
         Tilt = angle & 0xF8;
+    }
+
+    /// <summary>Equips a weapon from portable blade, grip, and optional gem <see cref="JsonObject"/> records.</summary>
+    public void EquipWeapon(JsonObject blade, JsonObject grip, JsonArray? gems = null)
+    {
+        static int Int(JsonObject obj, string key) => obj[key]?.GetValue<int>() ?? 0;
+        Category = Int(blade, "category");
+        WeaponStrength = Int(blade, "strength") + Int(grip, "strength");
+        WeaponAgility = Int(blade, "agility") + Int(grip, "agility");
+        int intelligence = Int(blade, "intelligence") + Int(grip, "intelligence");
+        DamageType = Math.Clamp(Int(blade, "damage_type"), 1, 3);
+        Cost = Int(blade, "cost");
+        CostKind = Int(blade, "cost_kind");
+        if (blade["range"] is JsonArray range && range.Count >= 3)
+            SetWeaponRange(range[0]?.GetValue<int>() ?? 3, range[1]?.GetValue<int>() ?? 2, range[2]?.GetValue<int>() ?? 3, range.Count > 3 ? range[3]?.GetValue<int>() ?? 0 : 0);
+        else
+            SetWeaponRange(3, 2, 3, 0);
+        var gear = BattleGear.FromJson(blade);
+        gear.Types = BattleGear.FromJson(grip).Types;
+        gear.Strength = WeaponStrength;
+        gear.Agility = WeaponAgility;
+        gear.Intelligence = intelligence;
+        if (gems != null)
+        {
+            foreach (var node in gems)
+            {
+                if (node is not JsonObject record) continue;
+                var gem = BattleGear.FromJson(record);
+                for (int i = 0; i < 8; i++) { gear.Classes[i] += gem.Classes[i]; gear.Affinities[i] += gem.Affinities[i]; }
+                if ((record["special"]?.GetValue<int>() ?? 0) is > 0 and var special) gear.Effects.Add(special);
+            }
+        }
+        Blade = gear;
+    }
+
+    /// <summary>Equips a piece of armour on a limb, shield (limb -3), or accessory (limb -1) from a portable <see cref="JsonObject"/>.</summary>
+    public void EquipArmour(int limb, JsonObject? record)
+    {
+        var gear = BattleGear.FromJson(record);
+        if (limb == -3)
+        {
+            if (record?["gems"] is JsonArray gems)
+            {
+                foreach (var node in gems)
+                {
+                    if (node is not JsonObject gemRecord) continue;
+                    var gem = BattleGear.FromJson(gemRecord);
+                    for (int i = 0; i < 8; i++) { gear.Classes[i] += gem.Classes[i]; gear.Affinities[i] += gem.Affinities[i]; }
+                    if ((gemRecord["special"]?.GetValue<int>() ?? 0) is > 0 and var special) gear.Effects.Add(special);
+                }
+            }
+            Shield = gear;
+            return;
+        }
+        if (limb < 0) { Accessory = gear; return; }
+        if (limb < Limbs.Count) Limbs[limb].Armour = gear;
+    }
+
+    /// <summary>Populates a fighter's stats, gait/speed, model bounds, immunities, limbs, side, and index from portable JSON records.</summary>
+    public (uint Ai, bool ShouldAwaken) PopulateFromStats(
+        JsonObject stats,
+        JsonObject? characterDef,
+        string actorId,
+        bool hostile,
+        bool marked,
+        bool drawn,
+        IReadOnlyList<int>? limbBones,
+        IReadOnlyList<int>? limbParts,
+        int stance,
+        float modelScale)
+    {
+        static int Int(JsonObject? o, string k, int fallback = 0) => o?[k]?.GetValue<int>() ?? fallback;
+        static long Long(JsonObject? o, string k, long fallback = 0) => o?[k]?.GetValue<long>() ?? fallback;
+        static string Str(JsonObject? o, string k, string fallback = "") => o?[k]?.GetValue<string>() ?? fallback;
+        static bool Bool(JsonObject? o, string k, bool fallback = false) => o?[k]?.GetValue<bool>() ?? fallback;
+
+        var weapon = stats["weapon"] as JsonObject ?? new JsonObject();
+        Name = Str(stats, "name");
+        Hp = MaxHp = Int(stats, "hp");
+        Mp = MaxMp = Int(stats, "mp");
+        Strength = Int(stats, "strength");
+        Intelligence = Int(stats, "intelligence");
+        Agility = Int(stats, "agility");
+        Class = Int(stats, "class");
+        WeaponStrength = Int(weapon, "strength");
+        WeaponAgility = Int(weapon, "agility");
+        DamageType = Math.Clamp(Int(weapon, "damage_type", 1), 1, 3);
+        Cost = Int(weapon, "cost");
+        CostKind = Int(weapon, "cost_kind");
+        Blade = BattleGear.FromJson(weapon);
+        Shield = BattleGear.FromJson(stats["shield"] as JsonObject);
+        Accessory = BattleGear.FromJson(stats["accessory"] as JsonObject);
+        Reach = Int(stats, "reach");
+        Hostile = hostile;
+        Marked = marked;
+        Drawn = drawn;
+        Category = Int(weapon, "category");
+        DefaultLimb = Int(stats, "default_limb", -1);
+
+        if (weapon["range"] is JsonArray range && range.Count >= 3)
+            SetWeaponRange(range[0]?.GetValue<int>() ?? 0, range[1]?.GetValue<int>() ?? 0, range[2]?.GetValue<int>() ?? 0, range.Count > 3 ? range[3]?.GetValue<int>() ?? 0 : 0);
+
+        if (actorId != "slot:0")
+        {
+            var profiles = new List<(int Flags, int Speed)>();
+            if (stats["moves"] is JsonArray moves)
+                foreach (var node in moves)
+                    if (node is JsonArray pair && pair.Count >= 2)
+                        profiles.Add((pair[0]?.GetValue<int>() ?? 0, (pair[1]?.GetValue<int>() ?? 0) * 9 / 10));
+            int flags = 0;
+            foreach (var (f, _) in profiles) flags |= f;
+            Gait = (flags & 0x30) != 0 ? Gait.Fly : (flags & 0x08) != 0 ? Gait.Hop : Gait.Walk;
+            foreach (int mask in Gait switch { Gait.Fly => new[] { 0x30 }, Gait.Hop => new[] { 0x08 }, _ => new[] { 0x84, 0x42 } })
+            {
+                foreach (var (f, speed) in profiles)
+                    if ((f & mask) != 0) { Speed = Gait == Gait.Hop ? speed * 128 : speed; Runs = mask == 0x84; break; }
+                if (Speed > 0) break;
+            }
+        }
+
+        Centre = Int(characterDef, "centre", -200) * modelScale;
+        Girth = Int(characterDef, "girth", 63);
+        Height = Int(characterDef, "height", 128);
+        CollisionRadius = Int(characterDef, "collision_radius");
+        CollisionHeight = Int(characterDef, "collision_height");
+
+        Immunity = (uint)Long(stats, "immunity");
+        if ((Immunity & 0x80000000) != 0) Status = 0x80000000;
+        long ai = Long(stats, "ai");
+        LastResorts = Bool(stats, "last_resorts");
+        WeighsLightly = Bool(stats, "weighs_lightly");
+        RecoveryBonus = Int(stats, "recovery");
+        if (stats["slowing_limbs"] is JsonArray slowing && slowing.Count == 2)
+            SlowingLimbs = (slowing[0]?.GetValue<int>() ?? 0, slowing[1]?.GetValue<int>() ?? 0);
+        Routes = (ai & 1 << 14) != 0;
+
+        if (stats["limbs"] is JsonArray limbs)
+        {
+            for (int i = 0; i < limbs.Count; i++)
+            {
+                if (limbs[i] is not JsonObject record) continue;
+                int hp = Int(record, "hp");
+                if (hp == 0) continue;
+                var limb = new BattleLimb
+                {
+                    Hp = hp,
+                    MaxHp = hp,
+                    Agility = Int(record, "agility"),
+                    Armour = BattleGear.FromJson(record["armour"] as JsonObject),
+                    ChainEvasion = Int(record, "chain_evasion"),
+                    Bone = limbBones != null && i < limbBones.Count ? limbBones[i] : -1,
+                    Part = limbParts != null && i < limbParts.Count ? limbParts[i] : 0,
+                };
+                if (record["types"] is JsonArray types) for (int k = 0; k < Math.Min(4, types.Count); k++) limb.Types[k] = types[k]?.GetValue<int>() ?? 0;
+                if (record["affinities"] is JsonArray affs) for (int k = 0; k < Math.Min(8, affs.Count); k++) limb.Affinities[k] = affs[k]?.GetValue<int>() ?? 0;
+                if (record["split"] is JsonArray split) for (int k = 0; k < Math.Min(6, split.Count); k++) limb.Split[k] = split[k]?.GetValue<int>() ?? 0;
+                if (record["actions"] is JsonArray acts) for (int k = 0; k < Math.Min(4, acts.Count); k++) limb.Actions[k] = acts[k]?.GetValue<int>() ?? 0;
+                while (Limbs.Count < i) Limbs.Add(new BattleLimb());
+                Limbs.Add(limb);
+            }
+        }
+
+        Side = actorId == "slot:0" ? 1 : actorId == "slot:1" ? 2 : stance switch { 1 => 2, 2 => 4, _ => 8 };
+        Index = actorId.StartsWith("slot:", StringComparison.Ordinal) && int.TryParse(actorId[5..], out int slot) && slot is >= 0 and < 16 ? slot : 16;
+        return ((uint)ai, Side is 1 or 4);
     }
 
     public string Name = "";
@@ -241,6 +449,14 @@ public class BattleFighter
     public string BattleSet = "battle";
     public string OwnWeapon = "";
     public bool Suspended;
+    public Gait Gait;
+    public IEnemyActorBody? Body;
+    public FieldPlayer? Mover;
+    public Vector3 HopTo;
+    public int Telegraph => Mind?.Token ?? 0;
+    public int Alert => Mind?.AfterRelease ?? 0;
+    public Vector3 Origin => Cube ? Body!.Position + new Vector3(0, 64 - 150, 0) : Body!.Position;
+    public bool BodyBusy => Mover is { Busy: true } || HopState != 0 || Mind is { Settling: not 0 } or { Settled: true } or { Jump: not 0 };
 
     /// <summary>Restores up to <paramref name="amount"/> hit points, never past its most; returns what it restored.</summary>
     public int Heal(int amount) { int healed = Math.Clamp(amount, 0, MaxHp - Hp); Hp += healed; return healed; }

@@ -14,6 +14,18 @@ public interface IFieldActorBody
     void Queue(string clip, int blendFrames);
 }
 
+/// <summary>Extended actor body surface used by the portable enemy AI and movement controller.</summary>
+public interface IEnemyActorBody : IFieldActorBody
+{
+    new float Facing { get; set; }
+    int Character { get; }
+    float? HeldYaw { get; set; }
+    string CurrentClip { get; }
+    bool ClipEnded { get; }
+    bool HasClip(string clip);
+    float FacingToward(Vector3 point);
+}
+
 /// <summary>
 /// A character on foot, on the retail 30 Hz clock in map units (y down, 4096 units per turn): Ashley under the
 /// player's control, or an enemy closing in, as BATTLE.PRG moves every actor by one routine (0x800a5280) that its

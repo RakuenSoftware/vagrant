@@ -5,8 +5,9 @@ using System.IO;
 using Godot;
 using Wol.Games.Vagrant.Title;
 using Wol.Engine;
+using Wol.Engine.Audio;
+using Wol.Engine.Host;
 using Wol.Games.Vagrant.Runtime;
-using Wol.Games.Vagrant.Scenes.Title;
 
 namespace Wol.Games.Vagrant.Tests;
 
@@ -17,7 +18,9 @@ namespace Wol.Games.Vagrant.Tests;
 /// </summary>
 public partial class TitleSequenceContracts : Node
 {
-    private TitleSequence _title = null!;
+    private GodotGameHost _host = null!;
+    private VagrantTitleController _title = null!;
+    private Scenes.Field.FieldView? _demo;
     private IEnumerator<int>? _script;
     private int _wait;
     private string _capture = "";
@@ -40,9 +43,23 @@ public partial class TitleSequenceContracts : Node
             // The contract keeps running while the scene manager pauses the tree for New Game's scene change.
             ProcessMode = ProcessModeEnum.Always;
             GetNode<SceneManager>("/root/SceneManager").SetLoadingImage(content.LoadingImage(), new Vector2(320, 240));
-            _title = GD.Load<PackedScene>("res://scenes/title/title.tscn").Instantiate<TitleSequence>();
-            _title.ProcessMode = ProcessModeEnum.Pausable;
-            AddChild(_title);
+            _host = GD.Load<PackedScene>(VagrantApp.TitleScene).Instantiate<GodotGameHost>();
+            _host.ProcessMode = ProcessModeEnum.Pausable;
+            AddChild(_host);
+            var app = (VagrantApp)_host.App;
+            _title = app.Title!;
+            app.OnStartDemo = (zone, map) =>
+            {
+                _demo = GD.Load<PackedScene>(VagrantApp.FieldScene).Instantiate<Scenes.Field.FieldView>();
+                _demo.StartZone = zone;
+                _demo.StartMap = map;
+                _demo.Flags[13] = _demo.Flags[14] = 1;
+                _demo.KeepScene = true;
+                AddChild(_demo);
+            };
+            _title.DemoFinishedCheck = () => _demo != null && (_demo.Settled || _demo.GameEnded);
+            _title.DemoFailureCheck = () => _demo?.Failure ?? "";
+            _title.OnEndDemo = () => { if (_demo != null) { RemoveChild(_demo); _demo.QueueFree(); _demo = null; } };
             _script = Script();
         }
     }
@@ -69,8 +86,8 @@ public partial class TitleSequenceContracts : Node
         _script = null;
         foreach (string action in new[] { "ps_circle", "ps_cross", "ps_start", "ps_up", "ps_down" }) Input.ActionRelease(action);
         // The menu's walk turns the wheel and picks, so its sounds must have played.
-        if (error.Length == 0 && IsInstanceValid(_title) && _title.MenuSounds == 0) error = "the title menu played no sounds";
-        if (IsInstanceValid(_title)) GD.Print($"TITLE: {_title.MenuSounds} menu sounds played");
+        if (error.Length == 0 && IsInstanceValid(_host) && _title.MenuSounds == 0) error = "the title menu played no sounds";
+        if (IsInstanceValid(_host)) GD.Print($"TITLE: {_title.MenuSounds} menu sounds played");
         if (error.Length == 0) GD.Print("TITLE_SEQUENCE_OK: " + string.Join(" > ", _screens));
         else GD.PrintErr("TITLE_SEQUENCE_FAILED: " + error + " (screens " + string.Join(" > ", _screens) + ")");
         Scenes.Field.FieldView.ReleaseSaves();
@@ -193,13 +210,13 @@ public partial class TitleSequenceContracts : Node
         Capture("09_settings_dialog");
         var audio = GetNode<AudioSettings>("/root/AudioSettings");
         float volume = audio.Volume;
-        _title.VolumeSlider.Value = 50;
+        _host.VolumeSlider.Value = 50;
         Expect(Math.Abs(audio.Volume - 0.5f) < 0.001f, "the volume slider did not change the master volume");
-        _title.VolumeSlider.Value = volume * 100;
+        _host.VolumeSlider.Value = volume * 100;
         // The shared controls panel: Triangle rebinds to J through it, and Reset brings the project's keys back. The
         // panel saves as it goes, so the player's preferences are put back afterwards.
         byte[]? preferences = Godot.FileAccess.FileExists(Wol.Engine.Display.DisplaySettings.Preferences) ? Godot.FileAccess.GetFileAsBytes(Wol.Engine.Display.DisplaySettings.Preferences) : null;
-        var controls = _title.GetNode<Wol.Engine.Controls.ControlsSettings>("Settings/Tabs/Controls/Controls");
+        var controls = _host.GetNode<Wol.Engine.Controls.ControlsSettings>("Settings/Tabs/Controls/Controls");
         bool HasKey(string action, Key key) => System.Linq.Enumerable.Any(InputMap.ActionGetEvents(action), e => e is InputEventKey k && k.PhysicalKeycode == key);
         var defaults = new List<long>();
         foreach (var e in InputMap.ActionGetEvents("ps_triangle")) if (e is InputEventKey k) defaults.Add((long)k.PhysicalKeycode);
@@ -209,7 +226,7 @@ public partial class TitleSequenceContracts : Node
         Input.ParseInputEvent(new InputEventKey { Keycode = Key.J, PhysicalKeycode = Key.J, Pressed = false });
         yield return 2;
         Expect(!controls.Waiting && HasKey("ps_triangle", Key.J) && _title.SettingsOpen, "the controls panel did not rebind Triangle to J");
-        var tabs = _title.GetNode<TabContainer>("Settings/Tabs");
+        var tabs = _host.GetNode<TabContainer>("Settings/Tabs");
         tabs.CurrentTab = 1;
         // The captured frame lags what was just set by a few frames.
         yield return 30;
@@ -251,7 +268,7 @@ public partial class TitleSequenceContracts : Node
             Expect(_title.MenuSounds > 0, "the title menu played no sounds");
             // Unlike the full check, this stops during active movie playback. Let the title's
             // normal exit release its media resources before asking the engine to shut down.
-            _title.QueueFree();
+            _host.QueueFree();
             yield return 2;
             Finish(""); yield break;
         }
@@ -259,19 +276,19 @@ public partial class TitleSequenceContracts : Node
         foreach (int f in Until(() => _title.Screen == "attract", TitleFlow.IntroMusicFrames + TitleFlow.IdleFrames + 200, "the idle timeout")) yield return f;
         foreach (int zone in new[] { 20, 2 })
         {
-            foreach (int f in Until(() => _title.Demo != null, TitleFlow.LeaveFrames + 10, "the field demo")) yield return f;
-            Expect(_title.Demo!.Zone == zone && _title.Demo.Map == (zone == 20 ? 0 : 1), "the idle demos did not alternate in retail order");
-            Expect(_title.Demo.Flags[13] == 1 && _title.Demo.Flags[14] == 1, "the field demo flags were not set");
-            GD.Print($"TITLE: retail demo {zone},{_title.Demo.Map} started");
+            foreach (int f in Until(() => _demo != null, TitleFlow.LeaveFrames + 10, "the field demo")) yield return f;
+            Expect(_demo!.Zone == zone && _demo.Map == (zone == 20 ? 0 : 1), "the idle demos did not alternate in retail order");
+            Expect(_demo.Flags[13] == 1 && _demo.Flags[14] == 1, "the field demo flags were not set");
+            GD.Print($"TITLE: retail demo {zone},{_demo.Map} started");
             yield return 120;
             Capture($"demo_{zone:d2}");
             foreach (int f in Until(() => _title.Screen == "intro", 60 * 600, "the field demo to finish without input")) yield return f;
-            Expect(_title.Demo == null, "the demo field survived its return to the title");
+            Expect(_demo == null, "the demo field survived its return to the title");
             GD.Print($"TITLE: retail demo {zone} completed without input");
             foreach (int f in Until(() => _title.Screen == "menu", TitleFlow.IntroPictureFrames + 10, "the intro after the demo")) yield return f;
             foreach (int f in Until(() => _title.Screen == "attract", TitleFlow.IntroMusicFrames + TitleFlow.IdleFrames + 200, "the next idle demo")) yield return f;
         }
-        foreach (int f in Until(() => _title.Demo != null, TitleFlow.LeaveFrames + 10, "the interruptible demo")) yield return f;
+        foreach (int f in Until(() => _demo != null, TitleFlow.LeaveFrames + 10, "the interruptible demo")) yield return f;
         foreach (int f in Press("ps_l1")) yield return f;
         foreach (int f in Until(() => _title.Screen == "intro", 10, "a shoulder button to leave the demo")) yield return f;
         Expect(!_screens.GetRange(1, _screens.Count - 1).Contains("publisher"), "the logos played again after the first title visit");

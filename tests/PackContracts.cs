@@ -71,11 +71,11 @@ public partial class PackContracts : Node
         if (ItemName(content, 1) != "Prueba") throw new InvalidOperationException($"Enabled, the pack's file must be read: item 1 is {ItemName(content, 1)}.");
 
         // The Settings window's Packs tab: the pack's switch turned off applies when the window closes.
-        var settings = new SettingsDialog { Name = "Settings" };
+        var settings = new Wol.Engine.Display.GameSettingsDialog { Name = "Settings", PackStore = content };
         AddChild(settings);
         bool applied = false;
         settings.PacksApplied += () => applied = true;
-        settings.Open();
+        settings.OpenSettings(false);
         var toggle = settings.GetNode<CheckButton>("Tabs/Packs/Packs/List/fixture/Enabled");
         if (!toggle.ButtonPressed) throw new InvalidOperationException("The Packs tab must show the enabled pack switched on.");
         toggle.ButtonPressed = false;
@@ -93,7 +93,7 @@ public partial class PackContracts : Node
             var pack = content.Packs.Packs.Single(known => known.Id == id);
             foreach (var (key, asset) in pack.Assets)
                 if (content.Field.DiscFile(key["disc/".Length..]) != asset.Path) throw new InvalidOperationException($"{key} is not read from the pack.");
-            string video = content.IntroVideo.File;
+            string video = content.Field.DiscFile("MOV/TITLE.STR");
             if (pack.Assets.TryGetValue("disc/MOV/TITLE.STR", out var movie) && video != movie.Path)
                 throw new InvalidOperationException("The intro movie must play the pack's MOV/TITLE.STR: " + video);
             GD.Print($"PACK_CONTRACTS_REAL: {id} stands in {pack.Assets.Count} files; intro movie {video}");

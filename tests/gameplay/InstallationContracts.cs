@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.IO;
-using Wol.Engine.Install;
+using Wol.Engine.PS1;
 using Wol.Games.Vagrant.Installation;
 
 internal static class InstallationContracts

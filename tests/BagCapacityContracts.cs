@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
+using System.Text.Json.Nodes;
 using Godot;
+using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Scenes.Field;
 using GArray = Godot.Collections.Array;
 using GDictionary = Godot.Collections.Dictionary;
@@ -32,9 +34,9 @@ public partial class BagCapacityContracts : Node
             // Deliberate capacity fixture: every armour slot and MISC type slot is occupied.
             _view.Equipment.Clear();
             _view.Items.Clear();
-            for (int i = 0; i < GadgetBag.Limits[4]; i++)
-                _view.Equipment.Add(new GDictionary { ["kind"] = "armour", ["record"] = new GDictionary { ["id"] = 195, ["category"] = 5 } });
-            for (int i = 0; i < GadgetBag.Limits[6]; i++) _view.Items[323 + i] = 2;
+            for (int i = 0; i < WorkshopRules.BagLimits[4]; i++)
+                _view.Equipment.Add(new JsonObject { ["kind"] = "armour", ["record"] = new JsonObject { ["id"] = 195, ["category"] = 5 } });
+            for (int i = 0; i < WorkshopRules.BagLimits[6]; i++) _view.Items[323 + i] = 2;
             var contents = new GArray
             {
                 new GDictionary { ["kind"] = "armour", ["record"] = new GDictionary { ["id"] = 196, ["category"] = 5 } },
@@ -45,8 +47,8 @@ public partial class BagCapacityContracts : Node
             var chest = new GDictionary { ["index"] = 63, ["contents"] = contents };
             _view.Flags[0x3ff] = 0;
             _view.Flags[0x1B6 + 470] = 0;
-            var menu = _view.GetNode<FieldMenu>("Hud/Menu");
-            menu.OpenChest(chest);
+            var menu = _view.Menu;
+            _view.OpenChestMenu(chest);
             menu.Step(key => key == "ps_circle");
             if (contents.Count != 4 || _view.BagCounts()[4] != 16)
                 throw new InvalidOperationException("GET exceeded the armour limit or removed a refused entry");

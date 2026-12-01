@@ -34,7 +34,7 @@ public partial class BodyCollisionContracts : Node
             var node = new Node3D();
             AddChild(node);
             var actor = new EventActor("slot:15", 0, node);
-            var other = battle.Enlist(actor, _view.Content.Data("player"), true, false, false);
+            var other = battle.Enlist(actor, _view.Content.Field.Data("player")!, true, false, false);
             if (ashley.CollisionRadius != 35 || ashley.CollisionHeight != 208 || other.CollisionRadius != 35 || other.CollisionHeight != 208)
                 throw new InvalidOperationException("the owned Ashley SHP body bounds did not decode");
             actor.Visible = true;

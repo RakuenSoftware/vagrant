@@ -22,5 +22,6 @@
     <ProjectReference Include="gameplay/Vagrant.Gameplay.csproj" />
   </ItemGroup>
   <Import Project="$(WolEngineSdkRoot)/WolEngine.props" />
+  <Import Project="$(WolEngineCoreRoot)/WolEngine.PS1.props" />
   <Import Project="$(WolEngineSdkRoot)/GodotApi.props" />
 </Project>

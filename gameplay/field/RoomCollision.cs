@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Text.Json.Nodes;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -32,6 +33,29 @@ public sealed class RoomCollision
         _marks = marks;
         _ceilings = ceilings;
         _zoneLinks = zoneLinks ?? Array.Empty<uint>();
+    }
+
+    public void LoadFromJson(JsonObject? room)
+    {
+        var floor = room?["floor"] as JsonObject;
+        int columns = floor?["columns"]?.GetValue<int>() ?? 0;
+        int rows = floor?["rows"]?.GetValue<int>() ?? 0;
+        var rawHeights = floor?["heights"] as JsonArray;
+        var heights = new float[rawHeights?.Count ?? 0];
+        for (int i = 0; i < heights.Length; i++) heights[i] = rawHeights![i]?.GetValue<float>() ?? 0;
+        var rawAttributes = room?["tile_attributes"] as JsonArray;
+        var attributes = new long[rawAttributes?.Count ?? 0];
+        for (int i = 0; i < attributes.Length; i++) attributes[i] = rawAttributes![i]?.GetValue<long>() ?? 0;
+        var rawMarks = floor?["marks"] as JsonArray;
+        var marks = new bool[rawMarks?.Count ?? 0];
+        for (int i = 0; i < marks.Length; i++) marks[i] = (rawMarks![i]?.GetValue<int>() ?? 0) != 0;
+        var rawCeilings = floor?["ceilings"] as JsonArray;
+        var ceilings = new int[rawCeilings?.Count ?? 0];
+        for (int i = 0; i < ceilings.Length; i++) ceilings[i] = rawCeilings![i]?.GetValue<int>() ?? 0;
+        var rawLinks = room?["zone_links"] as JsonArray;
+        var links = new uint[rawLinks?.Count ?? 0];
+        for (int i = 0; i < links.Length; i++) links[i] = (uint)(rawLinks![i]?.GetValue<long>() ?? 0);
+        Load(columns, rows, heights, attributes, marks, ceilings, links);
     }
 
     /// <summary>A blocked tile has blocking class 5 (bits 10 to 12 of its attributes); unblocking makes it plain floor.</summary>

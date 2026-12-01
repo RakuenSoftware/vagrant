@@ -148,7 +148,7 @@ class DesktopRelease:
         with tempfile.TemporaryDirectory(prefix="vagrant-projection-", dir=self.cache, ignore_cleanup_errors=True) as temporary:
             stage = Path(temporary)
             for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg",
-                         "runtime", "gameplay", "scenes", "tests"):
+                         "EngineBootstrap.cs", "gameplay", "scenes", "tests"):
                 source = self.root / name
                 if source.is_dir():
                     shutil.copytree(source, stage / name, ignore=shutil.ignore_patterns("bin", "obj"))
@@ -437,7 +437,7 @@ class DesktopRelease:
         # failed build: the stage is a cache, and the next build makes another.
         with tempfile.TemporaryDirectory(prefix="vagrant-export-", dir=self.cache, ignore_cleanup_errors=True) as temp:
             stage = Path(temp)
-            for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg", "runtime", "gameplay", "scenes"):
+            for name in ("project.godot", "Vagrant.csproj", "Vagrant.sln", "global.json", "Directory.Build.props", "export_presets.cfg", "EngineBootstrap.cs", "gameplay", "scenes"):
                 source = self.root / name
                 if source.is_dir():
                     shutil.copytree(source, stage / name, ignore=shutil.ignore_patterns("bin", "obj"))

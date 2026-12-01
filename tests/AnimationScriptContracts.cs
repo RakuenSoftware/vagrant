@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text.Json.Nodes;
 using Godot;
+using Wol.Engine.Models;
 using Wol.Engine.World;
 using Wol.Games.Vagrant.Installation;
 using Wol.Games.Vagrant.Scenes.Field;
@@ -65,27 +66,26 @@ public partial class AnimationScriptContracts : Node
                     if(importedClip.TrackGetType(track)==Animation.TrackType.Position3D && Math.Abs(importedClip.PositionTrackInterpolate(track,importedClip.Length).X-3)>.00001)
                         throw new InvalidOperationException("The final held pose was lost in the glTF round trip.");
             }
-            adapter=new FieldView();adapter.Actors["0"]=actor;
-            const BindingFlags hidden=BindingFlags.Instance|BindingFlags.NonPublic;
-            var cached=(Dictionary<int,Godot.Collections.Dictionary>)typeof(FieldView).GetField("_clipEvents",hidden)!.GetValue(adapter)!;
-            cached[0]=Json.ParseString(events.ToJsonString()).AsGodotDictionary();
-            var step=typeof(FieldView).GetMethod("RunClipScript",hidden)!;
+            var def=new JsonObject { ["events"] = events };
             foreach(bool controlled in new[]{false,true})
             {
-                typeof(FieldView).GetProperty("Controlled")!.SetValue(adapter,controlled);
                 actor.ScriptClip="";actor.ScriptFrame=-1;
                 if(!actor.Animate("base_13",0))throw new InvalidOperationException("Cannot start the first walking phase.");
                 var phases=new List<string>{"base_13"};
                 for(int tick=0;tick<480;tick++)
                 {
-                    field.AdvancePresentation();step.Invoke(adapter,new object[]{actor});
+                    field.AdvancePresentation();
+                    string clip=actor.Player!.AssignedAnimation;
+                    var (nextClip, weaponOut)=Wol.Games.Vagrant.Field.ActorClipScript.StepScriptFromJson(def, clip, clip.Length > 0 ? actor.ClipFrame(clip) : 0, controlled, ref actor.ScriptClip, ref actor.ScriptFrame);
+                    if(weaponOut is { } shown) actor.WeaponOut=shown;
+                    if(nextClip!=null) actor.Animate(nextClip, 0);
                     string current=actor.Player!.AssignedAnimation;
                     if(current!=phases[^1])phases.Add(current);
                 }
                 if(phases.Count<5 || phases.Where((s,i)=>s!=(i%2==0?"base_13":"base_14")).Any())
                     throw new InvalidOperationException($"Walking repeated one foot phase or missed the end-frame command (controlled={controlled}).");
             }
-            adapter.Free();adapter=null;field.Free();field=null;
+            field.Free();field=null;
             // A closed bipyramid has 24 edges without seam/pole degeneracies.
             var vertices=new List<Vector3>{new(0,1,0),new(0,-1,0)};
             for(int i=0;i<8;i++)vertices.Add(new Vector3(Mathf.Cos(i*Mathf.Tau/8),0,Mathf.Sin(i*Mathf.Tau/8)));

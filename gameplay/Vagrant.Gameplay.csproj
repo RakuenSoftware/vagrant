@@ -17,4 +17,5 @@
     <EmbeddedResource Include="installation/retail_digests.json" LogicalName="Wol.Games.Vagrant.Installation.RetailDigests" />
   </ItemGroup>
   <Import Project="$(WolEngineCoreRoot)/WolEngine.Core.props" />
+  <Import Project="$(WolEngineCoreRoot)/WolEngine.PS1.props" />
 </Project>

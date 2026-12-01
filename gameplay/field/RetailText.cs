@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Nodes;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -31,4 +32,24 @@ public static class RetailText
         }
         return text;
     }
+
+    public static string Fill(JsonObject? entry, string[]? strings = null, int[]? numbers = null)
+    {
+        if (entry == null) return "";
+        string text = entry["text"]?.GetValue<string>() ?? "";
+        if (entry["tokens"] is not JsonArray rawTokens || rawTokens.Count == 0) return text;
+        var tokens = new RetailTextToken[rawTokens.Count];
+        for (int i = 0; i < rawTokens.Count; i++)
+        {
+            if (rawTokens[i] is not JsonObject t) continue;
+            tokens[i] = new RetailTextToken(
+                t["offset"]?.GetValue<int>() ?? 0,
+                t["slot"]?.GetValue<int>() ?? 0,
+                t["kind"]?.GetValue<string>() ?? "");
+        }
+        return Fill(text, tokens, strings, numbers);
+    }
+
+    public static string Entry(JsonArray? list, int index, params string[] values) =>
+        list != null && index >= 0 && index < list.Count ? Fill(list[index] as JsonObject, values) : "";
 }
