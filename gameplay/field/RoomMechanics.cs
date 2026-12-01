@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Text.Json.Nodes;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -117,6 +118,120 @@ public sealed class RoomMechanics
         Platforms.Clear();
         PlatformsFrozen = false;
         PlatformHold = 0;
+    }
+
+    public void LoadGroupScriptsFromJson(JsonArray? scripts, Func<int, IntVector3?>? initialPosition = null)
+    {
+        GroupScripts.Clear();
+        if (scripts == null) return;
+        foreach (var node in scripts)
+        {
+            if (node is not JsonObject record) continue;
+            var groups = record["groups"] as JsonArray;
+            int groupCount = groups?.Count ?? 0;
+            for (int g = 0; g < Math.Max(1, groupCount); g++)
+            {
+                var script = new RoomGroupScript
+                {
+                    Index = record["index"]?.GetValue<int>() ?? 0,
+                    Running = record["running"]?.GetValue<bool>() ?? false,
+                    Group = g < groupCount ? groups![g]?.GetValue<int>() ?? -1 : -1,
+                };
+                if (record["commands"] is JsonArray commands)
+                {
+                    foreach (var cmdNode in commands)
+                    {
+                        if (cmdNode is not JsonObject entry) continue;
+                        var list = entry["args"] as JsonArray;
+                        var numbers = new int[list?.Count ?? 0];
+                        for (int i = 0; i < numbers.Length; i++) numbers[i] = list![i]?.GetValue<int>() ?? 0;
+                        script.Commands.Add((entry["op"]?.GetValue<int>() ?? 0, numbers));
+                    }
+                }
+                if (initialPosition?.Invoke(script.Group) is { } pos) script.Position = pos;
+                GroupScripts.Add(script);
+            }
+        }
+    }
+
+    public void LoadSwingsFromJson(JsonArray? swings, JsonArray? chests, Func<int, int> flagValue)
+    {
+        Swings.Clear();
+        if (swings != null)
+        {
+            foreach (var node in swings)
+            {
+                if (node is not JsonObject record) continue;
+                Swings.Add(new RoomSwing
+                {
+                    Index = record["index"]?.GetValue<int>() ?? 0,
+                    Group = record["group"]?.GetValue<int>() ?? 0,
+                    Axis = record["axis"]?.GetValue<string>() ?? "y",
+                    Running = record["running"]?.GetValue<bool>() ?? false,
+                    Fresh = true,
+                    Accel = record["accel"]?.GetValue<int>() ?? 0,
+                    Damping = record["damping"]?.GetValue<int>() ?? 0,
+                    Target = record["target"]?.GetValue<int>() ?? 0,
+                    Start = record["start"]?.GetValue<int>() ?? 0,
+                    Velocity = record["velocity"]?.GetValue<int>() ?? 0,
+                });
+            }
+        }
+        if (chests != null)
+        {
+            foreach (var node in chests)
+            {
+                if (node is not JsonObject chest) continue;
+                int index = chest["index"]?.GetValue<int>() ?? -1;
+                if (index >= 0 && index < 0x40 && flagValue(0x3C0 + index) != 0)
+                    OpenLid(chest["object"]?.GetValue<int>() ?? -1, true);
+            }
+        }
+    }
+
+    public void LoadPlatformsFromJson(JsonArray? platforms, int arrivalLevel)
+    {
+        Platforms.Clear();
+        PlatformsFrozen = false;
+        PlatformHold = 0;
+        if (platforms != null)
+        {
+            static Vector3 ReadVec(JsonArray a) => new(a[0]?.GetValue<float>() ?? 0, a[1]?.GetValue<float>() ?? 0, a[2]?.GetValue<float>() ?? 0);
+            foreach (var node in platforms)
+            {
+                if (node is not JsonObject record) continue;
+                var platform = new MovingPlatform
+                {
+                    Group = record["group"]?.GetValue<int>() ?? 0,
+                    Off = record["off"]?.GetValue<bool>() ?? false,
+                    Lift = record["lift"]?.GetValue<bool>() ?? false,
+                    Target = record["target"]?.GetValue<int>() ?? 0,
+                    Forward = record["forward"]?.GetValue<bool>() ?? true,
+                    Leg = record["leg"]?.GetValue<int>() ?? 0,
+                    DoorStop = record["door_stop"]?.GetValue<int>() ?? 0,
+                    Attributes = record["attributes"]?.GetValue<long>() ?? 0,
+                    Position = record["start"] is JsonArray start ? ReadVec(start) : Vector3.Zero,
+                };
+                if (record["waypoints"] is JsonArray waypoints)
+                    foreach (var wp in waypoints)
+                        if (wp is JsonArray p && p.Count >= 4)
+                            platform.Waypoints.Add((ReadVec(p), p[3]?.GetValue<int>() ?? 0));
+                if (record["legs"] is JsonArray legs)
+                    foreach (var lg in legs)
+                        if (lg is JsonArray l && l.Count >= 4)
+                            platform.Legs.Add((ReadVec(l), l[3]?.GetValue<int>() ?? 0));
+                platform.Last = platform.Waypoints.Count - 1;
+                if (record["footprint"] is JsonArray fp && fp.Count == 6)
+                {
+                    platform.HasFootprint = true;
+                    (platform.MinX, platform.MaxX, platform.Top, platform.MinZ, platform.MaxZ) = (
+                        fp[0]?.GetValue<int>() ?? 0, fp[1]?.GetValue<int>() ?? 0, fp[2]?.GetValue<int>() ?? 0,
+                        fp[4]?.GetValue<int>() ?? 0, fp[5]?.GetValue<int>() ?? 0);
+                }
+                Platforms.Add(platform);
+            }
+        }
+        ActivateArrivalPlatform(arrivalLevel);
     }
 
     public void ActivateArrivalPlatform(int arrivalLevel)

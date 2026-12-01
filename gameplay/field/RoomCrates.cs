@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Text.Json.Nodes;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -45,6 +46,33 @@ public sealed class RoomCrates
     {
         _crates.Clear();
         _carried = null;
+    }
+
+    public void LoadFromJson(
+        JsonArray? crates,
+        Func<string, bool> hasActor,
+        Func<int, int> flagValue,
+        Action<string, bool> setVisible,
+        Func<int, int, float> tileGround,
+        Action<RoomCrate> onPlaced)
+    {
+        Clear();
+        if (crates == null) return;
+        foreach (var node in crates)
+        {
+            if (node is not JsonObject record) continue;
+            string id = (record["id"]?.GetValue<int>() ?? 0).ToString();
+            if (!hasActor(id)) continue;
+            int flag = flagValue(record["flag"]?.GetValue<int>() ?? 0);
+            bool present = flag >= (record["flag_min"]?.GetValue<int>() ?? 0) && flag <= (record["flag_max"]?.GetValue<int>() ?? 0);
+            setVisible(id, present);
+            if (!present) continue;
+            var tile = record["tile"] as JsonArray;
+            int x = tile?[0]?.GetValue<int>() ?? 0, z = tile?[1]?.GetValue<int>() ?? 0;
+            var crate = Add(id, record["kind"]?.GetValue<int>() ?? 0, x, z, record["moves"]?.GetValue<int>() ?? 0,
+                record["orientation"]?.GetValue<int>() ?? -1, record["stack"]?.GetValue<int>() ?? 0, tileGround(x, z));
+            onPlaced(crate);
+        }
     }
 
     public RoomCrate Add(string id, int kind, int x, int z, int moves, int orientation, int stack, float ground)

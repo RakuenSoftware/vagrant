@@ -5,7 +5,7 @@ using System.Linq;
 using Godot;
 using Wol.Engine.Flow;
 using Wol.Games.Vagrant.Field;
-using Wol.Engine.Install;
+using Wol.Engine.PS1;
 using Wol.Games.Vagrant.Installation;
 
 namespace Wol.Games.Vagrant.Tests;

@@ -2,6 +2,10 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using Wol.Engine.Imaging;
+using Wol.Engine.World;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -10,7 +14,11 @@ public readonly record struct WeatherRoomConfig(
     int IntensityLow, int IntensityHigh, int DirectionLow, int DirectionHigh, int PitchLow, int PitchHigh,
     int RateDirection, int RateIntensity, int RatePitch);
 
-public readonly record struct WeatherStreak(Vector3 Head, Vector3 Tail, bool Ember);
+public readonly record struct WeatherStreak(Vector3 Head, Vector3 Tail, bool Ember)
+{
+    public Rgba32 BrightColour => Ember ? new(192, 64, 64, 255) : new(48, 48, 64, 255);
+    public Rgba32 DimColour => Ember ? new(32, 8, 32, 255) : new(16, 16, 50, 255);
+}
 
 /// <summary>
 /// Authoritative 30 Hz room weather simulation (BATTLE.PRG 0x80090EEC): rain streaks falling through the room's
@@ -25,6 +33,7 @@ public sealed class WeatherState
     private readonly float[] _emberSpeeds = new float[MaximumDrops];
     private readonly Random _random = new(0x5a17);
     private readonly List<WeatherStreak> _streaks = new();
+    private readonly List<PortableLine> _lines = new();
     private int _type, _capacity, _tick, _frames, _time;
     private float _intensity, _yaw, _pitch;
     private (float Intensity, float Yaw, float Pitch) _from, _to;
@@ -37,6 +46,20 @@ public sealed class WeatherState
 
     public IReadOnlyList<WeatherStreak> Streaks => _streaks;
 
+    public void PresentTo(IPortableFieldPresentation? field, float unitsPerMetre, uint layerMask)
+    {
+        if (field == null) return;
+        _lines.Clear();
+        float inv = 1f / unitsPerMetre;
+        foreach (var s in _streaks)
+        {
+            var head = new Vector3(s.Head.X * inv, -s.Head.Y * inv, -s.Head.Z * inv);
+            var tail = new Vector3(s.Tail.X * inv, -s.Tail.Y * inv, -s.Tail.Z * inv);
+            _lines.Add(new PortableLine(head, tail, s.BrightColour, s.DimColour));
+        }
+        field.DrawLines("weather", CollectionsMarshal.AsSpan(_lines), additive: true, layerMask: layerMask);
+    }
+
     public void Room(WeatherRoomConfig? weather)
     {
         _room = weather;
@@ -47,6 +70,27 @@ public sealed class WeatherState
         if (weather is not { } w) return;
         (_areaX, _areaZ, _areaW, _areaH) = (w.AreaX, w.AreaZ, w.AreaWidth, w.AreaHeight);
         Start(w.Type, w.IntensityLow, w.DirectionLow, w.PitchLow, 0);
+    }
+
+    public void LoadRoomFromJson(JsonObject? weather)
+    {
+        if (weather == null || weather["area"] is not JsonArray area || area.Count < 4) { Room(null); return; }
+        (int Low, int High) Range(string key)
+        {
+            if (weather[key] is not JsonArray range || range.Count < 2) return (0, 0);
+            int a = range[0]?.GetValue<int>() ?? 0, b = range[1]?.GetValue<int>() ?? 0;
+            return (Math.Min(a, b), Math.Max(a, b));
+        }
+        var rates = weather["rates"] as JsonArray;
+        int Rate(int i) => rates != null && i < rates.Count ? rates[i]?.GetValue<int>() ?? 3 : 3;
+        var intensity = Range("intensity");
+        var direction = Range("direction");
+        var pitch = Range("pitch");
+        Room(new WeatherRoomConfig(
+            weather["type"]?.GetValue<int>() ?? 0,
+            area[0]?.GetValue<int>() ?? 0, area[1]?.GetValue<int>() ?? 0, area[2]?.GetValue<int>() ?? 0, area[3]?.GetValue<int>() ?? 0,
+            intensity.Low, intensity.High, direction.Low, direction.High, pitch.Low, pitch.High,
+            Rate(0), Rate(1), Rate(2)));
     }
 
     /// <summary>Opcode 77: the weather's kind and intensity (0-15), its wind direction and fall angle, over some frames.</summary>

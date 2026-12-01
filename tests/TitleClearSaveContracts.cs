@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using Godot;
+using Wol.Engine.Host;
+using Wol.Games.Vagrant.Runtime;
 using Wol.Games.Vagrant.Scenes.Field;
-using Wol.Games.Vagrant.Scenes.Title;
+using Wol.Games.Vagrant.Title;
 
 namespace Wol.Games.Vagrant.Tests;
 
 /// <summary>Leaving the post-credits SAVE screens must retain existing files and return to the real title loop.</summary>
 public partial class TitleClearSaveContracts : Node
 {
-    private TitleSequence _title = null!;
+    private GodotGameHost _host = null!;
+    private VagrantTitleController _title = null!;
     private string _before = "";
     private int _frames, _menuFrames;
     private bool _cancelled;
@@ -25,8 +28,9 @@ public partial class TitleClearSaveContracts : Node
             if (FieldView.WriteCardFile(1, 1, 34, record) != Error.Ok) throw new InvalidOperationException("cannot seed the isolated existing card");
             _before = Json.Stringify(FieldView.ReadCardFile(1, 1)!);
             FieldView.PendingClearSave = record.Duplicate(true);
-            _title = GD.Load<PackedScene>(Wol.Games.Vagrant.Scenes.Startup.Startup.TitleScene).Instantiate<TitleSequence>();
-            AddChild(_title);
+            _host = GD.Load<PackedScene>(VagrantApp.TitleScene).Instantiate<GodotGameHost>();
+            AddChild(_host);
+            _title = ((VagrantApp)_host.App).Title ?? throw new InvalidOperationException("VagrantApp did not start its title controller");
         }
         catch (Exception error) { Fail(error.Message); }
     }

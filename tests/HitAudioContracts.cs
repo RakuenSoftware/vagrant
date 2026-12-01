@@ -19,7 +19,7 @@ public partial class HitAudioContracts : Node
             if (AudioServer.GetDriverName() == "Dummy") throw new InvalidOperationException("This check requires a real audio backend routed to a silent test sink.");
             var content = GetNode<RetailContent>("/root/RetailContent");
             if (!content.Installed) throw new InvalidOperationException(content.Failure);
-            driver = new SoundDriver { Name = "TestSound" }; AddChild(driver); content.Boot(driver);
+            driver = new SoundDriver { Name = "TestSound" }; AddChild(driver); content.Boot(driver.Inner);
             var (sequence, bank) = content.Music("music_016"); driver.PlayMusic(sequence, bank, 127);
             await ToSignal(GetTree().CreateTimer(1), SceneTreeTimer.SignalName.Timeout);
             var playback = (AudioStreamGeneratorPlayback)driver.GetNode<AudioStreamPlayer>("Output").GetStreamPlayback();
@@ -35,10 +35,10 @@ public partial class HitAudioContracts : Node
             var clock = Stopwatch.StartNew();
             for (int i = 0; i < 12; i++)
             {
-                var data = content.Data("effect_000");
-                var atlas = content.Texture(data["atlas"].AsString());
-                var effect = new FieldEffect(data, atlas, new FieldEffect.Entity { Point = Vector3.Zero }, new() { new() { Point = Vector3.Zero } }, 3) { Content = content.Field };
-                effect.Free();
+                var data = content.Field.Data("effect_000")!;
+                var atlas = content.Field.Image(data["atlas"]!.GetValue<string>());
+                var effect = new Field.FieldEffect(data, atlas, new Field.EffectEntity { Point = System.Numerics.Vector3.Zero }, new() { new() { Point = System.Numerics.Vector3.Zero } }, 3) { Content = content.Field };
+                effect.Dispose();
             }
             GD.Print($"HIT_PROFILE: twelve resident hit constructions took {clock.Elapsed.TotalMilliseconds:F1} ms");
             // A render/asset-load stall must not prevent the audio producer from running.
@@ -63,7 +63,7 @@ public partial class HitAudioContracts : Node
             driver.Stop(); driver.Free(); driver = null;
             for (int i = 0; i < 3; i++)
             {
-                driver = new SoundDriver(); AddChild(driver); content.Boot(driver); driver.PlayMusic(sequence, bank, 127);
+                driver = new SoundDriver(); AddChild(driver); content.Boot(driver.Inner); driver.PlayMusic(sequence, bank, 127);
                 await ToSignal(GetTree().CreateTimer(0.05), SceneTreeTimer.SignalName.Timeout);
                 if (driver.Failure.Length != 0) throw new InvalidOperationException(driver.Failure);
                 driver.Free(); driver = null;

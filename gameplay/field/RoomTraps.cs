@@ -2,6 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using Wol.Engine.World;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -29,7 +32,65 @@ public readonly record struct TrapStepResult(bool IsSavePoint, int SavePointLoca
 public sealed class RoomTraps
 {
     private readonly List<RoomTrap> _traps = new();
+    private readonly List<PortableTriangle> _triangles = new();
     private int _panelClock;
+
+    public void LoadFromJson(JsonObject? room, out string? panelTextureKey, out Vector4[] panelTiles)
+    {
+        Clear();
+        panelTextureKey = null;
+        panelTiles = Array.Empty<Vector4>();
+        if (room?["traps"] is JsonArray traps)
+        {
+            foreach (var node in traps)
+            {
+                if (node is not JsonObject trap || trap["tile"] is not JsonArray tile || tile.Count < 2) continue;
+                Add(tile[0]?.GetValue<int>() ?? 0, tile[1]?.GetValue<int>() ?? 0,
+                    trap["level"]?.GetValue<int>() ?? 0, trap["type"]?.GetValue<int>() ?? 0, trap["location"]?.GetValue<int>() ?? 0);
+            }
+        }
+        if (room?["trap_panel"] is JsonObject panel && panel["texture"]?.GetValue<string>() is { } texKey && panel["tiles"] is JsonArray tiles)
+        {
+            panelTextureKey = texKey;
+            panelTiles = new Vector4[tiles.Count];
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                var r = tiles[i] as JsonArray;
+                panelTiles[i] = new Vector4(r?[0]?.GetValue<float>() ?? 0, r?[1]?.GetValue<float>() ?? 0, r?[2]?.GetValue<float>() ?? 0, r?[3]?.GetValue<float>() ?? 0);
+            }
+        }
+    }
+
+    public void PresentPanelsTo(
+        IPortableFieldPresentation? field,
+        string key,
+        string? textureId,
+        Vector2 textureSize,
+        Vector4[] tiles,
+        bool trapsCleared,
+        Func<Vector3, float?> floorAt,
+        float unitsPerMetre,
+        float pull,
+        uint layerMask)
+    {
+        if (_traps.Count == 0 || field == null) return;
+        _triangles.Clear();
+        float inv = 1f / unitsPerMetre;
+        var size = textureSize.X > 0 && textureSize.Y > 0 ? textureSize : Vector2.One;
+        foreach (var draw in StepPanels(trapsCleared, tiles.Length))
+        {
+            float floor = floorAt(new Vector3(draw.X * 128, 0, draw.Z * 128)) ?? 0f;
+            Vector3 Corner(int dx, int dz) => new((draw.X * 128 + dx) * inv, -floor * inv, -(draw.Z * 128 + dz) * inv);
+            var tile = draw.Frame < tiles.Length ? tiles[draw.Frame] : default;
+            Vector2 Uv(float u, float v) => new((tile.X + u * tile.Z) / size.X, (tile.Y + v * tile.W) / size.Y);
+            float f = draw.Fade / 128f;
+            var shade = new Vector4(f, f, f, 1f);
+            Vector3 a = Corner(128, 128), b = Corner(0, 128), c = Corner(128, 0), d = Corner(0, 0);
+            _triangles.Add(new(textureId, PortableFieldBlend.Add, a, b, c, Uv(1, 1), Uv(0, 1), Uv(1, 0), shade, shade, shade, pull));
+            _triangles.Add(new(textureId, PortableFieldBlend.Add, b, d, c, Uv(0, 1), Uv(0, 0), Uv(1, 0), shade, shade, shade, pull));
+        }
+        field.DrawTriangles(key, CollectionsMarshal.AsSpan(_triangles), layerMask);
+    }
 
     public IReadOnlyList<RoomTrap> All => _traps;
 

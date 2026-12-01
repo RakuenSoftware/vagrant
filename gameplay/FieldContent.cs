@@ -145,7 +145,7 @@ public sealed class FieldContent : Wol.Games.Vagrant.Battle.IBattlePlannerRules
         {
             using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
             byte[] raw = System.IO.File.ReadAllBytes(file);
-            int size = Wol.Engine.Install.PlayStationDisc.RawSectorSize;
+            int size = Wol.Engine.PS1.PlayStationDisc.RawSectorSize;
             for (int at = 0; at + size <= raw.Length; at += size) hash.AppendData(raw, at + 16, size - 16);
             digest = raw.Length % size == 0 && Convert.ToHexStringLower(hash.GetHashAndReset()) == stream ? stream : "";
         }

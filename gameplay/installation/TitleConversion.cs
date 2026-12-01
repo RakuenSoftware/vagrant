@@ -61,12 +61,8 @@ public sealed class TitleConversion
 
 
     /// <summary>Converts a 15-bit PlayStation colour. Colour 0x0000 is the hardware's transparent texel.</summary>
-    public static Rgba32 ToColor(ushort value, bool transparentBlack)
-    {
-        int r = value & 31, g = (value >> 5) & 31, b = (value >> 10) & 31;
-        byte alpha = transparentBlack && value == 0 ? (byte)0 : (byte)255;
-        return new Rgba32((byte)((r << 3) | (r >> 2)), (byte)((g << 3) | (g >> 2)), (byte)((b << 3) | (b >> 2)), alpha);
-    }
+    public static Rgba32 ToColor(ushort value, bool transparentBlack) =>
+        value == 0 && !transparentBlack ? new Rgba32(0, 0, 0, 255) : Wol.Engine.PS1.Ps1Color.ToRgba32(value);
 
     /// <summary>
     /// Writes a PS1 colour (0 transparent) as four bytes of RGBA, scaled by <paramref name="gain"/>. On semi-transparent

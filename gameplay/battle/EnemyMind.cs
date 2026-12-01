@@ -1557,4 +1557,104 @@ public sealed class EnemyMind
     /// <summary>Whether a hovering flyer that can walk has waited 120 frames and should land on its current tile.</summary>
     public bool ShouldLandHover(bool currentTileFree) =>
         Airborne && Aground++ >= 121 && (Moves & 6) != 0 && (Moves & 0x30) != 0 && currentTileFree;
+
+    /// <summary>Result of a stride probe: either stand, nudge off a wall, or walk/run at speed with optional turn aim.</summary>
+    public readonly record struct StridePlan(bool Valid, bool Nudge, int NudgeX, int NudgeZ, bool Run, int Speed, bool AimTurnNeeded, int TurnDelta, int TurnFrames);
+
+    /// <summary>
+    /// Computes the leap command code, speed and destination bound for command 14 (BATTLE.PRG 0x800df5f0).
+    /// Returns true if the leap tile should be reserved.
+    /// </summary>
+    public bool AimLeap14(BattleNavGrid nav, bool reserveAllowed)
+    {
+        int code = Math.Abs(nav.FloorOf(LeapTile) - nav.FloorOf(Tile)) < StepHeight ? 11 : (Moves & 8) != 0 ? 23 : (Moves & 0x30) != 0 ? 18 : (Moves & 0xC0) != 0 ? 14 : 11;
+        if (code == 23) { Command = EnemyBodyCommand.Warp; return false; }
+        int speed = Run && (FlagsA & 0x84) != 0 ? SpeedA : Run && (FlagsB & 0x84) != 0 ? SpeedB
+            : (FlagsA & 0x42) != 0 ? SpeedA : (FlagsB & 0x42) != 0 ? SpeedB : -1;
+        if (speed < 0) { Command = EnemyBodyCommand.Stand; return false; }
+        Bound = new Vector3(LeapTile.X * 128 + 64, nav.FloorOf(LeapTile), LeapTile.Z * 128 + 64);
+        Code = code;
+        CodeValue = speed;
+        return reserveAllowed;
+    }
+
+    /// <summary>
+    /// Evaluates whether a flyer that can walk should go on foot: returns 0 (keep flying), 1 (walk), or 2 (land first).
+    /// </summary>
+    public int CheckOnFoot(bool toGoal, BattleNavGrid nav, bool currentTileFree)
+    {
+        if ((Moves & 6) == 0) return 0;
+        if (toGoal && Apart(Goal, Tile) < 16) return Airborne ? 0 : 1;
+        if (nav.Ceiling == 0 || nav.FloorOf(Tile) + BattleNavGrid.Cruise >= nav.Ceiling) return 0;
+        if (Airborne) return currentTileFree ? 2 : 0;
+        return 1;
+    }
+
+    /// <summary>Computes the 3D flight course for ascending or cruising along heading <paramref name="heading"/>.</summary>
+    public Vector3 ComputeAscendCourse(int heading, int stepFloor, int currentY, FieldContent rules)
+    {
+        int a = (3072 - heading) & 0xFFF;
+        return stepFloor + BattleNavGrid.Cruise < currentY
+            ? new Vector3(0, -4096, 0)
+            : new Vector3(rules.Cos(a), 0, rules.Sin(a));
+    }
+
+    /// <summary>
+    /// Evaluates one frame of walking/running stride (BATTLE.PRG 0x800def8c): selects run/walk profile, probes corners
+    /// for wall nudges, computes speed, and aims the turn over 12 frames.
+    /// </summary>
+    public StridePlan ComputeStride(int heading, int x, int z, float currentFacing, int girth, int? faceTargetHeading, BattleNavGrid nav, FieldContent rules)
+    {
+        bool run;
+        int probe;
+        if (Run && (FlagsA & 0x84) != 0) (run, probe) = (true, SpeedA);
+        else if (Run && (FlagsB & 0x84) != 0) (run, probe) = (true, SpeedB);
+        else if ((FlagsA & 0x42) != 0) (run, probe) = (false, SpeedA);
+        else if ((SpeedA & 0x42) != 0) (run, probe) = (false, SpeedB);
+        else return default;
+
+        int a = (3072 - heading) & 0xFFF;
+        int px = x + (rules.Cos(a) * probe >> 12), pz = z + (rules.Sin(a) * probe >> 12), r = Radius, tx = Tile.X, tz = Tile.Z;
+        int c0 = ((px - r) >> 7) - tx, c1 = ((px + r) >> 7) - tx, r0 = ((pz - r) >> 7) - tz, r1 = ((pz + r) >> 7) - tz;
+        bool walled = false;
+        foreach (var (row, col) in new[] { (r0, c0), (r1, c0), (r0, c1), (r1, c1) })
+        {
+            int d = BattleNavGrid.Toward(col, row);
+            if (d < 0) continue;
+            if (nav.Walls != null) walled |= ((nav.WallsOf(Tile) >> d) & 1) != 0 || nav.CrateCount((tx + col, tz + row)) > nav.CrateCount((tx, tz));
+            else walled |= nav.Walled(Tile, d);
+        }
+        if (walled && !Plain)
+        {
+            int cx = tx * 128 + 64, cz = tz * 128 + 64;
+            int nx = (px < cx ? cx - 64 + r : cx + 63 - r) - x, nz = (pz < cz ? cz - 64 + r : cz + 63 - r) - z;
+            if ((nx | nz) != 0 && Nudged != Tile)
+            {
+                Nudged = Tile;
+                return new StridePlan(true, true, Math.Clamp(nx, -8, 8), Math.Clamp(nz, -8, 8), run, 0, false, 0, 0);
+            }
+        }
+        int speed = run ? (FlagsB is 4 or 128 ? SpeedB : SpeedA) : (FlagsB is 2 or 64 ? SpeedB : SpeedA);
+        if (speed <= 0) return default;
+        int facing = !run && faceTargetHeading is { } targetH ? targetH & 0xFFF : heading & 0xFFF;
+        int yaw = (int)MathF.Round(currentFacing) & 0xFFF;
+        bool aimNeeded = false;
+        int turnDelta = 0, turnFrames = 12;
+        if (facing != yaw)
+        {
+            if (TurnFrames == 0)
+            {
+                aimNeeded = true;
+                turnDelta = WrapAngle(facing - yaw);
+            }
+            else
+            {
+                int left = (short)(facing - yaw);
+                TurnLeft = left >= 2048 ? left - 4096 : left < -2048 ? left + 4096 : left;
+                TurnFrames = 12;
+            }
+            if (girth >= 129 && Math.Abs((short)TurnLeft / 32) is var n && TurnFrames < n) TurnFrames = n;
+        }
+        return new StridePlan(true, false, 0, 0, run, speed, aimNeeded, turnDelta, turnFrames);
+    }
 }

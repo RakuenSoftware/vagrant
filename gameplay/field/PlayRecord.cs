@@ -17,8 +17,8 @@ public sealed class PlayRecord
     public readonly int[] ArtKills = new int[10];
     public readonly HashSet<int> TimeTrials = new();
 
-    public int MaxChain, HealCount, Clears, BestMapPercent, RunSaveCount, AbilityPoints, AbilitiesReclaimed;
-    public long StreakScore, OtherScore, BestClearMinutes;
+    public int MaxChain, HealCount, Clears, BestMapPercent, SaveCount, RunSaveCount, AbilityPoints, AbilitiesReclaimed;
+    public long PlayFrames, StreakScore, OtherScore, BestClearMinutes;
     public uint Titles;
     // Older saves predate the native per-game usage flags; their missing history cannot earn no-use titles.
     public bool ClearUseTracked = true;
@@ -148,5 +148,18 @@ public sealed class PlayRecord
         foreach (int room in seen)
             if (room < 512 && (room >> 5) < countedMasks.Count && (countedMasks[room >> 5] >> (room & 31) & 1) != 0) count++;
         return Math.Max(bestPercent, count * 100 / 361);
+    }
+
+    public static int MapPercentFromJson(System.Text.Json.Nodes.JsonObject? card, IReadOnlySet<(int Zone, int Map)> visited, int bestPercent)
+    {
+        if (card?["rooms"] is not System.Text.Json.Nodes.JsonArray rawRooms || card["counted"] is not System.Text.Json.Nodes.JsonArray rawCounted)
+            return 0;
+        var rooms = new (int Zone, int Map)[rawRooms.Count];
+        for (int i = 0; i < rawRooms.Count; i++)
+            if (rawRooms[i] is System.Text.Json.Nodes.JsonArray pair && pair.Count >= 2)
+                rooms[i] = (pair[0]?.GetValue<int>() ?? 0, pair[1]?.GetValue<int>() ?? 0);
+        var counted = new long[rawCounted.Count];
+        for (int i = 0; i < rawCounted.Count; i++) counted[i] = rawCounted[i]?.GetValue<long>() ?? 0;
+        return MapPercent(rooms, counted, visited, bestPercent);
     }
 }

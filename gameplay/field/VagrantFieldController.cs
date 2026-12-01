@@ -1,0 +1,927 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Text.Json.Nodes;
+using Wol.Engine.Display;
+using Wol.Engine.Flow;
+using Wol.Engine.Host;
+using Wol.Engine.Imaging;
+using Wol.Engine.PS1;
+using Wol.Engine.World;
+using Wol.Games.Vagrant.Audio;
+using Wol.Games.Vagrant.Battle;
+using Wol.Games.Vagrant.Installation;
+using Wol.Games.Vagrant.Runtime;
+
+namespace Wol.Games.Vagrant.Field;
+
+/// <summary>
+/// 100% Godot-free field gameplay controller hosted directly by <see cref="VagrantApp"/> over
+/// <see cref="IGameHost"/> and <see cref="IPortableFieldPresentation"/> (parallel to Saga's <c>FieldMapState</c>).
+/// Drives room loading, actors, events, real-time battle, menus, effects, weather, traps, crates, audio, and endings.
+/// </summary>
+public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IFieldMenuHost, IFieldBattleHost<FieldActor>, IRoomConditionContext, IFlowPresentation<EventCommand>, IDisposable
+{
+    public const float VisibleLines = 224f;
+    public const float PixelAspect = 2.3125f * 3f / 4f / 1.99f;
+    public const int AnnounceFrames = 120;
+    public const uint EffectLayer = 1u << 19;
+    private static readonly string[] BattleButtons =
+    {
+        "ps_circle", "ps_cross", "ps_left", "ps_right", "ps_triangle", "ps_square",
+        "ps_up", "ps_down", "ps_l1", "ps_r1", "ps_l2", "ps_r2", "ps_start", "ps_select",
+    };
+
+    private readonly IGameHost _host;
+    private readonly FieldContent _content;
+    private readonly Action<Func<ResultsPresenter, long>?, int, int, Func<JsonObject?>?, Action<int>?> _onEnding;
+    private readonly Action _onReturnToTitle;
+
+    private readonly PortableStageMount _stage;
+    private readonly IPortableFieldPresentation _field;
+    private readonly IScreenOverlay _hudOverlay;
+    private readonly IScreenOverlay _menuOverlay;
+    private readonly IScreenOverlay _itemOverlay;
+    private readonly IScreenOverlay _mapOverlay;
+    private readonly IScreenOverlay _cardOverlay;
+    private readonly IScreenOverlay _cardBannerOverlay;
+    private readonly IScreenOverlay _systemOverlay;
+    private readonly IScreenOverlay _minimapOverlay;
+    private readonly IScreenOverlay _battleHudOverlay;
+    private readonly IModelPreviewStage _previewStage;
+
+    private readonly FieldSession _session = new();
+    private readonly EventInterpreter _events;
+    private readonly FieldEventPresenter _eventPresenter;
+    private readonly FieldMenuController _menu;
+    private readonly ItemMenuController _menuItems;
+    private readonly MemoryCardController<JsonObject> _menuCards;
+    private readonly SystemBoxPresenter _systemBox;
+    private readonly MinimapPresenter _minimap;
+    private readonly HudLetteringLayout? _lettering;
+    private readonly VagrantSoundDriver _driver;
+    private readonly VibrationDriver _vibration;
+
+    public readonly GameplayCamera Gameplay = new();
+    private readonly RoomCollision _collision = new();
+    private readonly RoomMechanics _mechanics = new();
+    private readonly RoomCrates _crates = new();
+    private readonly RoomConditions _conditions = new();
+    private readonly PaletteTransforms _palettes = new();
+    private readonly WeatherState _rain = new();
+    private readonly RoomTraps _traps = new();
+    private readonly WeaponTrails _trails = new();
+    public readonly PlayRecord Record = new();
+    public readonly FieldInventory Inventory = new();
+
+    public readonly Dictionary<string, FieldActor> Actors = new(StringComparer.Ordinal);
+    public FieldActor? Player => Actors.GetValueOrDefault("slot:0");
+    public FieldBattleController<FieldActor>? Battle { get; private set; }
+    private FieldPlayer? _control;
+
+    public int Zone { get; private set; }
+    public int Map { get; private set; }
+    public JsonObject? RoomDocument { get; private set; }
+    public bool Controlled { get; private set; }
+    public bool HudShown { get; private set; }
+    public long PlayFrames { get; private set; }
+    public int SavePoint { get; private set; }
+    public int ContainerLocation { get; private set; } = 0x40;
+    public int WorkshopKind { get; private set; }
+    public bool Workshop => WorkshopKind > 0;
+    public int EnteredMarker { get; private set; } = -1;
+    public uint Options { get; set; } = 0xFF;
+    public int FrameStep { get; set; } = 2;
+    public int ActClock { get; set; }
+    public int BattleClock { get; set; }
+    public int Mending { get; set; }
+
+    private bool _oddFrame;
+    private bool _lookAround;
+    private bool _cutaway = true;
+    private float _roomNear = -1f;
+    private float _eventNear = 64f, _eventFar = 4096f;
+    private (int X, int Z) _tile = (-1, -1);
+    private (int X, int Z, float Facing, int Level) _arrival = (4, 2, 2048, 0);
+    private JsonObject? _door;
+    private int _messageFrames;
+    private bool _inventoryLoaded;
+    private readonly HashSet<int> _hiddenGroups = new();
+    private (string Name, bool FirstPerson, int Mask)[]? _roomGroups;
+    private readonly List<FieldEffect> _effects = new();
+    private readonly HashSet<string> _manualAtlases = new(StringComparer.Ordinal);
+    private string _musicAsset = "";
+    private float _musicLevel = 1f;
+    private bool _disposed;
+
+    public VagrantFieldController(
+        IGameHost host,
+        FieldContent content,
+        int startZone,
+        int startMap,
+        JsonObject? pendingSave,
+        Action<Func<ResultsPresenter, long>?, int, int, Func<JsonObject?>?, Action<int>?> onEnding,
+        Action onReturnToTitle)
+    {
+        _host = host;
+        _content = content;
+        _onEnding = onEnding;
+        _onReturnToTitle = onReturnToTitle;
+        _events = new EventInterpreter(this);
+        _eventPresenter = new FieldEventPresenter(this);
+        _vibration = new VibrationDriver((w, s) => _host.SetJoyVibration(w, s, 0.1f));
+        _driver = new VagrantSoundDriver(_host.CreatePs1AudioSandbox, _host.CreatePcmAudioOutput(VagrantSoundDriver.SampleRate, 0.15f));
+        try
+        {
+            _driver.Boot(
+                _content.Read("SLUS_010.40"),
+                _content.Read("SOUND/WAVE0000.DAT"),
+                _content.Read("SOUND/WAVE0005.DAT"),
+                _content.Read("SOUND/WAVE0200.DAT"),
+                _content.Read("SE/EFFECT00.DAT"));
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException) { }
+        _lettering = _content.Data("hud_labels") is { } lbl
+            ? new HudLetteringLayout(ReadIntArray(lbl["widths"] as JsonArray), ReadIntArray(lbl["columns"] as JsonArray), ReadIntArray(lbl["kerning"] as JsonArray))
+            : null;
+
+        _stage = _host.CreateStageMount("Field", inSubViewport: false);
+        _field = _stage.Field;
+        _hudOverlay = _host.CreateScreenOverlay("FieldHud", 5);
+        _battleHudOverlay = _host.CreateScreenOverlay("BattleHud", 6);
+        _minimapOverlay = _host.CreateScreenOverlay("Minimap", 7);
+        _systemOverlay = _host.CreateScreenOverlay("SystemBox", 8);
+        _menuOverlay = _host.CreateScreenOverlay("FieldMenu", 9);
+        _itemOverlay = _host.CreateScreenOverlay("ItemMenu", 10);
+        _mapOverlay = _host.CreateScreenOverlay("FieldMap", 10);
+        _cardOverlay = _host.CreateScreenOverlay("MemoryCard", 11);
+        _cardBannerOverlay = _host.CreateScreenOverlay("MemoryCardBanner", 12);
+        _previewStage = _host.CreateModelPreviewStage("PreviewStage", 10, 640, 576, 2f * MathF.Atan(128f / 512f) * (180f / MathF.PI), 0.05f, 4096f / MapConversion.UnitsPerMetre, _itemOverlay, "stage");
+
+        BindOverlayAtlas(_systemOverlay, "labels", "hud_labels");
+        _systemBox = new SystemBoxPresenter(_systemOverlay, VisibleLines, PixelAspect);
+
+        BindOverlayAtlas(_menuOverlay, "labels", "hud_labels");
+        BindOverlayAtlas(_menuOverlay, "cursor", "hud_cursor");
+
+        BindOverlayAtlas(_itemOverlay, "backdrop", "item_menu_backdrop");
+        BindOverlayAtlas(_itemOverlay, "menu_page", "hud_page_848");
+        BindOverlayAtlas(_itemOverlay, "chosen_icons", "hud_page_976");
+        BindOverlayAtlas(_itemOverlay, "icons", "hud_page_992");
+        BindOverlayAtlas(_itemOverlay, "arrows_live", "hud_page_896");
+        BindOverlayAtlas(_itemOverlay, "arrows_idle", "hud_page_912");
+        BindOverlayAtlas(_itemOverlay, "button", "hud_page_944");
+        BindOverlayAtlas(_itemOverlay, "elements", "hud_page_1008");
+        BindOverlayAtlas(_itemOverlay, "grey_cursor", "hud_page_928");
+        BindOverlayAtlas(_itemOverlay, "labels", "hud_labels");
+        bool hasItemDigits = BindOverlayAtlas(_itemOverlay, "digits", "hud_digits");
+        BindOverlayAtlas(_itemOverlay, "cursor", "hud_cursor");
+        _menuItems = new ItemMenuController(_itemOverlay, _previewStage, _lettering, hasItemDigits, text => text.Length * 6f);
+
+        bool hasMapBg = _content.Data("map_menu") != null && BindOverlayAtlas(_mapOverlay, "backdrop", "map_backdrop");
+        BindOverlayAtlas(_mapOverlay, "buttons", "hud_page_944");
+        BindOverlayAtlas(_mapOverlay, "cursor", "hud_cursor");
+        BindOverlayAtlas(_mapOverlay, "icons", "hud_page_848");
+        BindOverlayAtlas(_mapOverlay, "ashley_icon", "hud_page_976");
+        BindOverlayAtlas(_mapOverlay, "labels", "hud_labels");
+        BindOverlayAtlas(_mapOverlay, "compass_rim", "hud_second_960_222");
+        BindOverlayAtlas(_mapOverlay, "compass_north", "hud_second_960_221");
+        BindOverlayAtlas(_mapOverlay, "compass_mark", "hud_second_1008_220");
+        BindOverlayAtlas(_mapOverlay, "compass_mark_lit", "hud_second_976_222");
+        BindOverlayAtlas(_mapOverlay, "compass_needle", "hud_second_992_222");
+        var map = new MapCanvasController(_mapOverlay, VisibleLines, PixelAspect, v => { if (!v) _mapOverlay.ClearLayer("map"); });
+        map.Configure(_content, hasMapBg, _lettering);
+
+        BindOverlayAtlas(_cardOverlay, "labels", "hud_labels");
+        BindOverlayAtlas(_cardOverlay, "cursor", "hud_cursor");
+        BindOverlayAtlas(_cardOverlay, "buttons", "hud_page_944");
+        BindOverlayAtlas(_cardOverlay, "icons", "hud_page_848");
+        BindOverlayAtlas(_cardBannerOverlay, "labels", "hud_labels");
+        string savesRoot = VagrantApp.SavesRootOverride ?? Path.Combine(_host.UserDataRoot, "saves");
+        var cardStrings = _content.Data("memory_card")?["strings"] as JsonArray;
+        _menuCards = new MemoryCardController<JsonObject>(
+            _cardOverlay, _cardBannerOverlay, cardStrings, false,
+            readSlot: (card, slot, text) =>
+            {
+                var file = SaveCardStore.ReadCard(savesRoot, card, slot);
+                if (file == null) return null;
+                int loc = file["location"]?.GetValue<int>() ?? 0;
+                var summary = new MemoryCardSlotSummary(
+                    loc, text(loc + 41),
+                    file["map_percent"]?.GetValue<int>() ?? 0,
+                    file["save_count"]?.GetValue<int>() ?? 0,
+                    file["clear_count"]?.GetValue<int>() ?? 0,
+                    file["frames"]?.GetValue<long>() ?? 0,
+                    file["hp"]?.GetValue<int>() ?? 0,
+                    file["max_hp"]?.GetValue<int>() ?? 0,
+                    file["mp"]?.GetValue<int>() ?? 0,
+                    file["max_mp"]?.GetValue<int>() ?? 0);
+                return (file["generation"]?.GetValue<int>() ?? 0, summary, file);
+            },
+            writeSlot: (card, slot, location, saveData) => SaveGame(savesRoot, card, slot, location));
+        _menuCards.Sound = MenuSound;
+
+        _minimap = new MinimapPresenter(_minimapOverlay, _minimapOverlay, VisibleLines, PixelAspect);
+        _menu = new FieldMenuController(this, _menuOverlay, map, _lettering, VisibleLines, PixelAspect);
+
+        _host.SetStageLayout(showVideo: false, show2DScreen: false, showNotice: false, showFrame: false, showField: true, showScenePicture: false);
+        _stage.SetVisible(true);
+
+        if (pendingSave != null) Resume(pendingSave);
+        else
+        {
+            HudShown = (startZone, startMap) != (1, 0);
+            LoadRoom(startZone, startMap);
+        }
+    }
+
+    private bool BindOverlayAtlas(IScreenOverlay overlay, string id, string asset)
+    {
+        try
+        {
+            var img = _content.Image(asset);
+            if (img == null) return false;
+            overlay.RegisterAtlas(id, img);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public void Process(double delta)
+    {
+        if (_disposed || RoomDocument == null) return;
+        foreach (var actor in Actors.Values)
+            actor.ProjectAsRetail(Gameplay.Projection, 4096f);
+        _field.UpdateRoomNearFaces(
+            Gameplay.Projection, 4096f, 64f, MapConversion.UnitsPerMetre, false,
+            Ps1GteProjection.Project, Ps1GteProjection.GpuDrops);
+        ApplyCamera();
+        ShowRoomGroups();
+    }
+
+    public void PhysicsProcess(double delta)
+    {
+        if (_disposed || RoomDocument == null) return;
+        _menuItems.Step();
+        PlayFrames++;
+        _oddFrame = !_oddFrame;
+        if (_host.IsActionJustPressed("ps_select")) _session.ZoomPressed = true;
+        foreach (string button in BattleButtons)
+            if (_host.IsActionJustPressed(button)) _session.Presses.Add(button);
+        if (_oddFrame)
+        {
+            if (_events.Loaded) StepEvent();
+            _rain.Step();
+            _rain.PresentTo(_field, MapConversion.UnitsPerMetre, EffectLayer);
+            _vibration.Step();
+            _mechanics.StepPlatforms(Player, null, (group, pos) => _field.SetActorPosition(group.ToString(), Vector3.Transform(pos, FieldActor.RetailSpaceMatrix)));
+            _session.StepControl(this);
+            StepMessage();
+            foreach (var actor in Actors.Values) { actor.StepSounds(); actor.Apply(); PlaceShadow(actor); }
+            _minimap.Set(Controlled && HudShown && !_menu.Open && !_session.ShortcutOpen && Battle?.Paused != true && Battle?.Hud?.Acting != true && !_lookAround, Gameplay.Yaw, Battle?.Drawn == true);
+        }
+    }
+
+    public void LoadRoom(int zone, int map, bool resume = false)
+    {
+        Zone = zone;
+        Map = map;
+        string key = $"field_z{zone:d3}_m{map:d2}";
+        RoomDocument = _content.Data(key);
+        if (RoomDocument == null) return;
+
+        Battle?.Clear();
+        Battle = null;
+        foreach (var e in _effects) e.Dispose();
+        _effects.Clear();
+        foreach (var id in Actors.Keys.ToList()) _field.RemoveActor(id);
+        Actors.Clear();
+        _hiddenGroups.Clear();
+        _roomGroups = null;
+        _session.ResetRoom();
+
+        var (portableDoc, textures, roomFaces) = BuildPortableField(RoomDocument);
+        _field.LoadField(portableDoc, textures);
+        _field.PrepareEnvironment();
+        _field.SetRoomNearFaces(roomFaces);
+        _collision.LoadFromJson(RoomDocument);
+        _mechanics.LoadPlatformsFromJson(RoomDocument["platforms"] as JsonArray, _arrival.Level);
+        _crates.LoadFromJson(RoomDocument["crates"] as JsonArray, id => _field.HasActor(id), i => _events.Flags[i], (id, v) => _field.SetActorVisible(id, v), (x, z) => _collision.TileFloor(x, z), _ => { });
+        _conditions.LoadFromJson(RoomDocument["conditions"] as JsonArray);
+        _traps.LoadFromJson(RoomDocument, out _, out _);
+        LoadInventory();
+        Inventory.Visited.Add((zone, map));
+
+        Battle = new FieldBattleController<FieldActor>(this, BuildBattleHud());
+        Battle.Assign(Inventory.Abilities, Inventory.ChainButtons, Inventory.DefenseButtons);
+        SpawnRoomActors();
+        string? entryEvent = !resume ? RoomDocument["event"]?.GetValue<string>() : null;
+        if (!string.IsNullOrEmpty(entryEvent) && StartEvent(entryEvent))
+            Controlled = false;
+        else
+            Controlled = true;
+        if (Player is { } ashley)
+        {
+            _control = new FieldPlayer(ashley, FloorAt, Stairs) { Crowded = Battle.Crowded };
+            Gameplay.Place(ashley.MapPosition);
+        }
+    }
+
+    private BattleHudController? BuildBattleHud()
+    {
+        var hudData = _content.Data("hud");
+        if (hudData == null) return null;
+        BindOverlayAtlas(_battleHudOverlay, "digits", "hud_digits");
+        BindOverlayAtlas(_battleHudOverlay, "labels", "hud_labels");
+        bool banner = hudData.ContainsKey("battle_mode") && BindOverlayAtlas(_battleHudOverlay, "banner", "hud_battle_mode");
+        bool emotes = hudData.ContainsKey("emotes") && BindOverlayAtlas(_battleHudOverlay, "emotes", "hud_emotes");
+        bool pointer = BindOverlayAtlas(_battleHudOverlay, "pointer", "hud_page_976");
+        bool cue = hudData.ContainsKey("chain_cue") && BindOverlayAtlas(_battleHudOverlay, "cue", "hud_chain_cue");
+        bool statusPage = BindOverlayAtlas(_battleHudOverlay, "statuses", "hud_cursor");
+        bool noticePage = BindOverlayAtlas(_battleHudOverlay, "notices", "hud_page_848");
+        return new BattleHudController(_battleHudOverlay, () => _host.ViewportSize, _lettering, banner, emotes, pointer, cue, statusPage, noticePage);
+    }
+
+    private (PortableFieldDocument Doc, Dictionary<string, RasterImage> Textures, List<(string ActorId, int[][] Faces)> Faces) BuildPortableField(JsonObject doc)
+    {
+        var textures = new Dictionary<string, RasterImage>(StringComparer.Ordinal);
+        if (doc["textures"] is JsonArray texArr)
+            foreach (var t in texArr)
+            {
+                string? name = t?.GetValue<string>();
+                if (name != null && _content.Image(name) is { } img) textures[name] = img;
+            }
+        var models = new List<PortableModel>();
+        var modelFaces = new List<int[][]>();
+        if (doc["models"] is JsonArray modArr)
+            foreach (var m in modArr)
+            {
+                var surfaces = new List<PortableSurface>();
+                var facesList = new List<int[]>();
+                if (m?["blocks"] is JsonArray blocks)
+                    foreach (var blk in blocks)
+                        if (blk?["groups"] is JsonArray groups)
+                            foreach (var grp in groups)
+                            {
+                                if (grp is not JsonObject g) continue;
+                                var verts = ReadVec3Array(g["vertices"] as JsonArray);
+                                if (verts.Length == 0) continue;
+                                var uvs = ReadVec2Array(g["uvs"] as JsonArray);
+                                var indices = ReadIntArray(g["indices"] as JsonArray);
+                                var faces = ReadIntArray(g["faces"] as JsonArray);
+                                if (faces.Length > 0) facesList.Add(faces);
+                                surfaces.Add(new PortableSurface
+                                {
+                                    TextureName = g["texture"]?.GetValue<string>() ?? "",
+                                    Blend = g["blend"]?.GetValue<string>() ?? "mix",
+                                    DoubleSided = g["double_sided"]?.GetValue<bool>() ?? false,
+                                    Unlit = g["unlit"]?.GetValue<bool>() ?? false,
+                                    AlphaCutout = g["alpha_cutout"]?.GetValue<bool>() ?? false,
+                                    Positions = verts,
+                                    Uvs = uvs,
+                                    Indices = indices,
+                                });
+                            }
+                models.Add(new PortableModel { Surfaces = surfaces });
+                modelFaces.Add(facesList.ToArray());
+            }
+        var objects = new List<PortableSceneObject>();
+        var roomFaces = new List<(string, int[][])>();
+        if (doc["objects"] is JsonArray objArr)
+            foreach (var o in objArr)
+            {
+                if (o is not JsonObject item) continue;
+                int modelIdx = item["model"]?.GetValue<int>() ?? -1;
+                string id = (item["id"]?.GetValue<int>() ?? 0).ToString();
+                var pos = ReadVec3(item["position"] as JsonArray);
+                objects.Add(new PortableSceneObject(id, modelIdx, pos, Vector3.Zero, Vector3.One, true));
+                if (modelIdx >= 0 && modelIdx < modelFaces.Count && modelFaces[modelIdx].Length > 0)
+                    roomFaces.Add((id, modelFaces[modelIdx]));
+            }
+        return (new PortableFieldDocument { Models = models, Objects = objects }, textures, roomFaces);
+    }
+
+    private void SpawnRoomActors()
+    {
+        Spawn("slot:0", 0, _arrival.X, _arrival.Z);
+        if (RoomDocument?["room_actors"] is not JsonArray list) return;
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i] is not JsonObject entry || (entry["virtual"]?.GetValue<bool>() ?? false)) continue;
+            string slot = entry["slot"]?.GetValue<string>() ?? $"slot:{i + 1}";
+            int character = entry["character"]?.GetValue<int>() ?? 0;
+            int tx = entry["x"]?.GetValue<int>() ?? 0, tz = entry["z"]?.GetValue<int>() ?? 0;
+            Spawn(slot, character, tx, tz);
+        }
+    }
+
+    private bool Spawn(string reference, int character, int tileX, int tileZ)
+    {
+        string asset = $"character_{character:X2}";
+        var ch = _content.Character(asset);
+        if (ch is not { } loaded) return false;
+        string path = Path.Combine(Path.GetTempPath(), $"wol_vagrant_{asset}.glb");
+        if (!File.Exists(path)) File.WriteAllBytes(path, loaded.Model);
+        if (!_field.SpawnGltfActor(reference, path)) return false;
+        var actor = new FieldActor(reference, character)
+        {
+            Presentation = _field,
+            Visible = true,
+            Flags = 3,
+            ShadowRadius = loaded.Definition["shadow"]?.GetValue<int>() ?? 0,
+            RoomLit = loaded.Definition["room_lit"]?.GetValue<bool>() ?? true,
+        };
+        var pos = new Vector3(tileX * 128 + 64, 0, tileZ * 128 + 64);
+        pos.Y = FloorAt(pos) ?? 0;
+        actor.MapPosition = pos;
+        Actors[reference] = actor;
+        return true;
+    }
+
+    private void LoadInventory()
+    {
+        if (!_inventoryLoaded)
+        {
+            _inventoryLoaded = true;
+            if (_content.Data("inventory") is { } inv) Inventory.LoadInitial(inv);
+        }
+        Inventory.EnsureDefaultWeapon();
+    }
+
+    private bool SaveGame(string savesRoot, int card, int slot, int location)
+    {
+        var save = new JsonObject
+        {
+            ["version"] = 2,
+            ["zone"] = Zone,
+            ["map"] = Map,
+            ["location"] = location,
+            ["play_frames"] = PlayFrames,
+            ["clears"] = Record.Clears,
+            ["map_percent"] = MapPercent(),
+        };
+        return SaveCardStore.WriteCard(savesRoot, card, slot, location, save) > 0;
+    }
+
+    private void Resume(JsonObject save)
+    {
+        HudShown = true;
+        PlayFrames = save["play_frames"]?.GetValue<long>() ?? 0;
+        LoadRoom(save["zone"]?.GetValue<int>() ?? 1, save["map"]?.GetValue<int>() ?? 0, resume: true);
+    }
+
+    private int MapPercent() => Math.Min(100, Inventory.Visited.Count * 100 / Math.Max(1, _content.Data("area_names")?["rooms"]?.AsArray().Count ?? 1));
+
+    private void ApplyCamera()
+    {
+        var frame = Gameplay.ComputeCameraFrame(
+            Controlled, false, _eventNear, _eventFar, false,
+            VisibleLines, MapConversion.UnitsPerMetre,
+            null, _lookAround, Player?.MapPosition, _session.LookYaw, _session.LookPitch, GameplayCamera.LookHeight);
+        _field.SetOrderingTable(MapConversion.UnitsPerMetre * frame.OrderScale, 1 / 12f, 1 / 16f, 1 / 4f, 1, 4 / (MapConversion.UnitsPerMetre * frame.OrderScale), 2046);
+        if (frame.PixelCut != _roomNear)
+        {
+            _roomNear = frame.PixelCut;
+            _field.SetFieldNearCut(frame.PixelCut);
+            int count = (RoomDocument?["room_groups"] as JsonArray)?.Count ?? 0;
+            for (int g = 0; g < count; g++) _field.SetModelOrder(g.ToString(), false);
+        }
+        if (Controlled)
+        {
+            _field.CameraEye = Vector3.Transform(frame.Eye, FieldActor.RetailSpaceMatrix);
+            _field.CameraTarget = Vector3.Transform(frame.Target, FieldActor.RetailSpaceMatrix);
+            _field.SetCameraPerspective(frame.FovDegrees, frame.Near, frame.Far);
+        }
+    }
+
+    private void ShowRoomGroups()
+    {
+        if (_field.GetCameraView() is not { } cam) return;
+        var back = Vector3.TransformNormal(cam.Forward, FieldActor.InverseRetailSpaceMatrix);
+        int octant = (int)(((MathF.Round(MathF.Atan2(back.X, -back.Z) / (MathF.PI / 4f)) % 8) + 8) % 8);
+        if (_roomGroups == null && RoomDocument?["room_groups"] is JsonArray groups)
+        {
+            _roomGroups = new (string, bool, int)[groups.Count];
+            for (int i = 0; i < groups.Count; i++)
+                _roomGroups[i] = (i.ToString(), groups[i]?["first_person"]?.GetValue<bool>() ?? false, groups[i]?["mask"]?.GetValue<int>() ?? 0xFF);
+        }
+        if (_roomGroups == null) return;
+        for (int g = 0; g < _roomGroups.Length; g++)
+        {
+            var (name, _, mask) = _roomGroups[g];
+            if (_field.HasActor(name))
+                _field.SetActorVisible(name, !_hiddenGroups.Contains(g) && (!_cutaway || (mask & (1 << octant)) != 0));
+        }
+    }
+
+    private void StepMessage()
+    {
+        if (_messageFrames > 0 && --_messageFrames == 0) _systemBox.Text = "";
+    }
+
+    public void MenuSound(int id) => _driver.PlayResident(id, -1, 64, 127);
+
+    public float? FloorAt(Vector3 point) => _collision.FloorAt(point, _mechanics.PlatformTop, _crates.CrateTop);
+    public bool Stairs(Vector3 point) => _collision.Stairs(point);
+
+    private static Vector3 ReadVec3(JsonArray? a) => a is { Count: >= 3 } ? new(a[0]?.GetValue<float>() ?? 0, a[1]?.GetValue<float>() ?? 0, a[2]?.GetValue<float>() ?? 0) : Vector3.Zero;
+    private static Vector3[] ReadVec3Array(JsonArray? a)
+    {
+        if (a == null) return Array.Empty<Vector3>();
+        var res = new Vector3[a.Count / 3];
+        for (int i = 0; i < res.Length; i++)
+            res[i] = new(a[i * 3]?.GetValue<float>() ?? 0, a[i * 3 + 1]?.GetValue<float>() ?? 0, a[i * 3 + 2]?.GetValue<float>() ?? 0);
+        return res;
+    }
+    private static Vector2[] ReadVec2Array(JsonArray? a)
+    {
+        if (a == null) return Array.Empty<Vector2>();
+        var res = new Vector2[a.Count / 2];
+        for (int i = 0; i < res.Length; i++)
+            res[i] = new(a[i * 2]?.GetValue<float>() ?? 0, a[i * 2 + 1]?.GetValue<float>() ?? 0);
+        return res;
+    }
+    private static int[] ReadIntArray(JsonArray? a)
+    {
+        if (a == null) return Array.Empty<int>();
+        var res = new int[a.Count];
+        for (int i = 0; i < res.Length; i++) res[i] = a[i]?.GetValue<int>() ?? 0;
+        return res;
+    }
+
+    // --- IFieldHost ---
+    bool IFieldHost.Controlled { get => Controlled; set => Controlled = value; }
+    bool IFieldHost.Settled => true;
+    bool IFieldHost.HasPlayer => Player != null;
+    bool IFieldHost.HasControl => _control != null;
+    bool IFieldHost.PlayerBusy => _control?.Busy == true;
+    bool IFieldHost.CarryingCrate => _crates.Carrying;
+    bool IFieldHost.DoorActive => _door != null;
+    bool IFieldHost.LidWaiting => false;
+    bool IFieldHost.MenuOpen => _menu.Open;
+    bool IFieldHost.EventChainPending => false;
+    bool IFieldHost.GameplayCameraInEvent => false;
+    bool IFieldHost.BattleBusy => Battle?.Busy == true;
+    bool IFieldHost.BattleDrawn => Battle?.Drawn == true;
+    bool IFieldHost.BattleGameOver => Battle?.GameOver == true;
+    bool IFieldHost.HasGameOverEvent => false;
+    bool IFieldHost.HasBattle => Battle != null;
+    BattleFighter? IFieldHost.Ashley => Battle?.Ashley;
+    Vector3 IFieldHost.PlayerPosition => Player?.MapPosition ?? Vector3.Zero;
+    bool IFieldHost.OddFrame => _oddFrame;
+    (int X, int Z) IFieldHost.LastTile { get => _tile; set => _tile = value; }
+    int IFieldHost.SavePoint { set => SavePoint = value; }
+    void IFieldHost.StepDoor() { if (_door != null) { int z = _door["zone"]?.GetValue<int>() ?? Zone, m = _door["map"]?.GetValue<int>() ?? Map; _door = null; LoadRoom(z, m); } }
+    void IFieldHost.OpenGameOverLoad() { _field.ClearScreenPictures(); _menu.OpenLoad(); }
+    void IFieldHost.EnterPlayerControl() => Controlled = true;
+    bool IFieldHost.StepMenu(Func<string, bool> pressed) => _menu.Step(pressed);
+    void IFieldHost.FreezeActors(bool frozen) { foreach (var id in Actors.Keys) _field.SetActorAnimationSpeed(id, frozen ? 0f : 1f); }
+    void IFieldHost.OpenMenu() => _menu.Show(true);
+    void IFieldHost.StepGameplayCameraInEvent() { }
+    void IFieldHost.StepMessage() => StepMessage();
+    void IFieldHost.StepAfterLid() { }
+    void IFieldHost.OfferDrops() { }
+    void IFieldHost.CheckReclaim() { }
+    bool IFieldHost.StepShortcuts() => false;
+    void IFieldHost.SetLookAround(bool on) => _lookAround = on;
+    Vector2 IFieldHost.ReadStick() => new(_host.GetAxis("ps_left", "ps_right"), _host.GetAxis("ps_up", "ps_down"));
+    bool IFieldHost.ReadWalkHeld() => _host.IsActionPressed("ps_r1");
+    int IFieldHost.ReadCameraTurn() => (_host.IsActionPressed("ps_l1") ? -1 : 0) + (_host.IsActionPressed("ps_r1") ? 1 : 0);
+    void IFieldHost.HaltPlayer() => _control?.Halt();
+    void IFieldHost.Interact() { }
+    void IFieldHost.StepBattle(Func<string, bool> pressed) { if (_control != null) Battle?.Step(_control, pressed); }
+    void IFieldHost.StartGameOverEvent() { }
+    void IFieldHost.ShowGameOverNotice() => _systemBox.Text = "GAME OVER";
+    void IFieldHost.StepPlayerLocomotion(float pace, Vector2 stick, bool walk, bool jump)
+    {
+        if (_control == null) return;
+        _control.Pace = pace;
+        _control.Step(stick.LengthSquared() > 0.01f ? Gameplay.Heading(stick) : null, walk, jump);
+    }
+    void IFieldHost.StepGameplayCamera(int turn, bool zoomPressed) { if (Player is { } p) Gameplay.Step(p.MapPosition, turn, zoomPressed); }
+    void IFieldHost.StepTimer() { }
+    public bool StartEvent(string eventName)
+    {
+        if (_content.Data(eventName)?["events"] is not JsonArray events) return false;
+        _events.Load(eventName, events);
+        return true;
+    }
+
+    private void StepEvent()
+    {
+        if (!_events.Loaded) return;
+        _events.Step();
+        if (_events.TakeRoomTransition() is { } pending)
+        {
+            var room = pending.Room;
+            _arrival = (room.TileX, room.TileZ, room.Facing, room.Level);
+            LoadRoom(room.Zone == 0 ? Zone : room.Zone, room.Map);
+            if (pending.Receipt is { } completed) _events.Complete(completed);
+            return;
+        }
+        if (_events.TakeChainedEvent() is { } chain) StartEvent(chain);
+    }
+
+    private void PlaceShadow(FieldActor actor)
+    {
+        if (actor.ShadowRadius <= 0) return;
+        if (!actor.Visible || !actor.ShadowShown || actor.ParentActor != null)
+        {
+            _field.PlaceSlopedActorShadow(actor.Id, Matrix4x4.Identity, 0f, false);
+            return;
+        }
+        var at = actor.MapPosition;
+        var (scale, slopeX, slopeZ, floorY, alpha) = FieldGeometryHelpers.ComputeShadow(
+            at, actor.ShadowRadius, actor.Light, p => FloorAt(p) ?? p.Y);
+        var basis = new Matrix4x4(
+            scale, slopeX * scale, 0f, 0f,
+            0f, scale, 0f, 0f,
+            0f, slopeZ * scale, scale, 0f,
+            at.X, floorY, at.Z, 1f);
+        _field.PlaceSlopedActorShadow(actor.Id, basis * FieldActor.RetailSpaceMatrix, alpha, true);
+    }
+
+    void IFlowPresentation<EventCommand>.Present(in PresentationReceipt receipt, in EventCommand command)
+    {
+        if (command.Field is EventRuleCommand rule) { _eventPresenter.PresentRule(receipt, rule); return; }
+        if (command.Field is EventWorldCommand world) { _eventPresenter.PresentWorld(receipt, world); return; }
+        if (command.Field is EventActorCommand actor) { _eventPresenter.PresentEventActor(receipt, actor, out _); return; }
+        if (command.Field is EventAudioCommand audio) { _eventPresenter.PresentAudio(receipt, audio); return; }
+        if (command.Field is { } fieldCmd)
+        {
+            var r = receipt;
+            if (!_field.PresentCommand(r, fieldCmd, done => _events.Complete(done)))
+                _events.Complete(r);
+            return;
+        }
+        _events.Complete(receipt);
+    }
+
+    void IFlowPresentation<EventCommand>.Cancel(in PresentationReceipt receipt) { }
+
+    void IFieldHost.CheckConditions(int kind)
+    {
+        if (_events.Loaded) return;
+        if (_conditions.Evaluate(Zone, Map, kind, this) is { } eventName) StartEvent(eventName);
+    }
+    int IFieldHost.PlatformLevelUnderPlayer() => 0;
+    long IFieldHost.TileAttributes(int x, int z, int level) => _collision.TileAttributes(x, z);
+    void IFieldHost.StepOnTrap((int X, int Z) tile)
+    {
+        if (_traps.StepOn(tile.X, tile.Z, false, Player != null) is not { } hit) return;
+        if (hit.IsSavePoint) { SavePoint = hit.SavePointLocation; return; }
+        if (Battle != null) Battle.Trap(hit.TrapActionId, 0, RoomDocument?["trap_level"]?.GetValue<int>() ?? 0);
+    }
+    void IFieldHost.EnterDoor((int X, int Z) tile, int level)
+    {
+        if (RoomDocument?["doors"] is not JsonArray doors) return;
+        foreach (var node in doors)
+        {
+            if (node is not JsonObject d || d["tile"] is not JsonArray t || t.Count < 2) continue;
+            if ((t[0]?.GetValue<int>() ?? -1) != tile.X || (t[1]?.GetValue<int>() ?? -1) != tile.Z) continue;
+            _door = d;
+            Controlled = false;
+            return;
+        }
+    }
+    bool IFieldHost.HasFloorSupportUnderPlayer() => Player != null && FloorAt(Player.MapPosition) != null;
+    void IFieldHost.FallInPit() { if (Player is { } p) p.MapPosition = new Vector3(_arrival.X * 128 + 64, FloorAt(new Vector3(_arrival.X * 128 + 64, 0, _arrival.Z * 128 + 64)) ?? 0, _arrival.Z * 128 + 64); }
+
+    // --- IFieldMenuHost ---
+    FieldContent IFieldMenuHost.Content => _content;
+    FieldInventory IFieldMenuHost.Inventory => Inventory;
+    int[] IFieldMenuHost.Flags => _events.Flags;
+    int[] IFieldMenuHost.ArtKills => Record.ArtKills;
+    int IFieldMenuHost.AbilityPoints => Record.AbilityPoints;
+    int IFieldMenuHost.AbilitiesReclaimed => Record.AbilitiesReclaimed;
+    long IFieldMenuHost.PlayFrames => PlayFrames;
+    int IFieldMenuHost.RoomScene => RoomDocument?["scene"]?.GetValue<int>() ?? -1;
+    int IFieldMenuHost.Zone => Zone;
+    int IFieldMenuHost.Map => Map;
+    int IFieldMenuHost.EnteredMarker => EnteredMarker;
+    float IFieldMenuHost.CameraYaw => Gameplay.Yaw;
+    int IFieldMenuHost.SavePoint => SavePoint;
+    int IFieldMenuHost.ContainerLocation => ContainerLocation;
+    int IFieldMenuHost.WorkshopKind => WorkshopKind;
+    bool IFieldMenuHost.Workshop => Workshop;
+    bool IFieldMenuHost.BattleDrawn => Battle?.Drawn == true;
+    BattleFighter? IFieldMenuHost.Ashley => Battle?.Ashley;
+    IReadOnlyList<BattleFighter> IFieldMenuHost.StatusFighters() => Battle?.Combatants.Values.Where(c => c == Battle.Ashley || (c.Hostile && !c.Dead && c.Actor.Visible)).Cast<BattleFighter>().ToList() ?? new List<BattleFighter>();
+    int[] IFieldMenuHost.ChainSlots => Battle?.ChainSlots ?? Inventory.ChainButtons;
+    int[] IFieldMenuHost.DefenseSlots => Battle?.DefenseSlots ?? Inventory.DefenseButtons;
+    bool IFieldMenuHost.IsActionPressed(string action) => _host.IsActionPressed(action);
+    bool IFieldMenuHost.SettingsVisible => _host.SettingsOpen;
+    void IFieldMenuHost.OpenSettings()
+    {
+        var raw = FieldSession.BuildOptionsMenuToggles(_content, () => Options, v => Options = v);
+        var toggles = raw?.ConvertAll(t => new PortableToggleOption(t.Name, t.Description, t.OnLabel, t.OnDesc, t.OffLabel, t.OffDesc, t.Value, t.OnChanged));
+        _host.OpenSettings(toggles);
+    }
+    bool IFieldMenuHost.CardsOpen => _menuCards.Open;
+    void IFieldMenuHost.OpenCardsLoad(bool fadeOut) => _menuCards.OpenLoad(fadeOut);
+    void IFieldMenuHost.OpenCardsSave(int location, bool access) => _menuCards.OpenSave(location, access);
+    int IFieldMenuHost.StepCards(Func<string, bool> pressed) => _menuCards.Step(pressed);
+    void IFieldMenuHost.AfterCardLoaded(bool loaded) { if (loaded && _menuCards.Loaded != null) Resume(_menuCards.Loaded); }
+    void IFieldMenuHost.CoverHud(bool hidden, bool window, bool banner) => Battle?.CoverHud(hidden, window, banner);
+    void IFieldMenuHost.DimField(float alpha) { }
+    void IFieldMenuHost.MenuSound(int id) => MenuSound(id);
+    string IFieldMenuHost.SystemBoxText { get => _systemBox.Text; set => _systemBox.Text = value; }
+    void IFieldMenuHost.OpenSystemBox(int lines, int header, bool centred) => _systemBox.Open(lines, header, centred);
+    void IFieldMenuHost.Message(string text, int header, int lines, int frames, bool centred) { _systemBox.Open(lines, header, centred); _systemBox.Text = text; _messageFrames = frames; }
+    void IFieldMenuHost.Announce(int index, string arg) { _systemBox.Open(3, 3, true); _systemBox.Text = arg; _messageFrames = AnnounceFrames; }
+    string IFieldMenuHost.ItemName(int id) => FieldInventory.ItemName(_content, id);
+    bool IFieldMenuHost.HasAsset(string name) => _content.Data(name) != null || _content.Image(name) != null;
+    bool IFieldMenuHost.TeleportAvailable => FieldInventory.TeleportAvailable(_events.Flags, SavePoint);
+    List<int> IFieldMenuHost.TeleportChoices => FieldInventory.TeleportChoices(_events.Flags);
+    bool IFieldMenuHost.CanTeleport(int destination) => FieldInventory.CanTeleport(_events.Flags, SavePoint, destination, Battle?.Ashley, FieldInventory.TeleportCost(_content, Zone, Map, destination));
+    int IFieldMenuHost.TeleportCost(int destination) => FieldInventory.TeleportCost(_content, Zone, Map, destination);
+    bool IFieldMenuHost.Teleport(int destination) { if (!Controlled || Battle?.Ashley is not { } a) return false; a.Mp -= FieldInventory.TeleportCost(_content, Zone, Map, destination); _door = FieldSession.TeleportDoor(_content, destination, a.Actor.Facing); Controlled = false; return true; }
+    string IFieldMenuHost.Cast(int spell, Action? onCast) => Battle != null && _control != null ? Battle.Cast(spell, _control, onCast) : "Not now.";
+    string IFieldMenuHost.UseArt(int art) => Battle != null && _control != null ? Battle.Art(art, _control) : "Not now.";
+    void IFieldMenuHost.ReclaimArt(int art) { if (!Inventory.Arts.Contains(art)) Inventory.Arts.Add(art); }
+    void IFieldMenuHost.ReclaimAbility(int id) { if (!Inventory.Abilities.Contains(id)) Inventory.Abilities.Add(id); Record.AbilitiesReclaimed++; Battle?.Assign(Inventory.Abilities, Inventory.ChainButtons, Inventory.DefenseButtons); }
+    void IFieldMenuHost.Equip(WeaponAssembly weapon) { if (Battle?.Ashley is { } a) Battle.EquipWeapon(a, weapon.Blade, weapon.Grip, FieldInventory.GemsOf(weapon)); }
+    void IFieldMenuHost.Unequip() { }
+    string IFieldMenuHost.Wear(JsonObject record, int? arm) => "";
+    void IFieldMenuHost.TakeOff(int limb) { }
+    void IFieldMenuHost.Refit(WeaponAssembly holder, bool inUse) { if (inUse && Battle?.Ashley is { } a) Battle.EquipWeapon(a, holder.Blade, holder.Grip, FieldInventory.GemsOf(holder)); }
+    void IFieldMenuHost.OnRepaired(JsonObject record) { }
+    void IFieldMenuHost.Acted(int action) => Record.Acted(action, _events.Flags);
+    void IFieldMenuHost.PlayConsumableEffect(int visual, bool seeTraps) { }
+    BattleOutcome? IFieldMenuHost.UseBattleAction(int action) => Battle?.UseAction(action);
+    bool IFieldMenuHost.AimConsumable(JsonObject definition, Func<string> apply) => Battle?.Ashley is { } a && Battle.AimAt(new() { (a, new() { -1 }) }, null, (_, _) => Battle.UseItem(definition, () => apply()), definition);
+    int IFieldMenuHost.ChestCount() => 0;
+    bool IFieldMenuHost.TakeFromChest(int index) => false;
+    List<GadgetBagEntry> IFieldMenuHost.ChestEntries() => new();
+    ItemMenuController IFieldMenuHost.Items => _menuItems;
+    void IFieldMenuHost.ShowAshleyModel(bool visible) { if (visible && Player != null) _previewStage.ShowActorCopy(_field, Player.Id, $"{Battle?.Ashley?.BattleSet ?? "battle"}_1"); else _previewStage.Clear(); _menuItems.UpdateStageCamera(); }
+    void IFieldMenuHost.ShowStatusModel(BattleFighter? fighter, bool isAshley) { if (fighter is FieldBattleController<FieldActor>.Combatant c) _previewStage.ShowActorCopy(_field, c.Actor.Id, isAshley ? $"{c.BattleSet}_1" : $"{c.Set}_{FieldPlayer.Idle}"); else _previewStage.Clear(); _menuItems.UpdateStageCamera(); }
+    bool IFieldMenuHost.EnsureManualAtlas(string imageName)
+    {
+        if (_manualAtlases.Contains(imageName)) return true;
+        if (!BindOverlayAtlas(_menuOverlay, $"manual_{imageName}", imageName)) return false;
+        _manualAtlases.Add(imageName);
+        return true;
+    }
+
+    // --- IFieldBattleHost<FieldActor> ---
+    FieldContent IFieldBattleHost<FieldActor>.Content => _content;
+    JsonObject? IFieldBattleHost<FieldActor>.RoomDocument => RoomDocument;
+    IPortableFieldPresentation? IFieldBattleHost<FieldActor>.Presentation => _field;
+    int[] IFieldBattleHost<FieldActor>.Flags => _events.Flags;
+    HashSet<int> IFieldBattleHost<FieldActor>.Mastered => Inventory.Mastered;
+    uint IFieldBattleHost<FieldActor>.Options => Options;
+    bool IFieldBattleHost<FieldActor>.Controlled => Controlled;
+    bool IFieldBattleHost<FieldActor>.Carrying => _crates.Carrying;
+    int IFieldBattleHost<FieldActor>.MaxChain { get => Record.MaxChain; set => Record.MaxChain = value; }
+    (int Width, int Depth) IFieldBattleHost<FieldActor>.Tiles => (_collision.TileColumns, _collision.TileRows);
+    bool IFieldBattleHost<FieldActor>.TrapsCleared => false;
+    float IFieldBattleHost<FieldActor>.ViewportHeight => _host.ViewportSize.Y;
+    float IFieldBattleHost<FieldActor>.VisibleLines => VisibleLines;
+    int IFieldBattleHost<FieldActor>.AnnounceFrames => AnnounceFrames;
+    Matrix4x4 IFieldBattleHost<FieldActor>.RetailSpaceMatrix => FieldActor.RetailSpaceMatrix;
+    GameplayCamera IFieldBattleHost<FieldActor>.Gameplay => Gameplay;
+    SystemBoxPresenter IFieldBattleHost<FieldActor>.SystemBox => _systemBox;
+    int[] IFieldBattleHost<FieldActor>.SwingSounds => Array.Empty<int>();
+    IEnumerable<(string Id, int Kind, int X, int Z, float Bottom, bool Resting)> IFieldBattleHost<FieldActor>.CrateObjects => _crates.Objects;
+    IEnumerable<(string Id, int X, int Z, float Bottom)> IFieldBattleHost<FieldActor>.Crates => _crates.All.Select(c => (c.Id, c.X, c.Z, c.Bottom));
+    IEnumerable<Vector3> IFieldBattleHost<FieldActor>.PlatformPoints => _mechanics.Platforms.Select((_, i) => _mechanics.PlatformState(i)?.Now ?? Vector3.Zero);
+    int IFieldBattleHost<FieldActor>.PlatformCount => _mechanics.Platforms.Count;
+    (Vector3 Now, Vector3 Bound, int Waited, bool Off)? IFieldBattleHost<FieldActor>.PlatformState(int index) => _mechanics.PlatformState(index);
+    int IFieldBattleHost<FieldActor>.PlatformUnder(Vector3 pos) => _mechanics.PlatformUnder(pos);
+    bool IFieldBattleHost<FieldActor>.Solid(Vector3 pos) => _collision.Solid(pos);
+    short IFieldBattleHost<FieldActor>.Sample(int x, int z) => _collision.Sample(x, z);
+    long IFieldBattleHost<FieldActor>.TileAttributes(int x, int z) => _collision.TileAttributes(x, z);
+    short IFieldBattleHost<FieldActor>.TileFloor(int x, int z) => _collision.TileFloor(x, z);
+    int IFieldBattleHost<FieldActor>.CeilingAt(int x, int z) => _collision.CeilingAt(x, z);
+    int IFieldBattleHost<FieldActor>.TileZone(int x, int z) => _collision.TileZone(x, z);
+    uint IFieldBattleHost<FieldActor>.ZoneLink(int fromZone, int toZone) => _collision.ZoneLink(fromZone, toZone);
+    bool IFieldBattleHost<FieldActor>.Perceived(int x, int z) => true;
+    bool IFieldBattleHost<FieldActor>.HasAsset(string name) => _content.Data(name) != null;
+    void IFieldBattleHost<FieldActor>.SetWeaponVisible(string actorId, bool weaponVisible, bool shieldVisible) => _field.SetActorEquipmentVisible(actorId, weaponVisible, shieldVisible);
+    void IFieldBattleHost<FieldActor>.ClearArmedModels(string actorId) => _field.ClearActorEquipment(actorId);
+    void IFieldBattleHost<FieldActor>.SetStatusText(string text, bool visible) { }
+    void IFieldBattleHost<FieldActor>.SetHudOverlayVisible(bool visible) { if (!visible) _battleHudOverlay.ClearLayer("battle_hud"); }
+    void IFieldBattleHost<FieldActor>.SetActorsFrozen(bool frozen) { foreach (var id in Actors.Keys) _field.SetActorAnimationSpeed(id, frozen ? 0f : 1f); }
+    void IFieldBattleHost<FieldActor>.DimRoom(bool dim) => _field.SetRoomDim(dim, _crates.All.Select(c => c.Id));
+    void IFieldBattleHost<FieldActor>.LightCrate(string? id, float pulse) { }
+    void IFieldBattleHost<FieldActor>.GlowAshley(float amount) { }
+    void IFieldBattleHost<FieldActor>.Attacked() { if (Battle?.Ashley is { } a) Record.Attacked(a.Category); }
+    void IFieldBattleHost<FieldActor>.CountKill() { }
+    void IFieldBattleHost<FieldActor>.CountAbilityPoint(bool chain) { }
+    void IFieldBattleHost<FieldActor>.Acted(int action) => Record.Acted(action, _events.Flags);
+    void IFieldBattleHost<FieldActor>.Grow(int stat, int by, bool fill) => Inventory.Grow(Battle?.Ashley, stat, by, fill);
+    void IFieldBattleHost<FieldActor>.Message(string text, int header, int lines, int frames, bool centred) { _systemBox.Open(lines, header, centred); _systemBox.Text = text; _messageFrames = frames; }
+    void IFieldBattleHost<FieldActor>.Announce(int kind, string name) { _systemBox.Open(3, 3, true); _systemBox.Text = name; _messageFrames = AnnounceFrames; }
+    string IFieldBattleHost<FieldActor>.RetailMessage(int index) => RetailText.Entry(_content.Data("field_messages")?["list"] as JsonArray, index);
+    void IFieldBattleHost<FieldActor>.PlayActorSound(FieldActor actor, string sound) { }
+    FieldEffect? IFieldBattleHost<FieldActor>.PlayEffect(int id, FieldActor caster, FieldActor? target) => null;
+    FieldEffect? IFieldBattleHost<FieldActor>.PlayResident(int id, FieldActor caster, FieldActor? target, int bone, int mode) => null;
+    void IFieldBattleHost<FieldActor>.BreakCrate(string id) { }
+    void IFieldBattleHost<FieldActor>.Materialise(FieldActor actor, bool appear) => actor.Visible = appear;
+    bool IFieldBattleHost<FieldActor>.Materialising(FieldActor actor) => false;
+    FieldActor? IFieldBattleHost<FieldActor>.CreateCrateActor(string id) => _field.HasActor(id) ? new FieldActor(id, -1) { Presentation = _field } : null;
+    void IFieldBattleHost<FieldActor>.OnBattleClear() { }
+
+    // --- IFieldEventHost ---
+    FieldInventory IFieldEventHost.Inventory => Inventory;
+    PlayRecord IFieldEventHost.Record => Record;
+    EventInterpreter IFieldEventHost.Events => _events;
+    RoomMechanics IFieldEventHost.Mechanics => _mechanics;
+    RoomCollision IFieldEventHost.Collision => _collision;
+    int IFieldEventHost.Zone => Zone;
+    int IFieldEventHost.Map => Map;
+    bool IFieldEventHost.HudShown { get => HudShown; set => HudShown = value; }
+    int IFieldEventHost.EnteredMarker { set => EnteredMarker = value; }
+    bool IFieldEventHost.Unmapped { set { } }
+    bool IFieldEventHost.GameEnded { set { } }
+    int IFieldEventHost.FlagValue(int index) => index >= 0 && index < _events.Flags.Length ? _events.Flags[index] : 0;
+    void IFieldEventHost.SetFlag(int index, int value) { if (index >= 0 && index < _events.Flags.Length) _events.Flags[index] = value; }
+    void IFieldEventHost.Complete(in PresentationReceipt receipt) => _events.Complete(receipt);
+    void IFieldEventHost.WaitFor(in PresentationReceipt receipt, Func<bool> done) { if (done()) _events.Complete(receipt); }
+    void IFieldEventHost.Vibrate(byte[]? envelope) { if (envelope != null) _vibration.Start(envelope, 0); else _vibration.Stop(); }
+    void IFieldEventHost.ShowHud(bool shown) => Battle?.ShowHud(shown);
+    int IFieldEventHost.HostileCount() => Battle?.HostileCount() ?? 0;
+    void IFieldEventHost.SuspendEnemies(bool suspended) { if (Battle != null) foreach (var c in Battle.Combatants.Values) if (c != Battle.Ashley) c.Suspended = suspended; }
+    void IFieldEventHost.AssignAbilities() => Battle?.Assign(Inventory.Abilities, Inventory.ChainButtons, Inventory.DefenseButtons);
+    void IFieldEventHost.ForgetEnemies(int zone, int map) { }
+    void IFieldEventHost.LoadOverlay(int overlay) { }
+    bool IFieldEventHost.OpenResults(in PresentationReceipt receipt) => false;
+    void IFieldEventHost.RunEnding() => _onEnding(null, MapPercent(), Record.TitleCount, null, MenuSound);
+    void IFieldEventHost.SetPlatformEnabled(int platform, bool on) { if (platform < _mechanics.Platforms.Count) _mechanics.Platforms[platform].Off = !on; }
+    void IFieldEventHost.SetRoomGroupHidden(int group, bool hidden) { if (hidden) _hiddenGroups.Add(group); else _hiddenGroups.Remove(group); }
+    void IFieldEventHost.SwapRoomGroups(int first, int second) { _roomGroups = null; }
+    void IFieldEventHost.SetWeatherDrift(bool on) => _rain.Drifting = on;
+    void IFieldEventHost.SetWeather(int type, int intensity, int direction, int strength, int frames) => _rain.Set(type, intensity, direction, strength, frames);
+    void IFieldEventHost.PlayEventEffect(int effect, string actor) { }
+    void IFieldEventHost.StartEventEffectPart(int part) { }
+    bool IFieldEventHost.AllEffectsIdle() => _effects.TrueForAll(e => e.Idle);
+    void IFieldEventHost.StopAllEffects() { foreach (var e in _effects) e.Dispose(); _effects.Clear(); }
+    void IFieldEventHost.SetSkyVisible(bool visible) { }
+    void IFieldEventHost.SetSkyOffset(Vector2 offset) { }
+    void IFieldEventHost.SetSkyParallax(Vector2 parallax) { }
+    bool IFieldEventHost.SpawnActor(string actor, int character, int tileX, int tileZ, bool virtualActor) => Spawn(actor, character, tileX, tileZ);
+    void IFieldEventHost.SetActorFlags(string selector, int flags, int weapon) { if (Actors.TryGetValue(selector, out var a)) { a.Flags = flags; a.Visible = (flags & 3) == 3; } }
+    void IFieldEventHost.SetNonPlayerActorsShown(bool shown) { foreach (var a in Actors.Values) if (a.Id != "slot:0") a.Visible = shown; }
+    void IFieldEventHost.SetActorLook(string selector, int speed, Vector3? point, string? target) { if (Actors.TryGetValue(selector, out var a)) { a.LookSpeed = speed; a.LookPointValue = point; a.LookTargetActor = target != null ? Actors.GetValueOrDefault(target) : null; } }
+    bool IFieldEventHost.DeleteActors(string selector) => Actors.Remove(selector) && _field.RemoveActor(selector);
+    void IFieldEventHost.AttachActor(string actor, string target, int bone) { if (Actors.TryGetValue(actor, out var a)) { a.ParentActor = Actors.GetValueOrDefault(target); a.ParentBone = bone; } }
+    void IFieldEventHost.TintActor(string actor, Vector3 color) => _field.SetActorTint(actor, color, true);
+    void IFieldEventHost.SetActorTrail(string actor, int part, bool on) { }
+    void IFieldEventHost.CollapseActors(string selector, bool animate) { }
+    (int X, int Z)? IFieldEventHost.ActorTile(string actor) => Actors.TryGetValue(actor, out var a) ? ((int)MathF.Floor(a.MapPosition.X / 128f), (int)MathF.Floor(a.MapPosition.Z / 128f)) : null;
+    (float Distance, float Facing)? IFieldEventHost.MeasureActors(string actor, string target) =>
+        Actors.TryGetValue(actor, out var a) && Actors.TryGetValue(target, out var t) ? (Vector3.Distance(a.MapPosition, t.MapPosition), a.FacingToward(t.MapPosition)) : null;
+    void IFieldEventHost.SetActorWeaponModel(string selector, bool own, string asset) { }
+    void IFieldEventHost.FaceActorToActor(string actor, string target, float speed) { if (Actors.TryGetValue(actor, out var a) && Actors.TryGetValue(target, out var t)) a.TurnTo(a.FacingToward(t.MapPosition), 0, speed); }
+    void IFieldEventHost.MaterialiseActor(string actor, bool reappear) { if (Actors.TryGetValue(actor, out var a)) a.Visible = reappear; }
+    void IFieldEventHost.RedrawPlayerWeapon(in PresentationReceipt receipt, bool drawn, int set) { Battle?.SetWeapon("slot:0", drawn ? 1 : 0); _events.Complete(receipt); }
+    void IFieldEventHost.WalkActorPath(string actor, int x, int z, bool snap) { if (snap && Actors.TryGetValue(actor, out var a)) a.MapPosition = new Vector3(x, FloorAt(new Vector3(x, a.MapPosition.Y, z)) ?? a.MapPosition.Y, z); else Battle?.ScriptedWalk(actor, x, z); }
+    void IFieldEventHost.FaceActorToTile(string actor, int tileX, int tileZ, float speed) { if (Actors.TryGetValue(actor, out var a)) a.TurnTo(a.FacingToward(new Vector3(tileX * 128 + 64, a.MapPosition.Y, tileZ * 128 + 64)), 0, speed); }
+    void IFieldEventHost.SetActorsWeaponMode(string selector, int mode) => Battle?.SetWeapon(selector, mode);
+    void IFieldEventHost.RestoreActor(string actor) { if (Battle?.Combatants.TryGetValue(actor, out var c) == true) Battle.Restore(c, 0); }
+    void IFieldEventHost.SetActorsDefeated(string selector, bool defeated) { if (Battle?.Combatants.TryGetValue(selector, out var c) == true) c.Dead = defeated; }
+    bool IFieldEventHost.MusicPlaying => _driver.MusicPlaying;
+    string IFieldEventHost.MusicAsset => _musicAsset;
+    void IFieldEventHost.StartMusic(string asset, int volume, int? fadeInFrames) { _musicAsset = asset; _musicLevel = volume / 127f; }
+    void IFieldEventHost.FadeMusicVolume(int volume, int frames) => _musicLevel = volume / 127f;
+    void IFieldEventHost.StopMusic(string? asset, bool waitForFade, in PresentationReceipt receipt) { _musicAsset = ""; _events.Complete(receipt); }
+    void IFieldEventHost.HaltMusic() => _musicAsset = "";
+    void IFieldEventHost.SnapshotMusic() { }
+    int IFieldEventHost.MusicBar => _driver.MusicBar;
+    void IFieldEventHost.PlaySound(string asset, int volume, int group) { }
+    void IFieldEventHost.StopAllSounds() { }
+    void IFieldEventHost.StopSoundGroup(int group, bool release) { }
+    void IFieldEventHost.StopResidentSound(int residentId) { }
+    void IFieldEventHost.StopSound(string sound) { }
+    void IFieldEventHost.SlideSoundGroup(int group, bool pan, int value, int frames) { }
+    void IFieldEventHost.SlideSound(string sound, bool pan, int value, int frames) { }
+    void IFieldEventHost.SetReverb(int value) { }
+    void IFieldEventHost.SetAmbientHeld(bool held) { }
+    void IFieldEventHost.MixActorSounds(string selector, int mode, int pan, int volume, int frames) { if (Actors.TryGetValue(selector, out var a)) a.MixSounds(mode, pan, volume, frames, 64, 127); }
+    void IFieldEventHost.PlayRandomActorSound(string selector, IReadOnlyList<int> sounds) { if (sounds.Count > 0) _driver.PlayResident(sounds[Random.Shared.Next(sounds.Count)], -1, 64, 127); }
+
+    // --- IRoomConditionContext ---
+    int[] IRoomConditionContext.Flags => _events.Flags;
+    (int X, int Z) IRoomConditionContext.AshleyTile => Player is { } p ? ((int)MathF.Floor(p.MapPosition.X / 128f), (int)MathF.Floor(p.MapPosition.Z / 128f)) : (0, 0);
+    bool IRoomConditionContext.StandingStill => _control is not { Busy: true };
+    int IRoomConditionContext.HostileCount => Battle?.HostileCount() ?? 0;
+    string IRoomConditionContext.ResolveActor(int value) => value == 0 ? "slot:0" : $"slot:{value}";
+    bool IRoomConditionContext.IsActorVisible(string id) => Actors.TryGetValue(id, out var a) && a.Visible;
+    int? IRoomConditionContext.HitPointPercent(string id) => Battle?.HitPointPercent(id);
+    bool IRoomConditionContext.IsActorMarked(string id) => Battle?.Combatants.TryGetValue(id, out var c) == true && c.Marked;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Battle?.Clear();
+        foreach (var e in _effects) e.Dispose();
+        _effects.Clear();
+        _driver.Dispose();
+        _stage.SetVisible(false);
+    }
+}

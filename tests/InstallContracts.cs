@@ -61,7 +61,7 @@ public partial class InstallContracts : Node
         var installation = new RetailInstallation(root);
 
         string blank = Path.Combine(scratch, "blank.bin");
-        File.WriteAllBytes(blank, new byte[Wol.Engine.Install.PlayStationDisc.RawSectorSize * 32]);
+        File.WriteAllBytes(blank, new byte[Wol.Engine.PS1.PlayStationDisc.RawSectorSize * 32]);
         Rejects(installation, blank, "no ISO 9660 volume");
         string chd = Path.Combine(scratch, "disc.chd");
         File.WriteAllBytes(chd, new byte[16]);
@@ -69,7 +69,7 @@ public partial class InstallContracts : Node
 
         content.Install(disc, _ => { });
         string before = File.ReadAllText(installation.RecordPath);
-        if (new FileInfo(Path.Combine(installation.DiscPath, RetailInstallation.EndingStream)).Length != (long)RetailInstallation.EndingSectors * Wol.Engine.Install.PlayStationDisc.RawSectorSize)
+        if (new FileInfo(Path.Combine(installation.DiscPath, RetailInstallation.EndingStream)).Length != (long)RetailInstallation.EndingSectors * Wol.Engine.PS1.PlayStationDisc.RawSectorSize)
             throw new InvalidOperationException("the installer omitted the unlisted XA sectors");
         installation.EndingMusic();
         foreach (string path in RetailDisc.Catalog.FileDigests.Keys)
@@ -86,7 +86,7 @@ public partial class InstallContracts : Node
         using (var stream = new FileStream(modified, FileMode.Open, System.IO.FileAccess.ReadWrite))
         {
             const long titleOverlaySector = 256000;
-            stream.Position = titleOverlaySector * Wol.Engine.Install.PlayStationDisc.RawSectorSize + 24 + 100;
+            stream.Position = titleOverlaySector * Wol.Engine.PS1.PlayStationDisc.RawSectorSize + 24 + 100;
             int value = stream.ReadByte();
             stream.Position--;
             stream.WriteByte((byte)(value ^ 0xFF));
@@ -97,7 +97,7 @@ public partial class InstallContracts : Node
             File.Copy(image, modified, true);
             using (var stream = new FileStream(modified, FileMode.Open, System.IO.FileAccess.ReadWrite))
             {
-                stream.Position = (long)RetailInstallation.EndingSector * Wol.Engine.Install.PlayStationDisc.RawSectorSize + 24;
+                stream.Position = (long)RetailInstallation.EndingSector * Wol.Engine.PS1.PlayStationDisc.RawSectorSize + 24;
                 int value = stream.ReadByte(); stream.Position--; stream.WriteByte((byte)(value ^ 1));
             }
             Rejects(installation, modified, "ending music does not match");

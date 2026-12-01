@@ -64,7 +64,7 @@ public partial class TeleportContracts : Node
                 ashley.Status |= 1u << FieldBattle.StatusBit(FieldBattle.Silence);
                 if (_view.CanTeleport(20)) throw new InvalidOperationException("silence allowed teleportation");
                 ashley.Status = 0;
-                var menu = _view.GetNode<FieldMenu>("Hud/Menu");
+                var menu = _view.Menu;
                 menu.Show(true);
                 for (int i = 0; i < 10 && menu.Row != 0; i++) menu.Step(key => key == "ps_up");
                 menu.Step(key => key == "ps_circle");

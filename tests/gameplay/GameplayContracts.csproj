@@ -10,4 +10,5 @@
     <ProjectReference Include="../../gameplay/Vagrant.Gameplay.csproj" />
   </ItemGroup>
   <Import Project="$(WolEngineCoreRoot)/WolEngine.Core.props" />
+  <Import Project="$(WolEngineCoreRoot)/WolEngine.PS1.props" />
 </Project>

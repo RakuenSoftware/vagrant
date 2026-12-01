@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Nodes;
 
 namespace Wol.Games.Vagrant.Field;
 
@@ -32,6 +33,31 @@ public sealed class RoomConditions
     {
         _conditions.Clear();
         _conditions.AddRange(conditions);
+    }
+
+    public void LoadFromJson(JsonArray? conditions)
+    {
+        _conditions.Clear();
+        if (conditions == null) return;
+        foreach (var node in conditions)
+        {
+            if (node is not JsonObject record) continue;
+            var rawTests = record["tests"] as JsonArray;
+            var tests = new RoomConditionTest[rawTests?.Count ?? 0];
+            for (int i = 0; i < tests.Length; i++)
+            {
+                if (rawTests![i] is not JsonObject entry) continue;
+                var rawBytes = entry["bytes"] as JsonArray;
+                var bytes = new int[rawBytes?.Count ?? 0];
+                for (int j = 0; j < bytes.Length; j++) bytes[j] = rawBytes![j]?.GetValue<int>() ?? 0;
+                tests[i] = new RoomConditionTest(entry["op"]?.GetValue<int>() ?? 0, bytes, entry["negate"]?.GetValue<bool>() ?? false);
+            }
+            _conditions.Add(new RoomCondition(
+                record["types"]?.GetValue<int>() ?? 0,
+                record["event"]?.GetValue<int>() ?? 0,
+                record["local"]?.GetValue<bool>() ?? false,
+                tests));
+        }
     }
 
     public string? Evaluate(

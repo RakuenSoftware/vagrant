@@ -3,7 +3,11 @@ using System;
 using System.Linq;
 using System.Collections.Generic;
 using System.IO;
+using System.Text.Json.Nodes;
 using Godot;
+using Wol.Engine.Display;
+using Wol.Engine.Models;
+using Wol.Games.Vagrant.Battle;
 using Wol.Games.Vagrant.Field;
 using Wol.Games.Vagrant.Title;
 using Wol.Games.Vagrant.Runtime;
@@ -61,9 +65,11 @@ public partial class FieldContracts : Node
     private string _nameOriginal = "";
     private int _combineFrame;
     private string _combineBefore = "";
-    private Godot.Collections.Dictionary? _combineFirst, _combineSecond, _combinePreview;
+    private CombinePart? _combineFirst, _combineSecond;
+    private JsonObject? _combinePreview;
     private int _repairFrame, _repairDp, _repairPp, _repairWait;
-    private Godot.Collections.Dictionary? _repairLoose, _repairAccessory, _repairStored, _repairShield, _repairArmour;
+    private JsonObject? _repairLoose, _repairAccessory, _repairStored, _repairShield, _repairArmour;
+    private static string EquipmentSnapshot(List<JsonObject> list) => "[" + string.Join(",", list.Select(e => e.ToJsonString())) + "]";
     private readonly Dictionary<string, Vector3> _campaignHiddenPositions = new();
     private readonly Dictionary<string, int> _campaignHops = new();
     // Optional room-by-room pad route, with cutaways left to the event runtime.
@@ -258,10 +264,11 @@ public partial class FieldContracts : Node
             // The ending alone: its credits roll over the illustrations to the end.
             var installed = GetNode<RetailContent>("/root/RetailContent");
             if (!installed.Installed || !installed.Has("ending")) { Finish("the ending is not installed"); return; }
-            _ending = GD.Load<PackedScene>(Wol.Games.Vagrant.Scenes.Ending.Ending.Scene).Instantiate<Wol.Games.Vagrant.Scenes.Ending.Ending>();
-            _ending.KeepScene = true;
-            if (_titleReturn) GetTree().Root.CallDeferred(Node.MethodName.AddChild, _ending);
-            else AddChild(_ending);
+            _endingHost = new Control { Name = "EndingHost", AnchorRight = 1, AnchorBottom = 1 };
+            if (_titleReturn) GetTree().Root.CallDeferred(Node.MethodName.AddChild, _endingHost);
+            else AddChild(_endingHost);
+            _ending = FieldView.AttachEnding(_endingHost, installed, true, null, 0, 0, null, null,
+                () => _ = GetNode<Wol.Engine.SceneManager>("/root/SceneManager").ChangeScene(VagrantApp.TitleScene));
             return;
         }
         if (_room is { } room)
@@ -352,7 +359,8 @@ public partial class FieldContracts : Node
     private bool _titleReturn, _titleOwnerConfigured, _awaitingTitle, _clearResume, _clearSaved, _clearOverwrite;
     private Godot.Collections.Dictionary? _clearExpected;
     private int _titleFrames, _titleMenuFrames, _newGameFrames;
-    private Wol.Games.Vagrant.Scenes.Ending.Ending? _ending;
+    private Ending.VagrantEndingController? _ending;
+    private Control? _endingHost;
 
     public override void _PhysicsProcess(double delta)
     {
@@ -361,7 +369,7 @@ public partial class FieldContracts : Node
             _titleFrames++;
             if (_titleFrames % 30 == 1)
                 foreach (string action in new[] { "ps_start", "ps_circle", "ps_up", "ps_down" }) Input.ActionRelease(action);
-            if (GetTree().CurrentScene is Wol.Games.Vagrant.Scenes.Title.TitleSequence title)
+            if (GetTree().CurrentScene is Wol.Engine.Host.GodotGameHost titleHost && titleHost.App is VagrantApp titleApp && titleApp.Title is { } title)
             {
                 if (title.Failure.Length != 0) { Finish(title.Failure); return; }
                 if (title.Screen == "clear_save")
@@ -430,34 +438,32 @@ public partial class FieldContracts : Node
         }
         if (_ending == null && _view != null && !_view.IsNodeReady()) return; // Root-owned gameplay is attached after this observer's Ready.
         if (_yaw is { } yaw && _view != null) _view.Gameplay.Yaw = yaw;
-        if (_ending == null && _view is { GameEnded: true })
-            foreach (var child in _view.Screen.GetChildren())
-                if (child is Wol.Games.Vagrant.Scenes.Ending.Ending ending)
+        if (_ending == null && _view is { GameEnded: true, ActiveEnding: { } ending })
+        {
+            _ending = ending;
+            if (_campaign)
+            {
+                GD.Print($"CAMPAIGN: earned final event reached after {_campaignRooms} room entries, story {_view.Flags[130]}, clears {_view.Clears}");
+                if (_campaignSave.Length != 0)
                 {
-                    _ending = ending;
-                    if (_campaign)
-                    {
-                        GD.Print($"CAMPAIGN: earned final event reached after {_campaignRooms} room entries, story {_view.Flags[130]}, clears {_view.Clears}");
-                        if (_campaignSave.Length != 0)
-                        {
-                            if (_view.SaveGame(1, 1, _view.SavePoint) != Error.Ok || FieldView.ReadCardFile(1, 1) is not { } saved)
-                            { Finish("campaign: earned clear state could not be exported"); return; }
-                            _clearExpected = saved;
-                            File.WriteAllText(_campaignSave, Json.Stringify(saved));
-                            GD.Print($"CAMPAIGN: wrote earned clear state {_campaignSave}; this diagnostic export does not check a post-credits save menu");
-                        }
-                    }
-                    _frame = 0;
-                    GD.Print("FIELD: the final event handed the field to the ending");
-                    break;
+                    if (_view.SaveGame(1, 1, _view.SavePoint) != Error.Ok || FieldView.ReadCardFile(1, 1) is not { } saved)
+                    { Finish("campaign: earned clear state could not be exported"); return; }
+                    _clearExpected = saved;
+                    File.WriteAllText(_campaignSave, Json.Stringify(saved));
+                    GD.Print($"CAMPAIGN: wrote earned clear state {_campaignSave}; this diagnostic export does not check a post-credits save menu");
                 }
+            }
+            _frame = 0;
+            GD.Print("FIELD: the final event handed the field to the ending");
+        }
         if (_ending != null)
         {
+            if (_endingHost != null) _ending.Process(delta);
             if (_titleReturn && !_titleOwnerConfigured)
             {
                 // The observer remains the root sibling while SceneManager retires the actual gameplay child.
                 // Do not reparent a running scene: ExitTree would stop its audio before the real transition.
-                Node owner = _view != null ? _view : _ending;
+                Node owner = _view != null ? _view : (Node)_endingHost!;
                 if (owner.GetParent() != GetTree().Root) return; // Deferred root attachment may still be pending.
                 GetTree().CurrentScene = owner;
                 _ending.KeepScene = false;
@@ -553,9 +559,9 @@ public partial class FieldContracts : Node
         {
             case 1:
                 _view.Disassemble(_view.Weapons()[0]);
-                _view.Parts(null, grips: true)[0]["record"].AsGodotDictionary()["gem_slots"] = 2;
-                foreach (int id in new[] { 269, 270 }) _view.Equipment.Add(new Godot.Collections.Dictionary { ["kind"] = "gem", ["record"] = new Godot.Collections.Dictionary { ["id"] = id } });
-                _assemblyBefore = Json.Stringify(_view.Equipment);
+                _view.Parts(null, grips: true)[0].Record["gem_slots"] = 2;
+                foreach (int id in new[] { 269, 270 }) _view.Equipment.Add(new JsonObject { ["kind"] = "gem", ["record"] = new JsonObject { ["id"] = id } });
+                _assemblyBefore = EquipmentSnapshot(_view.Equipment);
                 Tap("ps_triangle"); break;
             case 20: if (!_view.MenuOpen) { _assemblyFrame--; if (_frame % 20 == 0) Tap("ps_triangle"); } break;
             case 30 or 80 or 100 or 140 or 160 or 200 or 220 or 280 or 340 or 360 or 380 or 400 or 440 or 460 or 500 or 520 or 560 or 580 or 640 or 720: Tap("ps_circle"); break;
@@ -563,13 +569,13 @@ public partial class FieldContracts : Node
             case 180 or 620: Tap("ps_up"); break;
             case 240 or 300 or 600 or 660: Tap("ps_start"); break;
             case 260:
-                if (Json.Stringify(_view.Equipment) != _assemblyBefore || _view.Weapons().Count != 0)
+                if (EquipmentSnapshot(_view.Equipment) != _assemblyBefore || _view.Weapons().Count != 0)
                 { Finish("assembly consumed components before YES"); return; }
                 if (_view.ItemRows.Count != 3 || !_view.ItemHelpShown.Text.Contains("Complete attachment", StringComparison.OrdinalIgnoreCase))
                 { Finish($"assembly did not show the native confirmation: {_view.ItemHelpShown.Text}"); return; }
                 Capture("assembly_confirmation"); break;
             case 350:
-                if (Json.Stringify(_view.Equipment) != _assemblyBefore) { Finish("Cancel assembly changed its loose components"); return; }
+                if (EquipmentSnapshot(_view.Equipment) != _assemblyBefore) { Finish("Cancel assembly changed its loose components"); return; }
                 break;
             case 590: Capture("assembly_components"); break;
             case 650:
@@ -578,7 +584,7 @@ public partial class FieldContracts : Node
                 { Finish("YES did not consume both loose parts and both selected gems exactly once"); return; }
                 break;
             case 740:
-                if (_view.Weapons().Count != 1 || _view.Weapons()[0]["name"].AsString() != _view.ItemName(_view.Weapons()[0]["blade"].AsGodotDictionary()["id"].AsInt32()))
+                if (_view.Weapons().Count != 1 || _view.Weapons()[0].Name != _view.ItemName(_view.Weapons()[0].Blade["id"]?.GetValue<int>() ?? 0))
                 { Finish("Cancel change after assembly did not retain the weapon with its blade name"); return; }
                 GD.Print("FIELD: assembly grip-first/blade-first, NO/Cancel, two gems, YES ownership and default naming passed");
                 Finish(""); return;
@@ -593,7 +599,7 @@ public partial class FieldContracts : Node
         if (!_view.Controlled) { if (_frame % 30 == 0) Tap("ps_circle"); return; }
         switch (++_nameFrame)
         {
-            case 1: _nameOriginal = _view.Weapons()[0]["name"].AsString(); Tap("ps_triangle"); break;
+            case 1: _nameOriginal = _view.Weapons()[0].Name; Tap("ps_triangle"); break;
             case 20: if (!_view.MenuOpen) { _nameFrame--; if (_frame % 20 == 0) Tap("ps_triangle"); } break;
             case 30 or 80 or 160 or 180 or 210 or 250 or 350 or 390 or 510 or 585 or 625 or 1065: Tap("ps_circle"); break;
             case 60 or 110 or 125 or 140 or 490 or 550 or 565: Tap("ps_down"); break;
@@ -606,14 +612,14 @@ public partial class FieldContracts : Node
             case 410 or 470 or 530 or 1045: Tap("ps_start"); break;
             case 200: Capture("name_keyboard"); break;
             case 430:
-                if (!_view.ItemHelpShown.Text.Contains("BnBango", StringComparison.Ordinal) || _view.Weapons()[0]["name"].AsString() != _nameOriginal)
+                if (!_view.ItemHelpShown.Text.Contains("BnBango", StringComparison.Ordinal) || _view.Weapons()[0].Name != _nameOriginal)
                 { Finish($"the naming edits or confirmation changed the weapon early: {_view.ItemHelpShown.Text}"); return; }
                 Capture("name_confirmation"); break;
             case 605:
-                if (_view.Weapons()[0]["name"].AsString() != _nameOriginal) { Finish("Cancel change did not keep the original weapon name"); return; }
+                if (_view.Weapons()[0].Name != _nameOriginal) { Finish("Cancel change did not keep the original weapon name"); return; }
                 break;
             case 1085:
-                if (_view.Weapons()[0]["name"].AsString() != new string('A', 20)) { Finish("the naming keyboard did not commit all twenty cells"); return; }
+                if (_view.Weapons()[0].Name != new string('A', 20)) { Finish("the naming keyboard did not commit all twenty cells"); return; }
                 GD.Print("FIELD: disc naming keyboard, replace/insert/delete/backspace, L1/R1 caret, No/Cross/Cancel and twenty-cell YES passed");
                 Finish(""); return;
         }
@@ -631,11 +637,12 @@ public partial class FieldContracts : Node
         {
             case 1:
                 _combineFirst = _view.Parts(null, includeSet: true)[0];
-                var record = _combineFirst["record"].AsGodotDictionary().Duplicate(true);
+                var record = (JsonObject)_combineFirst.Record.DeepClone();
                 record["slot"] = 13;
-                _combineSecond = new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = record };
-                _view.Equipment.Add(_combineSecond);
-                _combineBefore = Json.Stringify(_view.Equipment);
+                var secondEntry = new JsonObject { ["kind"] = "blade", ["record"] = record };
+                _combineSecond = new CombinePart(secondEntry);
+                _view.Equipment.Add(secondEntry);
+                _combineBefore = EquipmentSnapshot(_view.Equipment);
                 _view.Combine(_combineFirst!, _combineSecond!, out _combinePreview, commit: false);
                 if (_combinePreview == null) { Finish("combine fixture has no valid result"); return; }
                 Tap("ps_triangle");
@@ -650,60 +657,61 @@ public partial class FieldContracts : Node
             case 270:
             case 345:
             case 385:
-                if (Json.Stringify(_view.Equipment) != _combineBefore || _view.Unarmed) { Finish("combining consumed or unequipped an input before YES"); return; }
+                if (EquipmentSnapshot(_view.Equipment) != _combineBefore || _view.Unarmed) { Finish("combining consumed or unequipped an input before YES"); return; }
                 if (!_view.ItemRows.Select(r => r.Name).SequenceEqual(new[] { "YES", "NO", "CANCEL COMBINE" }))
                 { Finish($"combining did not show the result confirmation: {string.Join(';', _view.ItemRows.Select(r => r.Name))}"); return; }
                 Capture("combine_preview_" + _combineFrame);
                 break;
             case 530:
-                if (_view.Equipment.Contains(_combineFirst!) || _view.Equipment.Contains(_combineSecond!)
+                if (_view.Equipment.Contains(_combineFirst!.Entry) || _view.Equipment.Contains(_combineSecond!.Entry)
                     || !_view.Unarmed || _view.Weapons().Count != 0
-                    || !_view.Equipment.Any(v => v.AsGodotDictionary().RecursiveEqual(_combinePreview!)))
-                { Finish($"YES did not consume both inputs, disassemble the equipped weapon and keep the previewed result: first {_view.Equipment.Contains(_combineFirst!)}, second {_view.Equipment.Contains(_combineSecond!)}, unarmed {_view.Unarmed}"); return; }
-                // A weapon found whole uses nested parts rather than inventory slots. Its gem and grip must
-                // return to the bag when that blade is combined, with no dismantling during preview.
-                var bladeEntry = _view.Parts(null)[0];
-                var gripEntry = _view.Equipment.Select(v => v.AsGodotDictionary()).First(e => e["kind"].AsString() == "grips");
+                    || !_view.Equipment.Any(v => JsonNode.DeepEquals(v, _combinePreview!)))
+                { Finish($"YES did not consume both inputs, disassemble the equipped weapon and keep the previewed result: first {_view.Equipment.Contains(_combineFirst!.Entry)}, second {_view.Equipment.Contains(_combineSecond!.Entry)}, unarmed {_view.Unarmed}"); return; }
+                var bladeEntry = _view.Parts(null)[0].Entry;
+                var gripEntry = _view.Equipment.First(e => (e["kind"]?.GetValue<string>() ?? "") == "grips");
                 _view.Assemble(bladeEntry, gripEntry);
                 var holder = _view.Weapons()[0];
-                holder["grip"].AsGodotDictionary()["gem_slots"] = 1;
-                var gem = new Godot.Collections.Dictionary { ["kind"] = "gem", ["record"] = new Godot.Collections.Dictionary { ["id"] = 269 } };
+                holder.Grip["gem_slots"] = 1;
+                var gem = new JsonObject { ["kind"] = "gem", ["record"] = new JsonObject { ["id"] = 269 } };
                 _view.Equipment.Add(gem); _view.Attach(holder, gem); _view.Equip(holder);
-                var nested = _view.Parts(null, includeSet: true).First(e => e.ContainsKey("assembly"));
-                var other = new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = nested["record"].AsGodotDictionary().Duplicate(true) };
-                other["record"].AsGodotDictionary()["slot"] = 14;
-                _view.Equipment.Add(other);
-                string intact = Json.Stringify(_view.Equipment);
+                var nested = _view.Parts(null, includeSet: true).First(e => e.Assembly != null);
+                var otherRec = (JsonObject)nested.Record.DeepClone();
+                otherRec["slot"] = 14;
+                var otherEntry = new JsonObject { ["kind"] = "blade", ["record"] = otherRec };
+                var other = new CombinePart(otherEntry);
+                _view.Equipment.Add(otherEntry);
+                string intact = EquipmentSnapshot(_view.Equipment);
                 _view.Combine(nested, other, out var nestedPreview, commit: false);
-                if (nestedPreview == null || _view.Unarmed || Json.Stringify(_view.Equipment) != intact)
+                if (nestedPreview == null || _view.Unarmed || EquipmentSnapshot(_view.Equipment) != intact)
                 { Finish("preview dismantled a nested equipped weapon"); return; }
                 _view.Combine(nested, other, out var nestedMade);
                 if (!_view.Unarmed || _view.Weapons().Count != 0 || _view.Gems().Count != 1
-                    || _view.Equipment.Contains(holder["entry"]) || nestedMade == null || !nestedMade.RecursiveEqual(nestedPreview))
+                    || _view.Equipment.Contains(holder.Entry) || nestedMade == null || !JsonNode.DeepEquals(nestedMade, nestedPreview))
                 { Finish("combining a nested equipped blade lost its gem/grip or differed from preview"); return; }
                 foreach (var (kind, id) in new[] { ("shield", 127), ("armour", 159) })
                 {
-                    var kinds = _view.Content.Data("combining")[kind == "shield" ? "shields" : "armour"].AsGodotDictionary()["kinds"].AsGodotArray();
-                    var a = kinds[id - 126].AsGodotDictionary().Duplicate(true);
-                    a["id"] = id; a["material"] = 3; a["dp"] = a["max_dp"] = 1000; a["gem_slots"] = 1;
-                    var first = new Godot.Collections.Dictionary { ["kind"] = kind, ["record"] = a };
-                    var second = new Godot.Collections.Dictionary { ["kind"] = kind, ["record"] = a.Duplicate(true) };
-                    second["record"].AsGodotDictionary()["slot"] = 15;
+                    var kinds = _view.Content.Field.Data("combining")![kind == "shield" ? "shields" : "armour"]!["kinds"]!.AsArray();
+                    var a = (JsonObject)kinds[id - 126]!.DeepClone();
+                    a["id"] = id; a["material"] = 3; a["dp"] = 1000; a["max_dp"] = 1000; a["gem_slots"] = 1;
+                    var first = new JsonObject { ["kind"] = kind, ["record"] = a };
+                    var b = (JsonObject)a.DeepClone();
+                    b["slot"] = 15;
+                    var second = new JsonObject { ["kind"] = kind, ["record"] = b };
                     _view.Equipment.Add(first); _view.Equipment.Add(second); _view.Wear(a);
                     int gems = _view.Gems().Count;
                     if (kind == "shield")
                     {
-                        var jewel = new Godot.Collections.Dictionary { ["kind"] = "gem", ["record"] = new Godot.Collections.Dictionary { ["id"] = 270 } };
+                        var jewel = new JsonObject { ["kind"] = "gem", ["record"] = new JsonObject { ["id"] = 270 } };
                         _view.Equipment.Add(jewel);
-                        _view.Attach(new Godot.Collections.Dictionary { ["entry"] = first, ["shield"] = true, ["name"] = "test" }, jewel);
+                        _view.Attach(WeaponAssembly.ForShield(first, "test"), jewel);
                     }
-                    string untouched = Json.Stringify(_view.Equipment);
-                    _view.Combine(first, second, out var shown, commit: false);
-                    if (shown == null || !_view.IsWorn(first) || Json.Stringify(_view.Equipment) != untouched)
+                    string untouched = EquipmentSnapshot(_view.Equipment);
+                    _view.Combine(new CombinePart(first), new CombinePart(second), out var shown, commit: false);
+                    if (shown == null || !_view.IsWorn(first) || EquipmentSnapshot(_view.Equipment) != untouched)
                     { Finish($"preview changed equipped {kind}"); return; }
-                    _view.Combine(first, second, out var made);
+                    _view.Combine(new CombinePart(first), new CombinePart(second), out var made);
                     if (_view.IsWorn(first) || _view.Equipment.Contains(first) || _view.Equipment.Contains(second)
-                        || made == null || !made.RecursiveEqual(shown) || _view.Gems().Count != gems + (kind == "shield" ? 1 : 0))
+                        || made == null || !JsonNode.DeepEquals(made, shown) || _view.Gems().Count != gems + (kind == "shield" ? 1 : 0))
                     { Finish($"combining equipped {kind} did not unequip, return gems and commit its preview"); return; }
                 }
                 GD.Print("FIELD: Combine preview, NO, Cross, CANCEL COMBINE and YES transaction, including an equipped weapon's disassembly, passed");
@@ -726,21 +734,21 @@ public partial class FieldContracts : Node
                 ashley.Blade.Wear(700);
                 ashley.Blade.Gain(70);
                 (_repairDp, _repairPp) = (ashley.Blade.Dp, ashley.Blade.Pp);
-                var source = _view.Weapons()[0]["blade"].AsGodotDictionary();
-                _repairLoose = source.Duplicate(true);
+                var source = _view.Weapons()[0].Blade;
+                _repairLoose = (JsonObject)source.DeepClone();
                 _repairLoose["slot"] = 15;
-                _repairLoose["material"] = 4; // Iron at Work of Art, whose combining mask only allows wood/leather/bronze.
+                _repairLoose["material"] = 4;
                 _repairLoose["dp"] = 1300; _repairLoose["max_dp"] = 2000; _repairLoose["pp"] = 70;
-                _view.Equipment.Add(new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = _repairLoose });
-                _repairShield = new Godot.Collections.Dictionary { ["id"] = 127, ["category"] = 6, ["dp"] = 100, ["max_dp"] = 1000, ["pp"] = 2 };
-                _repairArmour = new Godot.Collections.Dictionary { ["id"] = 159, ["category"] = 4, ["dp"] = 1000, ["max_dp"] = 2000, ["pp"] = 100 };
-                _view.Equipment.Add(new Godot.Collections.Dictionary { ["kind"] = "shield", ["record"] = _repairShield });
-                _view.Equipment.Add(new Godot.Collections.Dictionary { ["kind"] = "armour", ["record"] = _repairArmour });
-                _repairAccessory = new Godot.Collections.Dictionary { ["id"] = 207, ["category"] = 7, ["dp"] = 1300, ["max_dp"] = 2000, ["pp"] = 70 };
-                _view.Equipment.Add(new Godot.Collections.Dictionary { ["kind"] = "armour", ["record"] = _repairAccessory });
-                _repairStored = source.Duplicate(true);
+                _view.Equipment.Add(new JsonObject { ["kind"] = "blade", ["record"] = _repairLoose });
+                _repairShield = new JsonObject { ["id"] = 127, ["category"] = 6, ["dp"] = 100, ["max_dp"] = 1000, ["pp"] = 2 };
+                _repairArmour = new JsonObject { ["id"] = 159, ["category"] = 4, ["dp"] = 1000, ["max_dp"] = 2000, ["pp"] = 100 };
+                _view.Equipment.Add(new JsonObject { ["kind"] = "shield", ["record"] = _repairShield });
+                _view.Equipment.Add(new JsonObject { ["kind"] = "armour", ["record"] = _repairArmour });
+                _repairAccessory = new JsonObject { ["id"] = 207, ["category"] = 7, ["dp"] = 1300, ["max_dp"] = 2000, ["pp"] = 70 };
+                _view.Equipment.Add(new JsonObject { ["kind"] = "armour", ["record"] = _repairAccessory });
+                _repairStored = (JsonObject)source.DeepClone();
                 _repairStored["dp"] = 1300; _repairStored["max_dp"] = 2000; _repairStored["pp"] = 70;
-                _view.Stored.Add(new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = _repairStored });
+                _view.Stored.Add(new JsonObject { ["kind"] = "blade", ["record"] = _repairStored });
                 Tap("ps_triangle");
                 break;
             }
@@ -774,14 +782,14 @@ public partial class FieldContracts : Node
             case 230: Tap("ps_circle"); break;
             case 250:
             case 310:
-                if (ashley.Blade.Dp != _repairDp || _repairLoose!["dp"].AsInt32() != 1300) { Finish("declining or cancelling Repair changed equipment"); return; }
+                if (ashley.Blade.Dp != _repairDp || (_repairLoose!["dp"]?.GetValue<int>() ?? 0) != 1300) { Finish("declining or cancelling Repair changed equipment"); return; }
                 break;
             case 260 or 320 or 350: Tap("ps_circle"); break;
             case 290: Tap("ps_cross"); break;
             case 380:
-                if (ashley.Blade.Dp != ashley.Blade.MaxDp || ashley.Blade.Pp != Math.Max(0, _repairPp - 7) || _repairLoose!["dp"].AsInt32() != 2000 || _repairLoose["pp"].AsInt32() != 63) { Finish("Repair did not repair all carried blades once, including iron, for the retail PP cost"); return; }
-                if (_repairShield!["dp"].AsInt32() != 1000 || _repairShield["pp"].AsInt32() != 0 || _repairArmour!["dp"].AsInt32() != 2000 || _repairArmour["pp"].AsInt32() != 90) { Finish("Repair did not restore shields and armour or clamp PP at zero"); return; }
-                if (_repairAccessory!["dp"].AsInt32() != 1300 || _repairStored!["dp"].AsInt32() != 1300) { Finish("Repair changed accessories or stored equipment"); return; }
+                if (ashley.Blade.Dp != ashley.Blade.MaxDp || ashley.Blade.Pp != Math.Max(0, _repairPp - 7) || (_repairLoose!["dp"]?.GetValue<int>() ?? 0) != 2000 || (_repairLoose["pp"]?.GetValue<int>() ?? 0) != 63) { Finish("Repair did not repair all carried blades once, including iron, for the retail PP cost"); return; }
+                if ((_repairShield!["dp"]?.GetValue<int>() ?? 0) != 1000 || (_repairShield["pp"]?.GetValue<int>() ?? 0) != 0 || (_repairArmour!["dp"]?.GetValue<int>() ?? 0) != 2000 || (_repairArmour["pp"]?.GetValue<int>() ?? 0) != 90) { Finish("Repair did not restore shields and armour or clamp PP at zero"); return; }
+                if ((_repairAccessory!["dp"]?.GetValue<int>() ?? 0) != 1300 || (_repairStored!["dp"]?.GetValue<int>() ?? 0) != 1300) { Finish("Repair changed accessories or stored equipment"); return; }
                 if (!_view.ItemHelpShown.Caution || !_view.ItemHelpShown.Text.StartsWith("All equipment repaired", StringComparison.Ordinal)) { Finish("Repair did not show the retail completion message"); return; }
                 Capture("repair_complete");
                 break;
@@ -1129,13 +1137,13 @@ public partial class FieldContracts : Node
                 _campaignStoredBefore = _view.Stored.Count;
                 if (_campaignRetrieveBlade > 0)
                 {
-                    var choices = _view.Stored.Select(v => v.AsGodotDictionary()).Where(e => FieldView.BagCategory(e["kind"].AsString()) == 0).ToList();
-                    _campaignRetrieveRow = Enumerable.Range(0, choices.Count).Where(i => choices[i]["record"].AsGodotDictionary()["blade"].AsGodotDictionary()["id"].AsInt32() == _campaignRetrieveBlade)
-                        .OrderByDescending(i => choices[i]["record"].AsGodotDictionary()["blade"].AsGodotDictionary()["strength"].AsInt32()).DefaultIfEmpty(-1).First();
+                    var choices = _view.Stored.Where(e => FieldView.BagCategory(e["kind"]?.GetValue<string>() ?? "") == 0).ToList();
+                    _campaignRetrieveRow = Enumerable.Range(0, choices.Count).Where(i => (choices[i]["record"]?["blade"]?["id"]?.GetValue<int>() ?? 0) == _campaignRetrieveBlade)
+                        .OrderByDescending(i => choices[i]["record"]?["blade"]?["strength"]?.GetValue<int>() ?? 0).DefaultIfEmpty(-1).First();
                     if (_campaignRetrieveRow < 0) { Finish($"campaign: blade {_campaignRetrieveBlade} is not in the earned container"); return; }
                 }
                 _campaignStoreRemaining = _view.BagCounts()[0] - 1;
-                _campaignStoreArmour = _view.Equipment.Select(v => v.AsGodotDictionary()).Count(e => e["kind"].AsString() == "armour" && !_view.IsWorn(e));
+                _campaignStoreArmour = _view.Equipment.Count(e => (e["kind"]?.GetValue<string>() ?? "") == "armour" && !_view.IsWorn(e));
             }
             if (_frame - _campaignStoreAt > 3600) { Finish($"campaign: container transfer step {_campaignStoreStep} stalled"); return; }
             if (_campaignStoreStep is 0 or 15)
@@ -1211,8 +1219,8 @@ public partial class FieldContracts : Node
                 case 12: Tap("ps_circle"); _campaignStoreStep = 13; break;
                 case 13:
                     bool transferred = _campaignRetrieveBlade > 0
-                        ? _view.Stored.Count == _campaignStoredBefore - 1 && _view.Weapons().Any(w => w["blade"].AsGodotDictionary()["id"].AsInt32() == _campaignRetrieveBlade)
-                        : _view.Stored.Count > _campaignStoredBefore && !_view.Storable().Any(e => FieldView.BagCategory(e["kind"].AsString()) is 0 or 4);
+                        ? _view.Stored.Count == _campaignStoredBefore - 1 && _view.Weapons().Any(w => (w.Blade["id"]?.GetValue<int>() ?? 0) == _campaignRetrieveBlade)
+                        : _view.Stored.Count > _campaignStoredBefore && !_view.Storable().Any(e => FieldView.BagCategory(e["kind"]?.GetValue<string>() ?? "") is 0 or 4);
                     if (!transferred) { Finish($"campaign: container transfer failed; stored {_view.Stored.Count}, bag {string.Join(',', _view.BagCounts())}"); return; }
                     Capture(_campaignRetrieveBlade > 0 ? "campaign_container_retrieved" : "campaign_container_stored");
                     Tap("ps_cross"); _campaignStoreStep = 14; break;
@@ -1242,10 +1250,10 @@ public partial class FieldContracts : Node
         bool crusaderOnly = (_view.Zone, _view.Map) == (40, 24) && _view.Battle is { } forestBattle
             && !forestBattle.Combatants.Values.Any(c => c.Name == "Grissom" && c.Targetable);
         int prepareBlade = _campaignEquipBlade > 0 ? _campaignEquipBlade : crusaderOnly ? 14 : 51;
-        if (_view.Controlled && _campaignEquipBlade > 0 && !_view.Weapons().Any(w => w["blade"].AsGodotDictionary()["id"].AsInt32() == _campaignEquipBlade))
+        if (_view.Controlled && _campaignEquipBlade > 0 && !_view.Weapons().Any(w => (w.Blade["id"]?.GetValue<int>() ?? 0) == _campaignEquipBlade))
         { Finish($"campaign: requested blade {_campaignEquipBlade} is not carried"); return; }
         if (_view.Controlled && (_campaignEquipBlade > 0 || (_view.Zone, _view.Map) == (40, 20) || crusaderOnly) && _campaignHealStep == 0 && _view.Battle is { } arming
-            && _view.Weapons().FirstOrDefault(w => w["blade"].AsGodotDictionary()["id"].AsInt32() == prepareBlade) is { } axe
+            && _view.Weapons().FirstOrDefault(w => (w.Blade["id"]?.GetValue<int>() ?? 0) == prepareBlade) is { } axe
             && (_campaignPrepareStep > 0 || !_view.Holds(axe)))
         {
             Steer(Vector2.Zero);
@@ -1267,7 +1275,7 @@ public partial class FieldContracts : Node
                 case 2: Tap("ps_circle"); _campaignPrepareStep = 3; _campaignPrepareSelection = 0; break;
                 case 3:
                     var candidates = _view.Weapons().Where(w => !_view.Holds(w)).ToList();
-                    int choice = candidates.FindIndex(w => w["blade"].AsGodotDictionary()["id"].AsInt32() == prepareBlade);
+                    int choice = candidates.FindIndex(w => (w.Blade["id"]?.GetValue<int>() ?? 0) == prepareBlade);
                     if (_campaignPrepareSelection++ <= choice) Tap("ps_down");
                     else { Tap("ps_circle"); _campaignPrepareStep = 4; }
                     break;
@@ -1284,12 +1292,12 @@ public partial class FieldContracts : Node
             return;
         }
         if (_view.Controlled && _campaignShield > 0 && _campaignHealStep == 0 && _view.Battle is { } shielding
-            && (_campaignShieldStep > 0 || _view.EquippedArmour.GetValueOrDefault(-3)?.GetValueOrDefault("id", 0).AsInt32() != _campaignShield))
+            && (_campaignShieldStep > 0 || (_view.EquippedArmour.GetValueOrDefault(-3)?["id"]?.GetValue<int>() ?? 0) != _campaignShield))
         {
-            var shields = _view.Equipment.Select(v => v.AsGodotDictionary()).Where(e => e["kind"].AsString() is "armour" or "shield")
-                .Select(e => e["record"].AsGodotDictionary()).Where(e => e["id"].AsInt32() is >= 127 and <= 142
-                    && !_view.EquippedArmour.Values.Any(w => w.RecursiveEqual(e))).ToList();
-            int choice = shields.FindIndex(e => e["id"].AsInt32() == _campaignShield);
+            var shields = _view.Equipment.Where(e => (e["kind"]?.GetValue<string>() ?? "") is "armour" or "shield")
+                .Select(e => e["record"] as JsonObject ?? new JsonObject()).Where(e => (e["id"]?.GetValue<int>() ?? 0) is >= 127 and <= 142
+                    && !_view.EquippedArmour.Values.Any(w => JsonNode.DeepEquals(w, e))).ToList();
+            int choice = shields.FindIndex(e => (e["id"]?.GetValue<int>() ?? 0) == _campaignShield);
             if (choice < 0 && _campaignShieldStep < 4)
             { Finish($"campaign: shield {_campaignShield} is not available for the held weapon"); return; }
             Steer(Vector2.Zero);
@@ -1319,7 +1327,7 @@ public partial class FieldContracts : Node
                     if (_view.MenuOpen) Tap("ps_cross");
                     else
                     {
-                        if (_view.EquippedArmour.GetValueOrDefault(-3)?.GetValueOrDefault("id", 0).AsInt32() != _campaignShield)
+                        if ((_view.EquippedArmour.GetValueOrDefault(-3)?["id"]?.GetValue<int>() ?? 0) != _campaignShield)
                         { Finish($"campaign: EQUIP did not select earned shield {_campaignShield}"); return; }
                         _campaignShieldStep = _campaignShieldAt = 0;
                         GD.Print($"CAMPAIGN: equipped earned shield {_campaignShield} through ITEMS");
@@ -1332,10 +1340,10 @@ public partial class FieldContracts : Node
         if (_view.Controlled && (_view.Zone, _view.Map) == (50, 14) && _campaignRouteAt + 1 < _campaignRoute.Count
             && _campaignRoute[_campaignRouteAt + 1] == (50, 13) && _view.Battle is { Ashley: { } preparing } preparation)
         {
-            var rings = _view.Equipment.Select(v => v.AsGodotDictionary()).Where(e => e["kind"].AsString() == "armour")
-                .Select(e => e["record"].AsGodotDictionary()).Where(e => e["id"].AsInt32() is >= 207 and <= 253
-                    && !_view.EquippedArmour.Values.Any(w => w.RecursiveEqual(e))).ToList();
-            int ring = rings.FindIndex(e => e["id"].AsInt32() == 229);
+            var rings = _view.Equipment.Where(e => (e["kind"]?.GetValue<string>() ?? "") == "armour")
+                .Select(e => e["record"] as JsonObject ?? new JsonObject()).Where(e => (e["id"]?.GetValue<int>() ?? 0) is >= 207 and <= 253
+                    && !_view.EquippedArmour.Values.Any(w => JsonNode.DeepEquals(w, e))).ToList();
+            int ring = rings.FindIndex(e => (e["id"]?.GetValue<int>() ?? 0) == 229);
             if (_campaignPrepareStep > 0 || ring >= 0)
             {
                 Steer(Vector2.Zero);
@@ -1363,7 +1371,7 @@ public partial class FieldContracts : Node
                         if (_view.MenuOpen) Tap("ps_cross");
                         else
                         {
-                            if (_view.EquippedArmour.GetValueOrDefault(-1)?.GetValueOrDefault("id", 0).AsInt32() != 229)
+                            if ((_view.EquippedArmour.GetValueOrDefault(-1)?["id"]?.GetValue<int>() ?? 0) != 229)
                             { Finish("campaign: EQUIP did not select the owned Salamander Ring"); return; }
                             _campaignPrepareStep = 0;
                             GD.Print("CAMPAIGN: equipped the earned Salamander Ring through ITEMS");
@@ -4478,13 +4486,14 @@ public partial class FieldContracts : Node
                     if (fighter != memoryBattle.Ashley && !fighter.Dead && _view.RoomActorIndices.TryGetValue(id, out int record))
                     {
                         if (_bossDrops || _dropInput)
-                            foreach (var value in fighter.DropItems ?? new Godot.Collections.Array())
-                            {
-                                var item = value.AsGodotDictionary();
-                                int itemId = item["id"].AsInt32(), count = item["count"].AsInt32();
-                                if (itemId != 0 && count > 0 && item["rate"].AsInt32() > 255)
-                                    _expectedBossDrops[itemId] = _expectedBossDrops.GetValueOrDefault(itemId, _view.Items.GetValueOrDefault(itemId)) + count;
-                            }
+                            if (fighter.DropItems is { } items)
+                                foreach (var value in items)
+                                {
+                                    if (value is not System.Text.Json.Nodes.JsonObject item) continue;
+                                    int itemId = item["id"]?.GetValue<int>() ?? 0, count = item["count"]?.GetValue<int>() ?? 0;
+                                    if (itemId != 0 && count > 0 && (item["rate"]?.GetValue<int>() ?? 0) > 255)
+                                        _expectedBossDrops[itemId] = _expectedBossDrops.GetValueOrDefault(itemId, _view.Items.GetValueOrDefault(itemId)) + count;
+                                }
                         memoryBattle.Strike(fighter, fighter.Hp); felled.Add(record);
                     }
                 if (felled.Count == 0) { Finish("the room has no hostile characters to remember"); return; }
@@ -4536,8 +4545,9 @@ public partial class FieldContracts : Node
                 // An item a felled enemy always drops opens the gadget bag on it.
                 bool sure = false;
                 foreach (var fighter in memoryBattle.Combatants.Values)
-                    foreach (var value in fighter.Dead ? fighter.DropItems ?? new Godot.Collections.Array() : new Godot.Collections.Array())
-                        sure |= value.AsGodotDictionary() is var item && item["id"].AsInt32() != 0 && item["count"].AsInt32() > 0 && item["rate"].AsInt32() > 255;
+                    if (fighter.Dead && fighter.DropItems is { } items)
+                        foreach (var value in items)
+                            sure |= value is System.Text.Json.Nodes.JsonObject item && (item["id"]?.GetValue<int>() ?? 0) != 0 && (item["count"]?.GetValue<int>() ?? 0) > 0 && (item["rate"]?.GetValue<int>() ?? 0) > 255;
                 GD.Print($"FIELD: drops offered {_view.DropsOffered} (an item sure to drop: {sure})");
                 if (sure && _view.DropsOffered == 0) { Finish("a felled enemy's sure item did not open the gadget bag"); return; }
                 if (_view.MenuOpen) Tap("ps_square");
@@ -5496,7 +5506,7 @@ public partial class FieldContracts : Node
             if (fighter == battle.Ashley || fighter.Shield.Id == 0) continue;
             var definition = _view.Content.Character(fighter.Actor.Character);
             if (definition.GetValueOrDefault("shield_bone", -1).AsInt32() < 0) continue;
-            if (fighter.ShieldModel == null) return $"character {fighter.Actor.Character:X2} holds no shield";
+            if (!_view.HasShieldModel(fighter.Actor.Id)) return $"character {fighter.Actor.Character:X2} holds no shield";
             held++;
         }
         if (held > 0) GD.Print($"FIELD: {held} characters hold their shields");
@@ -5515,39 +5525,38 @@ public partial class FieldContracts : Node
         if (!container) return "";
         var storable = _view.Storable();
         foreach (var weapon in _view.Weapons())
-            if (_view.Holds(weapon) && storable.Any(entry => entry.RecursiveEqual(weapon["entry"].AsGodotDictionary())))
+            if (_view.Holds(weapon) && storable.Any(entry => JsonNode.DeepEquals(entry, weapon.Entry)))
                 return "the weapon in hand could be stored";
         var source = _view.Weapons().FirstOrDefault();
         if (source != null)
         {
-            // An unequipped inventory-slot weapon changes representation in the box. Its gems must accompany it.
-            var bladeRecord = source["blade"].AsGodotDictionary().Duplicate(true); bladeRecord["slot"] = 200;
-            var gripRecord = source["grip"].AsGodotDictionary().Duplicate(true); gripRecord["slot"] = 200;
-            var bladePart = new Godot.Collections.Dictionary { ["kind"] = "blades", ["record"] = bladeRecord };
-            var gripPart = new Godot.Collections.Dictionary { ["kind"] = "grips", ["record"] = gripRecord };
-            var spare = new Godot.Collections.Dictionary { ["kind"] = "weapons", ["record"] = new Godot.Collections.Dictionary {
+            var bladeRecord = (JsonObject)source.Blade.DeepClone(); bladeRecord["slot"] = 200;
+            var gripRecord = (JsonObject)source.Grip.DeepClone(); gripRecord["slot"] = 200;
+            var bladePart = new JsonObject { ["kind"] = "blades", ["record"] = bladeRecord };
+            var gripPart = new JsonObject { ["kind"] = "grips", ["record"] = gripRecord };
+            var spare = new JsonObject { ["kind"] = "weapons", ["record"] = new JsonObject {
                 ["blade"] = 200, ["grip"] = 200, ["name"] = "Container fixture", ["equipped"] = false,
-                ["gems"] = new Godot.Collections.Array { new Godot.Collections.Dictionary { ["id"] = 269 } } } };
+                ["gems"] = new JsonArray { new JsonObject { ["id"] = 269 } } } };
             _view.Equipment.Add(bladePart); _view.Equipment.Add(gripPart); _view.Equipment.Add(spare);
             int boxCount = _view.Stored.Count;
             _view.Store(spare);
             if (_view.Equipment.Contains(spare) || _view.Equipment.Contains(bladePart) || _view.Equipment.Contains(gripPart)
                 || _view.Stored.Count != boxCount + 1) return "storing a slot weapon did not move all its parts";
-            var stored = _view.Stored[boxCount].AsGodotDictionary();
-            if (stored["record"].AsGodotDictionary().GetValueOrDefault("gems", new Godot.Collections.Array()).AsGodotArray().Count != 1)
+            var stored = _view.Stored[boxCount];
+            if ((stored["record"]?["gems"] as JsonArray)?.Count != 1)
                 return "storing a slot weapon lost its attached gem";
             _view.Retrieve(stored);
-            var returned = _view.Weapons().First(w => w["entry"].AsGodotDictionary().RecursiveEqual(stored));
-            if (FieldView.GemsOf(returned).Count != 1 || FieldView.GemsOf(returned)[0].AsGodotDictionary()["id"].AsInt32() != 269)
+            var returned = _view.Weapons().First(w => JsonNode.DeepEquals(w.Entry, stored));
+            if (FieldView.GemsOf(returned).Count != 1 || (FieldView.GemsOf(returned)[0]?["id"]?.GetValue<int>() ?? 0) != 269)
                 return "retrieving a slot weapon lost its attached gem";
             _view.Equipment.Remove(stored);
         }
         int carried = _view.Equipment.Count;
-        var blade = new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = new Godot.Collections.Dictionary { ["id"] = 3, ["category"] = 2 } };
+        var blade = new JsonObject { ["kind"] = "blade", ["record"] = new JsonObject { ["id"] = 3, ["category"] = 2 } };
         _view.Equipment.Add(blade);
         _view.Store(blade);
         if (_view.Equipment.Count != carried || _view.Stored.Count != 1) return "storing a blade did not move it";
-        _view.Retrieve(_view.Stored[0].AsGodotDictionary());
+        _view.Retrieve(_view.Stored[0]);
         _view.Equipment.Remove(blade);
         _view.Items[323] = _view.Items.GetValueOrDefault(323) + 2;
         int count = _view.Items[323];
@@ -5617,7 +5626,7 @@ public partial class FieldContracts : Node
         if (step == 130) { if (_view.MenuRow != 7) { Finish($"the command list did not reach Options (row {_view.MenuRow})"); return true; } Tap("ps_circle"); }
         if (step == 150)
         {
-            if (_view.FindChildren("Settings", "", true, false).OfType<Wol.Games.Vagrant.Scenes.SettingsDialog>().FirstOrDefault(d => d.Visible) is not { } dialog) { Finish("Options did not open the settings window"); return true; }
+            if (_view.FindChildren("Settings", "", true, false).OfType<Wol.Engine.Display.GameSettingsDialog>().FirstOrDefault(d => d.Visible) is not { } dialog) { Finish("Options did not open the settings window"); return true; }
             var weapon = dialog.FindChildren("WEAPON_STATUS", "OptionButton", true, false).OfType<OptionButton>().FirstOrDefault();
             var armour = dialog.FindChildren("ARMOR_STATUS", "OptionButton", true, false).OfType<OptionButton>().FirstOrDefault();
             if (weapon == null || armour == null || !weapon.IsVisibleInTree()) { Finish("the settings window has no WEAPON STATUS or ARMOR STATUS"); return true; }
@@ -5644,7 +5653,7 @@ public partial class FieldContracts : Node
         }
         return true;
     }
-    private Wol.Games.Vagrant.Scenes.SettingsDialog? _optionsDialog;
+    private Wol.Engine.Display.GameSettingsDialog? _optionsDialog;
 
     /// <summary>
     /// Retail facts the battle's rules rest on, read from the disc:
@@ -5701,8 +5710,8 @@ public partial class FieldContracts : Node
         var initial = content.Disc("BATTLE/INITBTL.PRG");
         if (initial[Wol.Games.Vagrant.Installation.MapConversion.AshleyRecord + 3] >> 5 > 5) return "Ashley's record has a class above 5";
         GD.Print($"FIELD: {records} character records, every class 0 to 5; healing's affinities all 2 or more");
-        var strings = content.Data("options_menu")["strings"].AsGodotArray();
-        string Entry(int i) => SystemBox.Entry(strings, i);
+        var strings = content.Field.Data("options_menu")?["strings"] as JsonArray;
+        string Entry(int i) => strings != null && i >= 0 && i < strings.Count ? RetailText.Fill(strings[i] as JsonObject) : "";
         if (Entry(4) != "WEAPON STATUS" || Entry(6) != "ARMOR STATUS" || Entry(30) != "ON" || Entry(32) != "OFF" || Entry(34) != "ON" || Entry(36) != "OFF")
             return $"OPTIONS reads {Entry(4)} {Entry(30)}/{Entry(32)}, {Entry(6)} {Entry(34)}/{Entry(36)}";
         if ((_view.Options & 0xC0) != 0) return $"a new game's options word is 0x{_view.Options:x}";
@@ -5870,84 +5879,79 @@ public partial class FieldContracts : Node
     /// </summary>
     private string CheckWorkshop()
     {
-        var blade = new Godot.Collections.Dictionary { ["id"] = 3, ["category"] = 2, ["model"] = 3, ["material"] = 1 };
-        var grip = new Godot.Collections.Dictionary { ["id"] = 98, ["category"] = 1 };
-        var entry = new Godot.Collections.Dictionary { ["kind"] = "weapon", ["record"] = new Godot.Collections.Dictionary { ["blade"] = blade, ["grip"] = grip, ["name"] = "Test" } };
-        var pole = new Godot.Collections.Dictionary { ["kind"] = "grip", ["record"] = new Godot.Collections.Dictionary { ["id"] = 118, ["category"] = 3 } };
+        var blade = new JsonObject { ["id"] = 3, ["category"] = 2, ["model"] = 3, ["material"] = 1 };
+        var grip = new JsonObject { ["id"] = 98, ["category"] = 1 };
+        var entry = new JsonObject { ["kind"] = "weapon", ["record"] = new JsonObject { ["blade"] = blade, ["grip"] = grip, ["name"] = "Test" } };
+        var pole = new JsonObject { ["kind"] = "grip", ["record"] = new JsonObject { ["id"] = 118, ["category"] = 3 } };
         _view.Equipment.Add(entry);
         _view.Equipment.Add(pole);
-        string taken = _view.Disassemble(new Godot.Collections.Dictionary { ["blade"] = blade, ["grip"] = grip, ["name"] = "Test", ["entry"] = entry });
+        string taken = _view.Disassemble(new WeaponAssembly(blade, grip, "Test", entry));
         var blades = _view.Parts(null);
-        var loose = blades.Find(part => part["record"].AsGodotDictionary()["id"].AsInt32() == 3);
+        var loose = blades.Find(part => (part.Record["id"]?.GetValue<int>() ?? 0) == 3);
         if (loose == null) return $"taking a weapon apart left no blade ({taken})";
-        var grips = _view.Parts(loose);
-        if (grips.Count != 1 || grips[0]["record"].AsGodotDictionary()["id"].AsInt32() != 98) return $"a sword offered {grips.Count} grips";
-        string made = _view.Assemble(loose, grips[0]);
-        if (_view.Parts(null).Exists(part => part["record"].AsGodotDictionary()["id"].AsInt32() == 3)) return "the assembled blade was still loose";
+        var grips = _view.Parts(loose.Entry);
+        if (grips.Count != 1 || (grips[0].Record["id"]?.GetValue<int>() ?? 0) != 98) return $"a sword offered {grips.Count} grips";
+        string made = _view.Assemble(loose.Entry, grips[0].Entry);
+        if (_view.Parts(null).Exists(part => (part.Record["id"]?.GetValue<int>() ?? 0) == 3)) return "the assembled blade was still loose";
         _view.Equipment.Remove(pole);
-        foreach (var value in _view.Equipment)
-            if (value.AsGodotDictionary()["kind"].AsString() == "weapons" && value.AsGodotDictionary()["record"].AsGodotDictionary()["equipped"].AsBool())
+        foreach (var held in _view.Equipment)
+            if ((held["kind"]?.GetValue<string>() ?? "") == "weapons" && (held["record"]?["equipped"]?.GetValue<bool>() ?? false))
             {
-                var held = value.AsGodotDictionary();
-                var weapon = _view.Weapons().Find(candidate => candidate["entry"].AsGodotDictionary().RecursiveEqual(held));
+                var weapon = _view.Weapons().Find(candidate => JsonNode.DeepEquals(candidate.Entry, held));
                 if (weapon == null || !_view.Holds(weapon)) return "Ashley did not hold the inventory's equipped weapon";
                 _view.Disassemble(weapon);
-                // Taken from her hand, it leaves her bare-handed: battle set 10.
                 if (!_view.Unarmed || _view.Battle?.Ashley is { } fighter && (fighter.Category != 10 || fighter.BattleSet != "btA")) return "taking apart the weapon in hand did not leave Ashley bare-handed";
                 GD.Print("FIELD: workshop: the weapon in hand came apart and Ashley fights bare-handed");
                 break;
             }
-        // A gem sets in a weapon with a free gem slot, and comes back out.
-        var gemmed = new Godot.Collections.Dictionary { ["kind"] = "weapon", ["record"] = new Godot.Collections.Dictionary { ["blade"] = blade.Duplicate(), ["grip"] = new Godot.Collections.Dictionary { ["id"] = 98, ["category"] = 1, ["gem_slots"] = 1 }, ["name"] = "Gemmed" } };
-        var jasper = new Godot.Collections.Dictionary { ["kind"] = "gem", ["record"] = new Godot.Collections.Dictionary { ["id"] = 0x10D, ["affinities"] = new Godot.Collections.Array { 0, 0, -5, 0, 15, 0, 0, 0 } } };
+        var gemBlade = (JsonObject)blade.DeepClone();
+        var gemGrip = new JsonObject { ["id"] = 98, ["category"] = 1, ["gem_slots"] = 1 };
+        var gemmed = new JsonObject { ["kind"] = "weapon", ["record"] = new JsonObject { ["blade"] = gemBlade, ["grip"] = gemGrip, ["name"] = "Gemmed" } };
+        var jasper = new JsonObject { ["kind"] = "gem", ["record"] = new JsonObject { ["id"] = 0x10D, ["affinities"] = new JsonArray { 0, 0, -5, 0, 15, 0, 0, 0 } } };
         _view.Equipment.Add(gemmed);
         _view.Equipment.Add(jasper);
-        var gemWeapon = new Godot.Collections.Dictionary { ["blade"] = gemmed["record"].AsGodotDictionary()["blade"], ["grip"] = gemmed["record"].AsGodotDictionary()["grip"], ["name"] = "Gemmed", ["entry"] = gemmed };
+        var gemWeapon = new WeaponAssembly(gemBlade, gemGrip, "Gemmed", gemmed);
         string set = _view.Attach(gemWeapon, jasper);
         if (FieldView.GemsOf(gemWeapon).Count != 1 || _view.Gems().Count != 0) return $"attaching a gem failed: {set}";
         if (!_view.Attach(gemWeapon, jasper).Contains("no free")) return "a second gem was set in a one-slot weapon";
         string out_ = _view.Detach(gemWeapon);
         if (FieldView.GemsOf(gemWeapon).Count != 0 || _view.Gems().Count != 1) return $"taking a gem out failed: {out_}";
         GD.Print($"FIELD: workshop: {set} {out_}");
-        // Two loose blades combine into the blade and material the tables give, and are used up.
         if (_view.Content.Has("combining"))
         {
             var table = _view.Content.Data("combining");
-            // Two metals this workshop works (the first it works, and the next, or the same again).
             var worked = new List<int>();
-            for (int m = 3; m <= 7; m++) if (_view.Works(new Godot.Collections.Dictionary { ["material"] = m })) worked.Add(m);
+            for (int m = 3; m <= 7; m++) if (_view.Works(new JsonObject { ["material"] = m })) worked.Add(m);
             if (worked.Count == 0) return "the workshop works no metal";
             int metalA = worked[0], metalB = worked.Count > 1 ? worked[1] : worked[0];
-            var first = new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = new Godot.Collections.Dictionary { ["id"] = 1, ["category"] = 1, ["material"] = metalA, ["max_dp"] = 100, ["dp"] = 100, ["classes"] = new Godot.Collections.Array { 1, 0, 0, 0, 0, 0, 0, 0 }, ["affinities"] = new Godot.Collections.Array { 0, 0, 0, 0, 0, 0, 0, 0 } } };
-            var second = new Godot.Collections.Dictionary { ["kind"] = "blade", ["record"] = new Godot.Collections.Dictionary { ["id"] = 2, ["category"] = 1, ["material"] = metalB, ["max_dp"] = 60, ["dp"] = 60, ["classes"] = new Godot.Collections.Array { 0, 2, 0, 0, 0, 0, 0, 0 }, ["affinities"] = new Godot.Collections.Array { 0, 0, 0, 0, 0, 0, 0, 0 } } };
+            var first = new JsonObject { ["kind"] = "blade", ["record"] = new JsonObject { ["id"] = 1, ["category"] = 1, ["material"] = metalA, ["max_dp"] = 100, ["dp"] = 100, ["classes"] = new JsonArray { 1, 0, 0, 0, 0, 0, 0, 0 }, ["affinities"] = new JsonArray { 0, 0, 0, 0, 0, 0, 0, 0 } } };
+            var second = new JsonObject { ["kind"] = "blade", ["record"] = new JsonObject { ["id"] = 2, ["category"] = 1, ["material"] = metalB, ["max_dp"] = 60, ["dp"] = 60, ["classes"] = new JsonArray { 0, 2, 0, 0, 0, 0, 0, 0 }, ["affinities"] = new JsonArray { 0, 0, 0, 0, 0, 0, 0, 0 } } };
             _view.Equipment.Add(first);
             _view.Equipment.Add(second);
             int expected = table["results"].AsGodotArray()[1 * 96 + 2].AsInt32(), metal = table["materials"].AsGodotArray()[(metalA - 3) * 500 + 1 * 50 + (metalB - 3) * 10 + 1].AsInt32();
-            string before = Json.Stringify(_view.Equipment);
-            _view.Combine(first, second, out var preview, commit: false);
-            if (Json.Stringify(_view.Equipment) != before) return "previewing a combination changed the inventory";
-            string fused = _view.Combine(first, second, out var combined);
-            if (preview == null || combined == null || !preview.RecursiveEqual(combined)) return "the committed combination differs from its preview";
-            var fusedBlade = _view.Parts(null).Find(part => part["record"].AsGodotDictionary()["id"].AsInt32() == expected && part["record"].AsGodotDictionary()["material"].AsInt32() == metal);
+            string before = EquipmentSnapshot(_view.Equipment);
+            _view.Combine(new CombinePart(first), new CombinePart(second), out var preview, commit: false);
+            if (EquipmentSnapshot(_view.Equipment) != before) return "previewing a combination changed the inventory";
+            string fused = _view.Combine(new CombinePart(first), new CombinePart(second), out var combined);
+            if (preview == null || combined == null || !JsonNode.DeepEquals(preview, combined)) return "the committed combination differs from its preview";
+            var fusedBlade = _view.Parts(null).Find(part => (part.Record["id"]?.GetValue<int>() ?? 0) == expected && (part.Record["material"]?.GetValue<int>() ?? 0) == metal);
             if (expected != 0 && (fusedBlade == null || _view.Equipment.Contains(first) || _view.Equipment.Contains(second))) return $"combining failed: {fused}";
-            if (fusedBlade != null && fusedBlade["record"].AsGodotDictionary()["max_dp"].AsInt32() != 80) return "a combined blade's DP is not the mean";
+            if (fusedBlade != null && (fusedBlade.Record["max_dp"]?.GetValue<int>() ?? 0) != 80) return "a combined blade's DP is not the mean";
             GD.Print($"FIELD: workshop: {fused}");
         }
-        // A blow wears the weapon and gains it PP; Repair restores the DP for a hundredth of it in PP.
-        var worn = new Godot.Collections.Dictionary { ["id"] = 3, ["category"] = 2, ["dp"] = 2000, ["max_dp"] = 2000, ["pp"] = 0, ["max_pp"] = 1000 };
-        var gear = FieldBattle.GearFrom(worn);
+        var worn = new JsonObject { ["id"] = 3, ["category"] = 2, ["dp"] = 2000, ["max_dp"] = 2000, ["pp"] = 0, ["max_pp"] = 1000 };
+        var gear = BattleGear.FromJson(worn);
         gear.Wear(700);
         gear.Gain(70);
-        if (worn["dp"].AsInt32() != 1300 || worn["pp"].AsInt32() != 70) return $"wear left DP {worn["dp"]} and PP {worn["pp"]}";
+        if ((worn["dp"]?.GetValue<int>() ?? 0) != 1300 || (worn["pp"]?.GetValue<int>() ?? 0) != 70) return $"wear left DP {worn["dp"]} and PP {worn["pp"]}";
         string repaired = _view.Repair(worn, "Test");
-        if (worn["dp"].AsInt32() != 2000 || worn["pp"].AsInt32() != 63) return $"repair left DP {worn["dp"]} and PP {worn["pp"]}: {repaired}";
-        // A shield with a slot takes a gem, whose special effect it then carries.
-        var buckler = new Godot.Collections.Dictionary { ["id"] = 127, ["gem_slots"] = 1, ["dp"] = 100, ["max_dp"] = 100 };
-        var shieldEntry = new Godot.Collections.Dictionary { ["kind"] = "shield", ["record"] = buckler };
-        var stone = new Godot.Collections.Dictionary { ["kind"] = "gem", ["record"] = new Godot.Collections.Dictionary { ["id"] = 0x10E, ["special"] = 5 } };
+        if ((worn["dp"]?.GetValue<int>() ?? 0) != 2000 || (worn["pp"]?.GetValue<int>() ?? 0) != 63) return $"repair left DP {worn["dp"]} and PP {worn["pp"]}: {repaired}";
+        var buckler = new JsonObject { ["id"] = 127, ["gem_slots"] = 1, ["dp"] = 100, ["max_dp"] = 100 };
+        var shieldEntry = new JsonObject { ["kind"] = "shield", ["record"] = buckler };
+        var stone = new JsonObject { ["kind"] = "gem", ["record"] = new JsonObject { ["id"] = 0x10E, ["special"] = 5 } };
         _view.Equipment.Add(shieldEntry);
         _view.Equipment.Add(stone);
-        string shieldSet = _view.Attach(new Godot.Collections.Dictionary { ["entry"] = shieldEntry, ["name"] = "Buckler", ["shield"] = true }, stone);
+        string shieldSet = _view.Attach(WeaponAssembly.ForShield(shieldEntry, "Buckler"), stone);
         if (_view.Battle?.Ashley is { } wearer)
         {
             _view.Wear(buckler);
@@ -6487,7 +6491,7 @@ public partial class FieldContracts : Node
                 return $"a ground climb after a northward jump went to {walker.Position}, not east onto the ledge at z {before}";
         }
         finally { body.Free(); }
-        var enemy = battle.Combatants.Values.FirstOrDefault(c => c != battle.Ashley && c.Mind != null && c.Mover != null && !c.Dead && c.Gait == FieldBattle.Gait.Walk);
+        var enemy = battle.Combatants.Values.FirstOrDefault(c => c != battle.Ashley && c.Mind != null && c.Mover != null && !c.Dead && c.Gait == Wol.Games.Vagrant.Battle.Gait.Walk);
         if (enemy == null) return "the room has no walking enemy";
         var m = enemy.Mind!;
         var actor = enemy.Actor;

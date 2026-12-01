@@ -7,6 +7,24 @@ is game code that consumes plain .NET contracts and contains no Godot code.
 
 ## Current extraction
 
+### Console separation (`WolEngine.Core` vs `WolEngine.PS1` vs `WolEngine.PS2`)
+
+PlayStation 1 hardware surfaces live in their own portable assembly `WolEngine.PS1`
+(`core/PS1/WolEngine.PS1.csproj` in `wol-engine`, imported via `WolEngine.PS1.props`), mirroring
+`WolEngine.PS2` so a PS1 game never references PS2 surfaces and vice versa:
+- `Wol.Engine.PS1.IPS1Disc` / `PlayStationDisc`: raw 2352-byte MODE2 disc reading and SHA-256 verification.
+- `Wol.Engine.PS1.Ps1GpuCanvas`: software 1024×512 16-bit VRAM, TIM loader, reverse ordering table and 32-level transfer LUT rasterizer.
+- `Wol.Engine.PS1.Ps1GteProjection`: PS1 GTE perspective clamping and GPU triangle-span culling.
+- `Wol.Engine.PS1.Ps1Color`, `Ps1Tim`, `Ps1Exe`: 15-bit RGB555A1 colour conversion, TIM image parser/decoder, and PS-X EXE header/address mapper.
+
+Shared engine host contracts live in `WolEngine.Core` and are implemented by `WolEngine` (Godot 4.7.2):
+- `Wol.Engine.Display.IPs1ScreenHost` (`GodotPs1Screen`): PS1 32-level transfer-buffer upload and 15-bit semi-transparency compositing shader, consumed by `RetailScreen` and portable `EndingSession`.
+- `Wol.Engine.Controls.TouchPad`, `Wol.Engine.Audio.AudioSettings`, `Wol.Engine.Display.FieldLighting`, `Wol.Engine.Models.CharacterQuality`, `Wol.Engine.Display.GameSettingsDialog`, `Wol.Engine.Models.BoneYawModifier`, `Wol.Engine.Models.RigNearProjector`, `Wol.Engine.Models.RoomNearFaceCuller`, `Wol.Engine.Models.PartHighlight`, and `Wol.Engine.Models.WireframeEllipsoid`: shared engine runtime owners loaded directly from `addons/wol_engine` with zero autoload wrapper files, zero duplicated settings UI, zero inline Godot shaders, and zero `ImmediateMesh` usage.
+- `Wol.Engine.Host.IGameHost` / `IGameApp` / `WolGameAppAttribute` (`GodotGameHost`, `EngineRuntime.Initialize()`): shared engine application host merged from `wol-engine` `main` and extended with `UserDataRoot`, `CreateScreenOverlay(..., OverlayBlend)`, `CreateModelPreviewStage`, `OpenSettings(IReadOnlyList<PortableToggleOption>?)`, `GetAxis`, `IsActionJustPressed`, `ViewportSize`, and PS1 media/input/screen/audio factories (`PlayPs1StrVideo`, `PlayPs1XaAudio`, `StopPs1XaAudio`, `CreatePs1Screen`, `CreatePs1AudioSandbox`, `CreatePcmAudioOutput`, `AudioMono`, `IsActionPressed`, `SetJoyVibration`), anchored in Vagrant by `EngineBootstrap.cs` (`[assembly: WolGameApp(typeof(VagrantApp))]`, matching `saga`) and `scenes/startup/startup.tscn` attached directly to `GodotGameHost.cs`. `gameplay/runtime/VagrantApp.cs` owns disc verification, installation, package verification metadata, and directly hosts the 100% Godot-free `VagrantTitleController`, `VagrantFieldController`, and `VagrantEndingController` over `IGameHost`.
+- `Wol.Engine.Display.IScreenOverlay` (`GodotScreenOverlay`, including layered `OverlayLayer` 2D commands with widescreen pinning and arbitrary textured quads), `Wol.Engine.Display.IModelPreviewStage` (`GodotModelPreviewStage` with `ShowActorCopy`), `Wol.Engine.UI.IUIOverlay` (`GodotUIOverlay`), `Wol.Engine.Audio.IAudioHost` (`GodotAudioHost`), and `Wol.Engine.World.IPortableFieldPresentation` (`GodotPortableFieldPresentation`, extended with 3D lines/triangles/textures, camera views, effect lighting, screen fades, unprojection, actor part highlights, range wireframe ellipsoids, 3D floating text, actor rig/animation/bone/equipment/shadow/near-projection, and room near-face culling).
+- **Zero Godot in shipping runtime (matching `saga`)**: in `Release` / `ExportRelease`, `Vagrant.csproj` compiles only `EngineBootstrap.cs` (21 lines) + `Vagrant.Gameplay.csproj` (Godot-free, PS2-free, referencing only `System*`, `WolEngine.Core`, and `WolEngine.PS1`). All 2D UI screens (`SystemBoxPresenter`, `ResultsPresenter`, `MinimapPresenter`, `MapCanvasController`, `BattleHudController`, `MemoryCardController`, `TitleMenuPresenter`, `GadgetBagPresenter`, `MenuListPresenter`, `ItemMenuController`, `FieldMenuController`), 3D field/battle/actor/effect controllers (`VagrantFieldController`, `FieldBattleController<TActor>`, `FieldActor`, `FieldEffect`, `VagrantSoundDriver`), and title/ending controllers (`VagrantTitleController`, `VagrantEndingController`) live in `Vagrant.Gameplay`. Legacy Godot test harnesses (`FieldView`, `EventActor`, `FieldBattle`, `RetailContent`, `RetailScreen`, `SoundDriver`) live in `tests/harness/` and are excluded from `Release` / `ExportRelease`.
+- `gameplay/runtime/VagrantApp.cs`, `gameplay/field/HudLetteringLayout.cs`, `gameplay/field/SystemBoxState.cs`, `gameplay/field/GadgetBagPresenter.cs`, `gameplay/field/MenuListPresenter.cs`, `gameplay/field/ItemMenuPresenter.cs`, `gameplay/field/FieldMenuPages.cs`, `gameplay/field/FieldMenuController.cs`, `gameplay/field/FieldEventPresenter.cs`, `gameplay/field/FieldInventory.cs`, `gameplay/field/SaveCardStore.cs`, `gameplay/field/MemoryCardPresenter.cs`, `gameplay/field/MinimapState.cs`, `gameplay/field/MapCanvasPresenter.cs`, `gameplay/battle/BattleHudPresenter.cs`, `gameplay/battle/BattleSession.cs`, `gameplay/battle/BattleNavGrid.cs`, `gameplay/field/ResultsRenderer.cs`, `gameplay/field/WeaponTrails.cs`, `gameplay/field/EffectGeometry.cs`, `gameplay/field/EffectController.cs`, `gameplay/field/DialogueBalloonGeometry.cs` (`RoomLightMap`), `gameplay/battle/EnemyController.cs`, `gameplay/battle/EnemyMovement.cs`, and `gameplay/ending/EndingSession.cs` own app lifecycle, 2D HUD/menu/map/results/title rendering, menu navigation & workshop/container/chest/equipment rules, field event command routing, room/door/crate/light-map/nav JSON loading, save serialization/restoration, combat enlistment/outcome/ability/strike/cast/sphere rules, weapon trails, visual effects, PLG renderers, balloon/light-map geometry, and enemy AI/movement over portable interfaces in Godot-free `Vagrant.Gameplay`.
+
 `gameplay/installation/CharacterConversion.cs` now decodes SHP/WEP models and SEQ
 animations in `Vagrant.Gameplay`, alongside the other portable content decoders.
 It returns the shared `Wol.Engine.Models.RiggedModel` contract, with no Godot or
@@ -230,17 +248,13 @@ All four need the same ownership rule. They can share model/device/presentation
 contracts while keeping their formats, rules and information in their own games.
 They do not need a universal game class or title-specific code inside wol-engine.
 
-## Remaining Vagrant boundaries
+## Completed Vagrant boundaries
 
-1. Move shared title drawing, resource composition and input/device operations
-   from the Godot host into engine presentation owners. The title rules and
-   timing already live in the portable gameplay library.
-2. Separate authoritative actors, battle rules and field movement from
-   `scenes/field` presentation. The field interpreter now owns the entire
-   event control path and emits only typed commands over `IFlowPresentation`.
-3. Move reusable settings, audio output, camera/UI drawing and remaining Godot
-   scene composition into engine owners. Keep the choices, layouts and other game
-   information in Vagrant as typed data.
-
-Each extraction must replace its production call sites and have a plain .NET
-check plus a focused engine integration check. The portable library now owns content, title rules and field event execution.
+1. Title, ending, field, battle, menus, effects, actors, and audio all run in
+   `Vagrant.Gameplay` over `WolEngine.Core` + `WolEngine.PS1` with zero Godot
+   references in the shipping runtime (`EngineBootstrap.cs` + `Vagrant.Gameplay.csproj`).
+2. Legacy Godot-hosted integration test harnesses live under `tests/harness/` and
+   are excluded from `Release` / `ExportRelease` builds.
+3. Next: vendor the published `wol-engine` PS1 SDK release into `addons/wol_engine`
+   and progressively migrate remaining Godot integration tests in `tests/` directly
+   onto `VagrantApp` / `VagrantFieldController`.

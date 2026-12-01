@@ -192,4 +192,39 @@ public sealed class GameplayCamera
     /// away from the eye, which is the camera's yaw, and right is a quarter turn on.
     /// </summary>
     public float Heading(Vector2 stick) => PosMod(Yaw + MathF.Atan2(stick.X, -stick.Y) * 4096 / MathF.Tau, 4096);
+
+    /// <summary>Computes retail ordering-table scale, near-reject threshold, and active camera pose/lens.</summary>
+    public (float OrderScale, float PixelCut, Vector3 Eye, Vector3 Target, float FovDegrees, float Near, float Far) ComputeCameraFrame(
+        bool controlled, bool eventCamera, float eventNear, float eventFar, bool hideFirstPerson,
+        float visibleLines, float unitsPerMetre,
+        (Vector3 Eye, Vector3 Target, float Projection)? effectView,
+        bool lookAround, Vector3? viewerPosition, float lookYaw, float lookPitch, float eyeHeight)
+    {
+        bool staged = eventCamera && !controlled;
+        float orderScale = (staged ? eventFar : 4096f) / 4096f;
+        float reject = 4f * (staged ? eventNear : 64f) * 4096f / (staged ? eventFar : 4096f) / unitsPerMetre;
+        float pixelCut = hideFirstPerson ? reject : 0f;
+        float far = 32768f / unitsPerMetre;
+        if (!controlled)
+            return (orderScale, pixelCut, Vector3.Zero, Vector3.Zero, 0f, MathF.Max(0.01f, eventNear / unitsPerMetre), far);
+
+        var eye = Eye;
+        var target = LookAt;
+        float projection = Projection;
+        if (effectView is { } view)
+        {
+            eye = view.Eye;
+            target = view.Target;
+            projection = view.Projection;
+        }
+        if (lookAround && viewerPosition is { } pos)
+        {
+            float yaw = lookYaw * MathF.Tau / 4096f, pitch = lookPitch * MathF.Tau / 4096f;
+            eye = pos + new Vector3(0, -eyeHeight, 0);
+            var ahead = new Vector3(MathF.Sin(yaw) * MathF.Cos(pitch), -MathF.Sin(pitch), -MathF.Cos(yaw) * MathF.Cos(pitch));
+            target = eye + ahead * 256f;
+        }
+        float fov = 2f * MathF.Atan(visibleLines / 2f / projection) * (180f / MathF.PI);
+        return (orderScale, pixelCut, eye, target, fov, 64f / unitsPerMetre, far);
+    }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Nodes;
 using System.Numerics;
 
 namespace Wol.Games.Vagrant.Battle;
@@ -116,6 +117,58 @@ public sealed class BattleNavGrid
             _walls = null;
         }
         Ceiling = -ceilingSteps * 64;
+    }
+
+    public void SurveyFromJson(
+        JsonObject? room, int width, int depth,
+        Func<int, int, long> tileAttributes, Func<int, int, int> tileFloor, Func<int, int, int> sample,
+        bool trapsCleared)
+    {
+        var traps = new List<(int X, int Z, int Level, int Type, int Value)>();
+        if (room?["traps"] is JsonArray rawTraps)
+        {
+            foreach (var entry in rawTraps)
+            {
+                if (entry is not JsonObject trap || trap["tile"] is not JsonArray at || at.Count < 2) continue;
+                traps.Add((at[0]?.GetValue<int>() ?? 0, at[1]?.GetValue<int>() ?? 0,
+                    trap["level"]?.GetValue<int>() ?? 0, trap["type"]?.GetValue<int>() ?? 0, trap["value"]?.GetValue<int>() ?? 0));
+            }
+        }
+        var map = room?["enemy_map"] as JsonObject;
+        (int MaxX, int MaxZ, int MinX, int MinZ)? bounds = null;
+        if (map?["bounds"] is JsonArray b && b.Count == 4)
+            bounds = (b[0]?.GetValue<int>() ?? 0, b[1]?.GetValue<int>() ?? 0, b[2]?.GetValue<int>() ?? 0, b[3]?.GetValue<int>() ?? 0);
+        byte[]? walls = null;
+        if (bounds.HasValue && map?["walls"] is JsonArray rawWalls)
+        {
+            walls = new byte[rawWalls.Count];
+            for (int i = 0; i < rawWalls.Count; i++) walls[i] = (byte)(rawWalls[i]?.GetValue<int>() ?? 0);
+        }
+        Survey(width, depth, tileAttributes, tileFloor, sample, traps, trapsCleared, bounds, walls, map?["ceiling"]?.GetValue<int>() ?? 0);
+    }
+
+    public static int[] ReadIntArray(JsonArray? values)
+    {
+        var words = new int[values?.Count ?? 0];
+        for (int i = 0; i < words.Length; i++) words[i] = values![i]?.GetValue<int>() ?? 0;
+        return words;
+    }
+
+    public static int[][] ReadRoutes(JsonArray? routes)
+    {
+        var result = new int[routes?.Count ?? 0][];
+        for (int r = 0; r < result.Length; r++) result[r] = ReadIntArray(routes![r] as JsonArray);
+        return result;
+    }
+
+    public static List<((int X, int Z) Access, (int X, int Z) Dock)> ReadDocks(JsonArray? raw)
+    {
+        var docks = new List<((int, int), (int, int))>();
+        if (raw == null) return docks;
+        foreach (var entry in raw)
+            if (entry is JsonArray e && e.Count >= 4)
+                docks.Add(((e[0]?.GetValue<int>() ?? 0, e[1]?.GetValue<int>() ?? 0), (e[2]?.GetValue<int>() ?? 0, e[3]?.GetValue<int>() ?? 0)));
+        return docks;
     }
 
     private void FillPit(int x, int z, int level)

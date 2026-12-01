@@ -63,9 +63,9 @@ public partial class SaveResumeContracts : Node
             if (ashley.Blade.Dp != _dp || ashley.Blade.Pp != _pp)
                 throw new InvalidOperationException($"phase {_phase}: starting weapon DP/PP {_dp}/{_pp} became {ashley.Blade.Dp}/{ashley.Blade.Pp}");
             var held = _view.Weapons().Find(_view.Holds) ?? throw new InvalidOperationException("no carried weapon is equipped");
-            if (held["name"].AsString() != "ABCDEFGHIJKLMNOPQRST") throw new InvalidOperationException("the twenty-character weapon name changed on resume");
-            var blade = held["blade"].AsGodotDictionary();
-            if (blade["dp"].AsInt32() != _dp || blade["pp"].AsInt32() != _pp)
+            if (held.Name != "ABCDEFGHIJKLMNOPQRST") throw new InvalidOperationException("the twenty-character weapon name changed on resume");
+            var blade = held.Blade;
+            if ((blade["dp"]?.GetValue<int>() ?? 0) != _dp || (blade["pp"]?.GetValue<int>() ?? 0) != _pp)
                 throw new InvalidOperationException("battle's weapon condition differs from the carried inventory");
             if (ashley.Hp != _hp || ashley.Mp != _mp || ashley.Strength != _strength || ashley.MaxHp != _maxHp || ashley.MaxMp != _maxMp)
                 throw new InvalidOperationException($"phase {_phase}: HP/MP/STR/max HP/max MP {_hp}/{_mp}/{_strength}/{_maxHp}/{_maxMp} became {ashley.Hp}/{ashley.Mp}/{ashley.Strength}/{ashley.MaxHp}/{ashley.MaxMp}");

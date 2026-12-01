@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 using System;
-using Wol.Engine.Imaging;
+using Wol.Engine.PS1;
 using Wol.Games.Vagrant.Field;
 
 internal static class WeatherAndCanvasContracts
