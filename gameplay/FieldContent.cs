@@ -233,6 +233,7 @@ public sealed class FieldContent : Wol.Games.Vagrant.Battle.IBattlePlannerRules
             "ending" => Ending(),
             _ => null,
         };
+        if (document != null) document = JsonNode.Parse(document.ToJsonString())?.AsObject();
         _data[name] = document;
         return document;
     }
