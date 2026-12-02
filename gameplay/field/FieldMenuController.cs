@@ -300,7 +300,7 @@ public sealed class FieldMenuController
     public void Show(bool open)
     {
         _visible = open;
-        if (!open) _menuOverlay.ClearLayer("menu_panel");
+        if (!open) { _menuOverlay.ClearLayer("menu_panel"); _map.Visible = false; }
         if (_shortcut) _host.DimField(0);
         _shortcut = false;
         _itemAction = -1;
