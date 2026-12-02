@@ -40,8 +40,9 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     private readonly Action<Func<ResultsPresenter, long>?, int, int, Func<JsonObject?>?, Action<int>?> _onEnding;
     private readonly Action _onReturnToTitle;
 
-    private readonly PortableStageMount _stage;
-    private readonly IPortableFieldPresentation _field;
+    private PortableStageMount _stage;
+    private IPortableFieldPresentation _field;
+    private bool _stageLoaded;
     private readonly IScreenOverlay _hudOverlay;
     private readonly IScreenOverlay _menuOverlay;
     private readonly IScreenOverlay _itemOverlay;
@@ -283,7 +284,11 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         if (_host.IsActionJustPressed("ps_l2")) pressed |= EventButtons.L2;
         if (_host.IsActionJustPressed("ps_r2")) pressed |= EventButtons.R2;
         if (pressed != EventButtons.None) _events.PressButtons(pressed);
-        if (_host.IsActionJustPressed("ps_start")) _events.Skip();
+        if (_events.Loaded && _events.Skippable && !Controlled && (_events.SkipRequested || _host.IsActionJustPressed("ps_start")))
+        {
+            _events.Skip();
+            _events.Step();
+        }
         if (_oddFrame)
         {
             if (_events.Loaded) StepEvent();
@@ -321,11 +326,27 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         Battle = null;
         foreach (var e in _effects) e.Dispose();
         _effects.Clear();
-        foreach (var id in Actors.Keys.ToList()) _field.RemoveActor(id);
         Actors.Clear();
         _hiddenGroups.Clear();
         _roomGroups = null;
         _session.ResetRoom();
+
+        if (_stageLoaded)
+        {
+            var prevStage = _stage;
+            var prevField = _field;
+            _stage = _host.CreateStageMount("VagrantField", inSubViewport: false);
+            _field = _stage.Field;
+            _field.SetScreenPicturesOverMask(EffectLayer);
+            _field.CarryScreenPicturesFrom(prevField);
+            _stage.SetVisible(true);
+            prevStage.Dispose();
+        }
+        else
+        {
+            _stageLoaded = true;
+            _field.SetScreenPicturesOverMask(EffectLayer);
+        }
 
         var (portableDoc, textures, roomFaces) = BuildPortableField(RoomDocument);
         _field.LoadField(portableDoc, textures);
@@ -462,37 +483,22 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         }
     }
 
-    private static byte[] ExtractGltfPayload(byte[] artifact)
+    private bool Spawn(string reference, int character, int tileX, int tileZ, bool virtualActor = false)
     {
-        if (artifact.Length >= 8 && BitConverter.ToUInt32(artifact, 0) == 0x4D4C4F57u)
+        var pos = new Vector3(tileX * 128 + 64, 0, tileZ * 128 + 64);
+        pos.Y = FloorAt(pos) ?? 0;
+        if (virtualActor || character == 127)
         {
-            using var stream = new MemoryStream(artifact, false);
-            using var reader = new BinaryReader(stream);
-            reader.ReadUInt32(); // magic
-            reader.ReadInt32();  // version
-            int loops = reader.ReadInt32();
-            for (int i = 0; i < loops; i++) reader.ReadString();
-            int surfaces = reader.ReadInt32();
-            for (int i = 0; i < surfaces; i++)
-            {
-                reader.ReadInt32(); reader.ReadBoolean(); reader.ReadBoolean();
-                reader.ReadSingle(); reader.ReadSingle(); reader.ReadSingle(); reader.ReadSingle();
-            }
-            int length = reader.ReadInt32();
-            return reader.ReadBytes(length);
+            var vActor = new FieldActor(reference, character) { Presentation = _field, Visible = false, Flags = 0 };
+            vActor.MapPosition = pos;
+            Actors[reference] = vActor;
+            return true;
         }
-        return artifact;
-    }
-
-    private bool Spawn(string reference, int character, int tileX, int tileZ)
-    {
         string asset = $"character_{character:X2}";
         var ch = _content.Character(asset);
         if (ch is not { } loaded) return false;
-        string path = Path.Combine(Path.GetTempPath(), $"wol_vagrant_{asset}.glb");
-        byte[] glb = ExtractGltfPayload(loaded.Model);
-        if (!File.Exists(path) || new FileInfo(path).Length != glb.Length) File.WriteAllBytes(path, glb);
-        if (!_field.SpawnGltfActor(reference, path)) return false;
+        int head = loaded.Definition["head_bone"]?.GetValue<int>() ?? -1;
+        if (!_field.SpawnCompiledModel(reference, asset, loaded.Model, head)) return false;
         var actor = new FieldActor(reference, character)
         {
             Presentation = _field,
@@ -502,8 +508,6 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
             ShadowRadius = loaded.Definition["shadow"]?.GetValue<int>() ?? 0,
             RoomLit = loaded.Definition["room_lit"]?.GetValue<bool>() ?? true,
         };
-        var pos = new Vector3(tileX * 128 + 64, 0, tileZ * 128 + 64);
-        pos.Y = FloorAt(pos) ?? 0;
         actor.MapPosition = pos;
         Actors[reference] = actor;
         return true;
@@ -514,16 +518,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         try
         {
             var clips = _content.AnimationSet(actor.Character, set);
-            if (clips.Count == 0) return;
-            var donor = new Wol.Engine.Models.RiggedModel();
-            var def = _content.Character($"character_{actor.Character:X2}")?.Definition;
-            int bones = def?["bones"]?.GetValue<int>() ?? 32;
-            for (int i = 0; i < bones; i++) donor.Bones.Add(new Wol.Engine.Models.RigBone(-1, Vector3.Zero));
-            foreach (var (name, clip) in clips) donor.Animations.Add((name, clip));
-            byte[] glb = ExtractGltfPayload(_host.AssetBackend.CompileModel(donor));
-            string path = Path.Combine(Path.GetTempPath(), $"wol_vagrant_anim_{actor.Character:X2}_{set}.glb");
-            File.WriteAllBytes(path, glb);
-            _field.AddActorAnimationSet(actor.Id, path);
+            if (clips.Count > 0) _field.AddCompiledAnimationClips(actor.Id, clips);
         }
         catch { }
     }
@@ -656,7 +651,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
 
     // --- IFieldHost ---
     bool IFieldHost.Controlled { get => Controlled; set => Controlled = value; }
-    bool IFieldHost.Settled => true;
+    bool IFieldHost.Settled => _events.Loaded && !_events.MainActive && !_events.ChainPending && !_events.TransitionPending && _door == null;
     bool IFieldHost.HasPlayer => Player != null;
     bool IFieldHost.HasControl => _control != null;
     bool IFieldHost.PlayerBusy => _control?.Busy == true;
@@ -664,7 +659,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     bool IFieldHost.DoorActive => _door != null;
     bool IFieldHost.LidWaiting => false;
     bool IFieldHost.MenuOpen => _menu.Open;
-    bool IFieldHost.EventChainPending => false;
+    bool IFieldHost.EventChainPending => _events.ChainPending;
     bool IFieldHost.GameplayCameraInEvent => false;
     bool IFieldHost.BattleBusy => Battle?.Busy == true;
     bool IFieldHost.BattleDrawn => Battle?.Drawn == true;
@@ -678,7 +673,20 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     int IFieldHost.SavePoint { set => SavePoint = value; }
     void IFieldHost.StepDoor() { if (_door != null) { int z = _door["zone"]?.GetValue<int>() ?? Zone, m = _door["map"]?.GetValue<int>() ?? Map; _door = null; LoadRoom(z, m); } }
     void IFieldHost.OpenGameOverLoad() { _field.ClearScreenPictures(); _menu.OpenLoad(); }
-    void IFieldHost.EnterPlayerControl() => Controlled = true;
+    void IFieldHost.EnterPlayerControl()
+    {
+        if (Player is not { } ashley) return;
+        ashley.Visible = true;
+        foreach (var actor in Actors.Values) actor.WeaponOut = null;
+        _control = new FieldPlayer(ashley, FloorAt, Stairs)
+        {
+            Set = Battle?.Drawn == true && Battle.Ashley != null ? Battle.Ashley.BattleSet : "base",
+            Crowded = Battle != null ? Battle.Crowded : null,
+            Ceiling = _collision.CeilingAt,
+        };
+        Gameplay.Place(ashley.MapPosition);
+        Controlled = true;
+    }
     bool IFieldHost.StepMenu(Func<string, bool> pressed) => _menu.Step(pressed);
     void IFieldHost.FreezeActors(bool frozen) { foreach (var id in Actors.Keys) _field.SetActorAnimationSpeed(id, frozen ? 0f : 1f); }
     void IFieldHost.OpenMenu() => _menu.Show(true);
@@ -718,6 +726,14 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         _events.Load(eventName, events);
         _events.Start();
         return true;
+    }
+
+    private IEnumerable<FieldActor> Targets(string selector)
+    {
+        if (selector == "all") return Actors.Values;
+        if (selector.StartsWith("char:", StringComparison.Ordinal) && int.TryParse(selector["char:".Length..], out int ch))
+            return Actors.Values.Where(a => a.Character == ch);
+        return ResolveActor(selector) is { } one ? new[] { one } : Array.Empty<FieldActor>();
     }
 
     private FieldActor? ResolveActor(string selector)
@@ -1101,7 +1117,19 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     void IFieldEventHost.SuspendEnemies(bool suspended) { if (Battle != null) foreach (var c in Battle.Combatants.Values) if (c != Battle.Ashley) c.Suspended = suspended; }
     void IFieldEventHost.AssignAbilities() => Battle?.Assign(Inventory.Abilities, Inventory.ChainButtons, Inventory.DefenseButtons);
     void IFieldEventHost.ForgetEnemies(int zone, int map) { }
-    void IFieldEventHost.LoadOverlay(int overlay) { }
+    void IFieldEventHost.LoadOverlay(int overlay)
+    {
+        if (JsonNode.Parse(_content.Overlay(overlay).ToJsonString())?["layers"] is not JsonArray layers) return;
+        var built = new List<(RasterImage Image, Rgba32? Fill)>(layers.Count);
+        foreach (var node in layers)
+        {
+            if (node is not JsonObject layer || layer["image"]?.GetValue<string>() is not { } imageName) continue;
+            if (_content.Image(imageName) is not { } img) continue;
+            int fill = layer["fill"]?.GetValue<int>() ?? 0;
+            built.Add((img, fill == 0 ? null : TitleConversion.ToColor((ushort)fill, false)));
+        }
+        _field.LoadScreenPictures(built);
+    }
     bool IFieldEventHost.OpenResults(in PresentationReceipt receipt) => false;
     void IFieldEventHost.RunEnding() => _onEnding(null, MapPercent(), Record.TitleCount, null, MenuSound);
     void IFieldEventHost.SetPlatformEnabled(int platform, bool on) { if (platform < _mechanics.Platforms.Count) _mechanics.Platforms[platform].Off = !on; }
@@ -1116,27 +1144,46 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     void IFieldEventHost.SetSkyVisible(bool visible) { }
     void IFieldEventHost.SetSkyOffset(Vector2 offset) { }
     void IFieldEventHost.SetSkyParallax(Vector2 parallax) { }
-    bool IFieldEventHost.SpawnActor(string actor, int character, int tileX, int tileZ, bool virtualActor) => Spawn(actor, character, tileX, tileZ);
-    void IFieldEventHost.SetActorFlags(string selector, int flags, int weapon) { if (Actors.TryGetValue(selector, out var a)) { a.Flags = flags; a.Visible = (flags & 3) == 3; } }
-    void IFieldEventHost.SetNonPlayerActorsShown(bool shown) { foreach (var a in Actors.Values) if (a.Id != "slot:0") a.Visible = shown; }
-    void IFieldEventHost.SetActorLook(string selector, int speed, Vector3? point, string? target) { if (Actors.TryGetValue(selector, out var a)) { a.LookSpeed = speed; a.LookPointValue = point; a.LookTargetActor = target != null ? Actors.GetValueOrDefault(target) : null; } }
-    bool IFieldEventHost.DeleteActors(string selector) => Actors.Remove(selector) && _field.RemoveActor(selector);
-    void IFieldEventHost.AttachActor(string actor, string target, int bone) { if (Actors.TryGetValue(actor, out var a)) { a.ParentActor = Actors.GetValueOrDefault(target); a.ParentBone = bone; } }
-    void IFieldEventHost.TintActor(string actor, Vector3 color) => _field.SetActorTint(actor, color, true);
+    bool IFieldEventHost.SpawnActor(string actor, int character, int tileX, int tileZ, bool virtualActor) => Spawn(actor, character, tileX, tileZ, virtualActor);
+    void IFieldEventHost.SetActorFlags(string selector, int flags, int weapon)
+    {
+        foreach (var a in Targets(selector))
+        {
+            a.Flags = flags;
+            a.Visible = (flags & 3) == 3;
+            _field.SetActorAnimationSpeed(a.Id, (flags & 4) != 0 ? 1f : 0f);
+            a.ShadowShown = (flags & 0x40) != 0;
+            if ((weapon & 2) == 0) a.WeaponOut = (weapon & 1) != 0;
+        }
+    }
+    void IFieldEventHost.SetNonPlayerActorsShown(bool shown) { foreach (var a in Actors.Values) { if (a.Id == "slot:0" || a.Character == 0) continue; a.Flags = shown ? a.Flags | 1 : a.Flags & ~1; a.Visible = (a.Flags & 3) == 3; } }
+    void IFieldEventHost.SetActorLook(string selector, int speed, Vector3? point, string? target) { foreach (var a in Targets(selector)) { a.LookSpeed = speed; a.LookPointValue = point; a.LookTargetActor = target != null ? ResolveActor(target) : null; } }
+    bool IFieldEventHost.DeleteActors(string selector)
+    {
+        foreach (var a in Targets(selector).ToList())
+        {
+            if (a.Id == "slot:1") continue;
+            Actors.Remove(a.Id);
+            _field.RemoveActor(a.Id);
+        }
+        return true;
+    }
+    void IFieldEventHost.AttachActor(string actor, string target, int bone) { if (ResolveActor(actor) is { } a) { a.ParentActor = ResolveActor(target); a.ParentBone = bone; } }
+    void IFieldEventHost.TintActor(string actor, Vector3 color) { if (ResolveActor(actor) is { } a) _field.SetActorTint(a.Id, color, true); }
     void IFieldEventHost.SetActorTrail(string actor, int part, bool on) { }
-    void IFieldEventHost.CollapseActors(string selector, bool animate) { }
-    (int X, int Z)? IFieldEventHost.ActorTile(string actor) => Actors.TryGetValue(actor, out var a) ? ((int)MathF.Floor(a.MapPosition.X / 128f), (int)MathF.Floor(a.MapPosition.Z / 128f)) : null;
+    void IFieldEventHost.CollapseActors(string selector, bool animate) { foreach (var a in Targets(selector)) if (Battle?.Combatants.TryGetValue(a.Id, out var c) == true) c.Dead = true; }
+    (int X, int Z)? IFieldEventHost.ActorTile(string actor) => ResolveActor(actor) is { } a ? ((int)MathF.Floor(a.MapPosition.X / 128f), (int)MathF.Floor(a.MapPosition.Z / 128f)) : null;
     (float Distance, float Facing)? IFieldEventHost.MeasureActors(string actor, string target) =>
-        Actors.TryGetValue(actor, out var a) && Actors.TryGetValue(target, out var t) ? (Vector3.Distance(a.MapPosition, t.MapPosition), a.FacingToward(t.MapPosition)) : null;
+        ResolveActor(actor) is { } a && ResolveActor(target) is { } t ? (Vector3.Distance(a.MapPosition, t.MapPosition), a.FacingToward(t.MapPosition)) : null;
     void IFieldEventHost.SetActorWeaponModel(string selector, bool own, string asset) { }
-    void IFieldEventHost.FaceActorToActor(string actor, string target, float speed) { if (Actors.TryGetValue(actor, out var a) && Actors.TryGetValue(target, out var t)) a.TurnTo(a.FacingToward(t.MapPosition), 0, speed); }
-    void IFieldEventHost.MaterialiseActor(string actor, bool reappear) { if (Actors.TryGetValue(actor, out var a)) a.Visible = reappear; }
+    void IFieldEventHost.FaceActorToActor(string actor, string target, float speed) { if (ResolveActor(actor) is { } a && ResolveActor(target) is { } t) a.TurnTo(a.FacingToward(t.MapPosition), 0, speed); }
+    void IFieldEventHost.MaterialiseActor(string actor, bool reappear) { if (ResolveActor(actor) is { } a) a.Visible = reappear; }
     void IFieldEventHost.RedrawPlayerWeapon(in PresentationReceipt receipt, bool drawn, int set) { Battle?.SetWeapon("slot:0", drawn ? 1 : 0); _events.Complete(receipt); }
-    void IFieldEventHost.WalkActorPath(string actor, int x, int z, bool snap) { if (snap && Actors.TryGetValue(actor, out var a)) a.MapPosition = new Vector3(x, FloorAt(new Vector3(x, a.MapPosition.Y, z)) ?? a.MapPosition.Y, z); else Battle?.ScriptedWalk(actor, x, z); }
-    void IFieldEventHost.FaceActorToTile(string actor, int tileX, int tileZ, float speed) { if (Actors.TryGetValue(actor, out var a)) a.TurnTo(a.FacingToward(new Vector3(tileX * 128 + 64, a.MapPosition.Y, tileZ * 128 + 64)), 0, speed); }
-    void IFieldEventHost.SetActorsWeaponMode(string selector, int mode) => Battle?.SetWeapon(selector, mode);
-    void IFieldEventHost.RestoreActor(string actor) { if (Battle?.Combatants.TryGetValue(actor, out var c) == true) Battle.Restore(c, 0); }
-    void IFieldEventHost.SetActorsDefeated(string selector, bool defeated) { if (Battle?.Combatants.TryGetValue(selector, out var c) == true) c.Dead = defeated; }
+    void IFieldEventHost.WalkActorPath(string actor, int x, int z, bool snap) { if (ResolveActor(actor) is not { } a) return; if (snap) a.MapPosition = new Vector3(x, FloorAt(new Vector3(x, a.MapPosition.Y, z)) ?? a.MapPosition.Y, z); else Battle?.ScriptedWalk(a.Id, x, z); }
+    void IFieldEventHost.FaceActorToTile(string actor, int tileX, int tileZ, float speed) { if (ResolveActor(actor) is { } a) a.TurnTo(a.FacingToward(new Vector3(tileX * 128 + 64, a.MapPosition.Y, tileZ * 128 + 64)), 0, speed); }
+    void IFieldEventHost.SetActorsWeaponMode(string selector, int mode) { foreach (var a in Targets(selector)) Battle?.SetWeapon(a.Id, mode); }
+    void IFieldEventHost.RestoreActor(string actor) { if (ResolveActor(actor) is { } a && Battle?.Combatants.TryGetValue(a.Id, out var c) == true) Battle.Restore(c, 0); }
+    void IFieldEventHost.SetActorsDefeated(string selector, bool defeated) { foreach (var a in Targets(selector)) if (Battle?.Combatants.TryGetValue(a.Id, out var c) == true) c.Dead = defeated; }
     bool IFieldEventHost.MusicPlaying => _driver.MusicPlaying;
     string IFieldEventHost.MusicAsset => _musicAsset;
     void IFieldEventHost.StartMusic(string asset, int volume, int? fadeInFrames)
