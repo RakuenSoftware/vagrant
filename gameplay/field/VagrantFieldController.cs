@@ -115,7 +115,9 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     private readonly List<FieldEffect> _effects = new();
     private readonly HashSet<string> _manualAtlases = new(StringComparer.Ordinal);
     private readonly List<JsonObject> _dropped = new();
+    private readonly Dictionary<FieldActor, (int Frames, Vector3 Light)> _fading = new();
     private JsonObject? _menuChest;
+    private FieldEffect? _eventEffect;
     private bool _reclaimCheck;
     private string _musicAsset = "";
     private float _musicLevel = 1f;
@@ -318,6 +320,9 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
                 actor.Apply();
                 PlaceShadow(actor);
             }
+            FadeTheDead();
+            StepCrates();
+            StepEffects();
             _minimap.Step30Hz();
             _minimap.Set(Controlled && HudShown && !_menu.Open && !_session.ShortcutOpen && Battle?.Paused != true && Battle?.Hud?.Acting != true && !_lookAround, Gameplay.Yaw, Battle?.Drawn == true);
         }
@@ -368,6 +373,8 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         Battle = null;
         foreach (var e in _effects) e.Dispose();
         _effects.Clear();
+        _eventEffect = null;
+        _fading.Clear();
         Actors.Clear();
         _hiddenGroups.Clear();
         _roomGroups = null;
@@ -399,7 +406,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         _field.CameraScriptMode = true;
         _collision.LoadFromJson(RoomDocument);
         _mechanics.LoadPlatformsFromJson(RoomDocument["platforms"] as JsonArray, _arrival.Level);
-        _crates.LoadFromJson(RoomDocument["crates"] as JsonArray, id => _field.HasActor(id), i => _events.Flags[i], (id, v) => _field.SetActorVisible(id, v), (x, z) => _collision.TileFloor(x, z), _ => { });
+        _crates.LoadFromJson(RoomDocument["crates"] as JsonArray, id => _field.HasActor(id), i => _events.Flags[i], (id, v) => _field.SetActorVisible(id, v), (x, z) => _collision.TileFloor(x, z), crate => _field.SetActorPosition(crate.Id, Vector3.Transform(crate.Centre, FieldActor.RetailSpaceMatrix)));
         _conditions.LoadFromJson(RoomDocument["conditions"] as JsonArray);
         _traps.LoadFromJson(RoomDocument, out _, out _);
         LoadInventory();
@@ -885,6 +892,7 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         }
         if (_conditions.Evaluate(Zone, Map, 0x04, this, interaction: (x, z)) is { } tileEv) StartEvent(tileEv);
         if (!Controlled || _events.ChainPending) return;
+        if (MoveCrate(ashley, x, z)) return;
         if (RoomDocument?["locks"] is JsonArray locks)
         {
             foreach (var node in locks)
@@ -1083,6 +1091,103 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         foreach (var floor in floors)
             if (MathF.Abs(floor.Y - position.Y) < MathF.Abs(best.Y - position.Y)) best = floor;
         return best.Color;
+    }
+
+    private bool MoveCrate(FieldActor ashley, int frontX, int frontZ)
+    {
+        var rolls = RoomDocument?["crate_rolls"] as JsonArray;
+        var result = _crates.Interact(
+            ashley, frontX, frontZ, FloorAt,
+            p => _collision.FloorHeight(p, _mechanics.PlatformTop, _crates.CrateTop),
+            rolls == null ? null : (orient, dir) =>
+                orient >= 0 && orient < rolls.Count && rolls[orient] is JsonArray row && dir < row.Count
+                    ? row[dir]?.GetValue<int>() ?? orient : orient);
+        if (result.Action == CrateAction.None) return false;
+        if (result.Crate is { } crate)
+        {
+            if (result.Broke) _field.SetActorVisible(crate.Id, false);
+            else if (!crate.Carried) _field.SetActorPosition(crate.Id, Vector3.Transform(crate.Centre, FieldActor.RetailSpaceMatrix));
+        }
+        if (result.SoundEffect > 0) MenuSound(result.SoundEffect);
+        return true;
+    }
+
+    private void StepCrates()
+    {
+        if (_crates.Carried is { } held && Player is { } ashley)
+            _field.SetActorPosition(held.Id, Vector3.Transform(ashley.MapPosition + new Vector3(0f, -160f, 0f), FieldActor.RetailSpaceMatrix));
+        _crates.Step(
+            _content.CrateRepulsionSteps(),
+            _content.CrateCollapseSteps(),
+            (crate, _) => _field.SetActorPosition(crate.Id, Vector3.Transform(crate.Centre, FieldActor.RetailSpaceMatrix)),
+            (crate, down, _) => _field.SetActorPosition(crate.Id, Vector3.Transform(crate.Centre + new Vector3(0f, down, 0f), FieldActor.RetailSpaceMatrix)),
+            crate => _field.SetActorVisible(crate.Id, false),
+            crate => _field.SetActorPosition(crate.Id, Vector3.Transform(crate.Centre, FieldActor.RetailSpaceMatrix)),
+            (_, sound) => MenuSound(sound));
+    }
+
+    private void FadeTheDead()
+    {
+        if (Battle == null) return;
+        foreach (var fighter in Battle.Combatants.Values)
+        {
+            var actor = fighter.Actor;
+            if (!fighter.Dead || fighter.Marked || fighter == Battle.Ashley || !actor.Visible) continue;
+            if (!_fading.TryGetValue(actor, out var fade))
+            {
+                if (_field.ActorCurrentAnimation(actor.Id).Length > 0 && _field.ActorAnimationPosition(actor.Id) + 0.05 < _field.ActorAnimationLength(actor.Id))
+                    continue;
+                fade = (0, actor.Tinted ? actor.Light : FloorLight(actor));
+            }
+            int frames = fade.Frames + 1;
+            _fading[actor] = (frames, fade.Light);
+            var (lit, done) = PaletteTransforms.StepDeathFade(fade.Light, frames);
+            actor.Tinted = true;
+            Light(actor, lit);
+            if (done)
+            {
+                actor.Visible = false;
+                actor.Flags &= ~1;
+                actor.Apply();
+                _fading.Remove(actor);
+            }
+        }
+    }
+
+    private FieldEffect? SpawnEffect(string asset, FieldActor? caster, FieldActor? target, int mode = 0, bool armed = false)
+    {
+        var data = _content.Data(asset);
+        if (data == null || caster == null) return null;
+        var atlas = data["atlas"]?.GetValue<string>() is { Length: > 0 } atlasName ? _content.Image(atlasName) : null;
+        var source = new EffectEntity { Actor = caster, Point = caster.MapPosition };
+        var targets = new List<EffectEntity>();
+        if (target != null) targets.Add(new EffectEntity { Actor = target, Point = target.MapPosition });
+        var fx = new FieldEffect(data, atlas, source, targets, texture: name => _content.Image(name), armed: armed)
+        {
+            Content = _content,
+            Presentation = _field,
+            Mode = mode,
+            Projection = Gameplay.Projection,
+            Slot = slot => Actors.GetValueOrDefault($"slot:{slot}"),
+            Bystanders = () => Actors.Values,
+            Camera = () => (Gameplay.Eye, Gameplay.LookAt, Gameplay.Projection),
+        };
+        _effects.Add(fx);
+        return fx;
+    }
+
+    private void StepEffects()
+    {
+        for (int i = _effects.Count - 1; i >= 0; i--)
+        {
+            var fx = _effects[i];
+            fx.Tick();
+            if (fx.Finished || fx.Disposed)
+            {
+                fx.Dispose();
+                _effects.RemoveAt(i);
+            }
+        }
     }
 
     private void PlaceShadow(FieldActor actor)
@@ -1506,8 +1611,10 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
         }
         catch { }
     }
-    FieldEffect? IFieldBattleHost<FieldActor>.PlayEffect(int id, FieldActor caster, FieldActor? target) => null;
-    FieldEffect? IFieldBattleHost<FieldActor>.PlayResident(int id, FieldActor caster, FieldActor? target, int bone, int mode) => null;
+    FieldEffect? IFieldBattleHost<FieldActor>.PlayEffect(int id, FieldActor caster, FieldActor? target) =>
+        SpawnEffect($"effect_{id}", caster, target);
+    FieldEffect? IFieldBattleHost<FieldActor>.PlayResident(int id, FieldActor caster, FieldActor? target, int bone, int mode) =>
+        SpawnEffect($"effect_r{id}", caster, target, mode: mode);
     void IFieldBattleHost<FieldActor>.BreakCrate(string id)
     {
         if (_crates.Break(id) == null) return;
@@ -1566,8 +1673,9 @@ public sealed class VagrantFieldController : IFieldHost, IFieldEventHost, IField
     void IFieldEventHost.SwapRoomGroups(int first, int second) { _roomGroups = null; }
     void IFieldEventHost.SetWeatherDrift(bool on) => _rain.Drifting = on;
     void IFieldEventHost.SetWeather(int type, int intensity, int direction, int strength, int frames) => _rain.Set(type, intensity, direction, strength, frames);
-    void IFieldEventHost.PlayEventEffect(int effect, string actor) { }
-    void IFieldEventHost.StartEventEffectPart(int part) { }
+    void IFieldEventHost.PlayEventEffect(int effect, string actor) =>
+        _eventEffect = SpawnEffect($"effect_{effect}", ResolveActor(actor) ?? Player, null, armed: true);
+    void IFieldEventHost.StartEventEffectPart(int part) => _eventEffect?.StartPart(part);
     bool IFieldEventHost.AllEffectsIdle() => _effects.TrueForAll(e => e.Idle);
     void IFieldEventHost.StopAllEffects() { foreach (var e in _effects) e.Dispose(); _effects.Clear(); }
     void IFieldEventHost.SetSkyVisible(bool visible) { }
